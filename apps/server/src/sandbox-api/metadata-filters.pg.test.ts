@@ -54,6 +54,8 @@ vi.mock("@wssp/env/server", () => ({
     RATE_LIMIT_RPC_POINTS: 10000,
     RATE_LIMIT_RPC_WINDOW_SECONDS: 60,
     RATE_LIMIT_SDK_IP_POINTS: 30000,
+    RATE_LIMIT_SDK_KEY_MAX_POINTS: 3000,
+    SDK_LONG_POLL_OWNER_MAX: 16,
     RATE_LIMIT_SDK_KEY_POINTS: 10000,
     RATE_LIMIT_SDK_OWNER_POINTS: 30000,
   },
@@ -785,4 +787,82 @@ it("empty metadata filters cannot reuse unfiltered cursors", async () => {
   const filtered = await page(f, { limit: "1", metadata: "{}" });
   expect((await get(f, { metadata: "{}", cursor: unfiltered.nextCursor! })).status).toBe(400);
   expect((await get(f, { cursor: filtered.nextCursor! })).status).toBe(400);
+});
+
+it("native PUT and oRPC replace, preserve and clear metadata on the same sandbox", async () => {
+  const f = await fixture();
+  const sandbox = await f.seed();
+  const put = (body: string, secret = f.key.secret, id = sandbox.id) =>
+    app.request(`/v1/sandboxes/${id}`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
+      body,
+    });
+  const only = async (team: string) =>
+    (await page(f, { metadata: JSON.stringify({ team }) })).items.map((item) => item.id);
+  const stored = async (id = sandbox.id) =>
+    (await db.inspect.sandbox.findUniqueOrThrow({ where: { id } })).metadata;
+
+  expect(await only("infra")).toEqual([sandbox.id]);
+  const replaced = await put('{"metadata":{"team":"platform"}}');
+  expect(replaced.status).toBe(200);
+  expect(await replaced.json()).toMatchObject({ metadata: { team: "platform" } });
+  expect(await stored()).toEqual({ team: "platform" });
+  expect(await only("platform")).toEqual([sandbox.id]);
+  expect(await only("infra")).toEqual([]);
+  expect((await put('{"name":"updated-name"}')).status).toBe(200);
+  expect(await stored()).toEqual({ team: "platform" });
+  expect((await put("{}")).status).toBe(400);
+
+  for (const body of [
+    '{"metadata":{"team":42}}',
+    '{"metadata":{"team":"one","t\\u0065am":"two"}}',
+    '{"metadata":{},"metadata":{"team":"two"}}',
+    '{"metadata":{"team":"\\ud800"}}',
+    '{"metadata":{"__proto__":"invalid"}}',
+  ]) {
+    const rejected = await put(body);
+    expect(rejected.status, body).toBe(400);
+    expect(await rejected.json()).toMatchObject({ error: { code: "sandbox.metadata_invalid" } });
+    expect(await stored()).toEqual({ team: "platform" });
+  }
+
+  const other = await fixture();
+  expect((await put('{"metadata":{}}', other.key.secret)).status).toBe(404);
+  await expect(other.browser.updateSandbox({ id: sandbox.id, metadata: {} })).rejects.toMatchObject(
+    { code: "NOT_FOUND" },
+  );
+  for (const purpose of ["CREDENTIAL_LOGIN", "TEMPLATE_BUILD"] as const) {
+    const managed = await f.seed({
+      purpose,
+      guestSudo: false,
+      ...(purpose === "TEMPLATE_BUILD" ? { buildId: randomUUID() } : {}),
+    });
+    const rejection = await put('{"metadata":{}}', f.key.secret, managed.id);
+    expect(rejection.status).toBe(409);
+    expect(await rejection.json()).toMatchObject({ error: { code: "sandbox.managed" } });
+    await expect(f.browser.updateSandbox({ id: managed.id, metadata: {} })).rejects.toMatchObject({
+      code: "CONFLICT",
+      data: { code: "sandbox.managed" },
+    });
+    expect(await stored(managed.id)).toEqual({ team: "infra", tier: "gold" });
+  }
+
+  expect((await put('{"metadata":{}}')).status).toBe(200);
+  expect(await stored()).toEqual({});
+  expect(await only("platform")).toEqual([]);
+  await f.browser.updateSandbox({ id: sandbox.id, metadata: { team: "browser" } });
+  const invalid = { id: sandbox.id, metadata: { team: 42 } } as never;
+  await expect(f.browser.updateSandbox(invalid)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+  const { updateSandbox } = await import("../../../../packages/api/src/sandbox/services/sandboxes");
+  await expect(updateSandbox(f.principal, invalid)).rejects.toMatchObject({
+    code: "BAD_REQUEST",
+    data: { code: "sandbox.metadata_invalid" },
+  });
+  await f.browser.updateSandbox({ id: sandbox.id, name: "browser-name" });
+  expect(await only("browser")).toEqual([sandbox.id]);
+  expect(await stored()).toEqual({ team: "browser" });
+  await f.browser.updateSandbox({ id: sandbox.id, metadata: {} });
+  expect(await stored()).toEqual({});
+  expect(await only("browser")).toEqual([]);
 });

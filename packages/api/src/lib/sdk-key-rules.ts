@@ -1,3 +1,4 @@
+import { API_KEY_ONLY_SCOPES as API_KEY_ONLY_SDK_SCOPES } from "@wssp/sandbox-contracts";
 import {
   CANCEL_MUTATION_SCOPES,
   SERVICE_ACTION_REQUIREMENTS,
@@ -61,6 +62,14 @@ export function webhooksScopeNeedsAllOwned(
   return resourceMode !== "ALL_OWNED" || effectivePoolMode !== "ALL_USABLE";
 }
 
+/** Native pool writes need an all-usable grant, including for delete acknowledgement. */
+export function poolsWriteNeedsAllUsable(
+  scopes: readonly ServiceScope[],
+  poolMode: "ALL_USABLE" | "SELECTED",
+): boolean {
+  return scopes.includes("pools:write") && poolMode !== "ALL_USABLE";
+}
+
 /**
  * Selected scopes that authorize no service action given the rest of the
  * selection — derived from the server's own action table, so a new action or
@@ -83,17 +92,8 @@ export function unusableScopes(selected: readonly ServiceScope[]): ServiceScope[
   );
 }
 
-/**
- * Scopes only a kind `API` key (dashboard SDK key or CLI login) may hold:
- * `sandboxes:connect` opens CLI shells and `templates:retire` archives
- * templates, retires revisions and permanently deletes archived templates on
- * `/v1` (MCP uses `templates:write` + `setup:write` instead). A mint or consent naming one for another kind is
- * refused as unusable (it could never authorize anything for that kind).
- */
-export const API_KEY_ONLY_SCOPES: readonly ServiceScope[] = [
-  "sandboxes:connect",
-  "templates:retire",
-];
+/** The native-only scopes applied by mint rules and the dashboard scope picker. */
+export const API_KEY_ONLY_SCOPES: readonly ServiceScope[] = API_KEY_ONLY_SDK_SCOPES;
 
 /**
  * Scopes only an MCP credential (agent token or OAuth grant) may hold:

@@ -92,6 +92,7 @@ function client(credentialRow: Record<string, unknown> | null = credentialEventR
 const event = (type: string, facts: unknown) => ({
   id: `evt_${"0".repeat(32)}`,
   userId: "owner",
+  seq: 1n,
   type,
   sandboxId: "sb1",
   operationId: "op1",
@@ -126,6 +127,9 @@ describe("webhook renderer (public /v1 projection only)", () => {
           hostId: null,
           templateId: "t1",
           templateRevisionId: "r1",
+          cpuCount: 1,
+          memoryMiB: 1024,
+          diskGiB: 32,
           originPoolId: "pool1",
           metadata: { team: "a" },
         },
@@ -234,6 +238,65 @@ describe("webhook renderer (public /v1 projection only)", () => {
     expect(
       await renderWebhookEvent(client(), event("credential.needs_login", { other: 1 })),
     ).toBeNull();
+  });
+
+  it("renders created from transition-time billing facts and preserves owner redaction", async () => {
+    const snapshot = {
+      cpuCount: 2,
+      memoryMiB: 2048,
+      diskGiB: 64,
+      templateRevisionId: "revision-at-insert",
+      metadata: {},
+    };
+    const body = await renderWebhookEvent(
+      client(),
+      event("sandbox.created", {
+        from: null,
+        to: "WAITING_FOR_CAPACITY",
+        generation: 1,
+        errorCode: null,
+        ...snapshot,
+      }),
+    );
+    expect(JSON.parse(body ?? "null")).toMatchObject({
+      type: "sandbox.created",
+      occurredAt: T.toISOString(),
+      data: {
+        sandbox: {
+          ...snapshot,
+          previousState: null,
+          state: "WAITING_FOR_CAPACITY",
+          hostId: null,
+        },
+      },
+    });
+    expect(body).not.toContain("SECRET");
+    expect(body).not.toContain(sandboxRow.sandboxHostId);
+  });
+
+  it("keeps the ledger cursor private for every sandbox event type", async () => {
+    const transitions = [
+      ["sandbox.created", null, "REQUESTED"],
+      ["sandbox.create_failed", "PROVISIONING", "ERROR"],
+      ["sandbox.ready", "ERROR", "READY"],
+      ["sandbox.stopped", "STOPPING", "STOPPED"],
+      ["sandbox.offloaded", "STOPPED", "OFFLOADED"],
+      ["sandbox.destroyed", "OFFLOADED", "DELETED"],
+    ] as const;
+    for (const [type, from, to] of transitions) {
+      const stored = event(type, { from, to, generation: 1, errorCode: null });
+      const first = await renderWebhookEvent(client(), stored);
+      const otherCursor = { ...stored, seq: 42n };
+      const second = await renderWebhookEvent(client(), otherCursor);
+      const parsed = JSON.parse(first ?? "null");
+      expect(parsed).toMatchObject({
+        type,
+        occurredAt: T.toISOString(),
+        data: { sandbox: { generation: 1 } },
+      });
+      expect(parsed.data.sandbox).not.toHaveProperty("sequence");
+      expect(second).toBe(first);
+    }
   });
 
   it("returns null for malformed facts or a missing row", async () => {

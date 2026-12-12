@@ -86,18 +86,35 @@ support browser preflight. Production HTTPS terminates at the configured proxy.
 
 ## Resource limits
 
-Each request first consumes an IP budget (default 300 per 60 seconds).
-Successful credential authentication then consumes a key budget (default 100 per
-60 seconds) and an owner budget (default 300 per 60 seconds), in that order.
-Separate Valkey prefixes (`sdk-http:ip`, `sdk-http:key`, `sdk-http:owner`) use the
-existing procedure-budget helper. Each dimension has its own absolute limit:
-`RATE_LIMIT_SDK_IP_POINTS`, `RATE_LIMIT_SDK_KEY_POINTS` and
-`RATE_LIMIT_SDK_OWNER_POINTS`, positive integers validated at startup. The window
-is fixed at 60 seconds. These budgets do not scale with the RPC family
-(`RATE_LIMIT_RPC_*`). A missing/unavailable store fails closed with
-503. Requests that fail, miss a route, or exceed a later budget retain earlier
-charges. Windows expire through the limiter; no refund or principal cache exists.
-Only one control-plane server replica is supported.
+Each request first consumes the client IP budget (`sdk-http:ip`,
+`RATE_LIMIT_SDK_IP_POINTS`, default 300). This gate covers every path,
+including the public OpenAPI document, and runs before credential lookup.
+A control plane sending traffic through a single egress IP must raise
+`RATE_LIMIT_SDK_IP_POINTS` to cover the combined traffic from that IP.
+
+After authentication the request consumes a key budget and then an owner budget.
+
+| Request                                             | Key budget                                          | Aggregate across the owner's keys in this family                          |
+| --------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------- |
+| Ordinary API key, including output reads            | `sdk-http:key` at `RATE_LIMIT_SDK_KEY_POINTS` (100) | `sdk-http:owner` at `RATE_LIMIT_SDK_OWNER_POINTS` (300)                   |
+| Service key, general requests                       | `sdk-http:key` at the effective key limit           | `sdk-http:service-owner` at `RATE_LIMIT_SDK_KEY_MAX_POINTS` (3000)        |
+| Service key, exact `GET /v1/operations/{id}/output` | `sdk-http:key-output` at the effective key limit    | `sdk-http:service-owner-output` at `RATE_LIMIT_SDK_KEY_MAX_POINTS` (3000) |
+
+Setting **Requests per minute** when minting an API key opts it into the service
+budgets. The value is immutable, and the effective limit is the smaller of the
+minted value and the current deployment maximum. The output budget covers
+immediate and held reads regardless of `waitMs`, including when the query value
+is invalid. Status and result reads use the general request budget. The combined
+authenticated budget across one owner's keys is at most
+`RATE_LIMIT_SDK_OWNER_POINTS + 2 × RATE_LIMIT_SDK_KEY_MAX_POINTS` per window.
+
+All limits are positive integers with a fixed 60-second window independent of
+`RATE_LIMIT_RPC_*`. A missing or unavailable store fails closed with 503.
+Requests that fail, miss a route, or exceed a later budget retain earlier
+charges. `SDK_LONG_POLL_OWNER_MAX` bounds concurrent held operation reads per
+owner per process (1–256, default 16). The process-wide maximum is 256. When
+either cap is full, the read can return immediately. Only one control-plane
+server replica is supported.
 
 IP selection uses `resolveClientIp` and the `TRUST_PROXY_HOPS` policy: unset or
 0 keys on the socket peer and ignores forwarding; N selects the entry N hops

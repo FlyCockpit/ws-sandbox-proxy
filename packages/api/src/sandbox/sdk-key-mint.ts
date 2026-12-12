@@ -17,6 +17,7 @@ import {
 import {
   credentialsUseNeedsLogins,
   hostScopesNeedHostGrant,
+  poolsWriteNeedsAllUsable,
   SDK_KEY_CREDENTIALS_USE_NEEDS_LOGINS_CODE,
   SDK_KEY_HOST_SCOPES_NEED_HOST_CODE,
   SDK_KEY_TEMPLATE_NOT_ON_HOST_CODE,
@@ -213,6 +214,11 @@ export function assertMintableGrant(
       data: { code: SDK_KEY_WEBHOOKS_REQUIRES_ALL_OWNED_CODE },
     });
   }
+  // Native pool writes require all usable pools at mint and at execution.
+  if (poolsWriteNeedsAllUsable(scopes, input.poolMode))
+    throw new ORPCError("BAD_REQUEST", {
+      message: "pools:write needs a key with access to all usable pools.",
+    });
   if (
     credentialsUseNeedsLogins(
       scopes,
@@ -289,6 +295,7 @@ export type SdkKeyMintPlan = {
   ownSandboxesOnly: boolean;
   expiresAt: Date | null;
   maxLiveSandboxes?: number | null;
+  requestsPerMinute?: number | null;
   credential:
     | ReturnType<typeof generateSdkKeySecret>
     | ReturnType<typeof generateProductCredentialSecret<"agentToken">>;
@@ -322,6 +329,7 @@ export async function insertSdkKey(
       origin: plan.origin ?? "DASHBOARD",
       ownSandboxesOnly: plan.ownSandboxesOnly,
       maxLiveSandboxes: plan.maxLiveSandboxes ?? null,
+      requestsPerMinute: plan.requestsPerMinute ?? null,
       name: plan.name,
       resourceMode: plan.resourceMode,
       poolMode: plan.poolMode,

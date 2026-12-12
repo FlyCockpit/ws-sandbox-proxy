@@ -21,6 +21,8 @@ vi.mock("@wssp/env/server", () => ({
     RATE_LIMIT_SDK_IP_POINTS: 300,
     RATE_LIMIT_SDK_KEY_POINTS: 100,
     RATE_LIMIT_SDK_OWNER_POINTS: 300,
+    RATE_LIMIT_SDK_KEY_MAX_POINTS: 3000,
+    SDK_LONG_POLL_OWNER_MAX: 16,
   },
   ADMIN_EMAILS: new Set(),
   resolveAppName: () => "WS Sandbox Proxy",

@@ -181,13 +181,30 @@ sandbox, operation and transfer belongs to exactly one user account.
   a browser API), and a bearer key never supplies a session to `/rpc`.
 - Credentials in query strings are refused (`BAD_REQUEST`), even next to a
   valid header. Never put a key in a URL.
-- Requests pass three fail-closed rate budgets: per client IP, per key and per
-  owner (`RATE_LIMIT_SDK_*_POINTS`, per 60 seconds; defaults 300 per IP, 100
-  per key, 300 per owner). Every `/v1` request counts, reads included, so one
-  key polling faster than about once every 0.6 seconds runs out within the
-  window. A throttled request is `TOO_MANY_REQUESTS` with `Retry-After`. The
-  SDK's waits back off to one poll every 2 seconds and honor `Retry-After`;
-  hand-written polling should do the same.
+- Every `/v1` request first uses `RATE_LIMIT_SDK_IP_POINTS` (300 per client IP
+  per 60 seconds). A control plane sharing one egress IP must raise that setting
+  to cover its combined traffic. Ordinary keys then use
+  `RATE_LIMIT_SDK_KEY_POINTS` (100 per key) and `RATE_LIMIT_SDK_OWNER_POINTS`
+  (300 across the owner's ordinary keys), including for output reads.
+- **Service keys.** Set **Requests per minute** when creating an API key to
+  give it a fixed request budget between 1 and the smaller of 100,000 and
+  `RATE_LIMIT_SDK_KEY_MAX_POINTS` (3000 by default). The current deployment
+  ceiling also applies to existing service keys at request time. A service key
+  has a separate budget for exact `GET /v1/operations/{id}/output` requests.
+  All service keys of one owner share two owner-wide budgets at the deployment
+  ceiling, one for output reads and one for the remaining requests.
+- A throttled request is `TOO_MANY_REQUESTS` with `Retry-After`. The SDK
+  honors it and backs off to a poll every 2 seconds. Held reads share
+  `SDK_LONG_POLL_OWNER_MAX` per owner (1–256, default 16) and a global 256
+  slots per server process. A request can answer immediately when slots are
+  full.
+- **Live sandbox limit.** Set this when minting an API key to cap its workload
+  sandboxes at 1–1000. A blank field gives no per-key cap. Every state counts
+  except `DELETED` and `HOST_LOST`, including queued, stopped, offloaded and
+  errored sandboxes. Queue placement reuses the slot held at admission.
+  Sandboxes created by other keys or the browser and managed sandboxes do
+  not count. A create above the limit returns `sandbox.key_limit_reached`
+  (409). Replaying an admitted create returns the original sandbox.
 - `GET /v1/openapi.json` is the only anonymous route. Details:
   [native HTTP contract](../design/native-http-contract.md).
 - `webhooks:write` manages webhook endpoints. It can be minted only on a key
@@ -397,7 +414,9 @@ revision and the sandbox's current host (or, while offloaded, the host it last
 ran on). A dashboard-only restore outside a key's allowlist ends that key's
 access. Cold reconnect and restore keep the sandbox's pinned configuration.
 
-Pooled SDK resources additionally require the retained origin-pool grant, together with current host and exact revision grants. `pools:read` enables paged discovery; members also require `hosts:read`. Browser-only pool/member writes retain owner session authority. See [pools](./pools.md).
+Pooled SDK resources also require the retained origin-pool grant, the current host grant, and the exact revision grant. `pools:read` enables paged discovery. Reading members also requires `hosts:read`.
+
+To create, update, or delete pools through `/v1`, use an API key with `pools:read`, `pools:write`, and access to **All usable pools**. Native writes apply only to pools you own. Changing the sharing lifetime override requires the dashboard. See [pools](./pools.md).
 
 ## Minting SDK resource grants
 

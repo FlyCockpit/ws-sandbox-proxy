@@ -81,7 +81,7 @@ async function fixture() {
         name: "key",
         lookupPrefix: randomUUID(),
         secretDigest: randomUUID(),
-        scopes: [...API_KEY_SCOPES],
+        scopes: API_KEY_SCOPES.filter((scope) => mode === "ALL_OWNED" || scope !== "pools:write"),
         resourceMode: mode,
         ...(mode === "ALLOWLIST"
           ? {

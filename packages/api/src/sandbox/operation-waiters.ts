@@ -1,3 +1,4 @@
+import { env } from "@wssp/env/server";
 import { OPERATION_WAIT_PROGRESS_HOLD_MS } from "@wssp/sandbox-contracts";
 
 /**
@@ -32,8 +33,6 @@ export function operationChange(
   return { operationIds: new Set(operationIds), ownerIds: new Set(ownerIds) };
 }
 
-/** Concurrent held long-polls per owner. Over the cap a read answers at once. */
-export const OPERATION_WAIT_OWNER_MAX = 16;
 /** Concurrent held long-polls per server process. */
 export const OPERATION_WAIT_GLOBAL_MAX = 256;
 /**
@@ -87,7 +86,8 @@ export function bindOperationChangeBuildWake(next: (() => void) | null): void {
  */
 export function admitOperationWaiter(ownerId: string): (() => void) | null {
   const owned = heldByOwner.get(ownerId) ?? 0;
-  if (closed || held >= OPERATION_WAIT_GLOBAL_MAX || owned >= OPERATION_WAIT_OWNER_MAX) return null;
+  if (closed || held >= OPERATION_WAIT_GLOBAL_MAX || owned >= env.SDK_LONG_POLL_OWNER_MAX)
+    return null;
   held++;
   heldByOwner.set(ownerId, owned + 1);
   let released = false;

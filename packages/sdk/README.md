@@ -302,6 +302,11 @@ accepted operation is never allocated again or moved to another pool.
 Pool deletion/member removal/drain affect future placement; retained pool
 grants still govern access to accepted pooled sandboxes.
 
+The native API manages your own pools with `POST /v1/pools`,
+`PATCH /v1/pools/{id}` and `DELETE /v1/pools/{id}`. These routes require both
+`pools:read` and `pools:write` on an API key with access to all usable pools.
+The sharing lifetime override is managed in the dashboard.
+
 <!-- example: examples/pools.ts -->
 
 ```ts
@@ -680,7 +685,7 @@ stop's request) or with `update(id, { offload })`. An evicted sandbox reads `OFF
 under the same key. A stop during a restore is refused `sandbox.restoring`;
 a restore with no allowed room fails `restore_no_allowed_host`, and one the
 deployment cannot serve right now is refused `sandbox.disk_unavailable`.
-Webhook `sandbox.offloaded` fires on `STOPPED → OFFLOADED`.
+Webhook `sandbox.offloaded` fires on every entry into `OFFLOADED`.
 
 <!-- example: examples/offload.ts -->
 

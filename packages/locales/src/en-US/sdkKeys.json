@@ -25,6 +25,8 @@
     "cliLogin": "wssp CLI session",
     "maxLiveSandboxes_one": "Up to {{count}} live sandbox",
     "maxLiveSandboxes_other": "Up to {{count}} live sandboxes",
+    "requestsPerMinute_one": "{{count}} request per minute",
+    "requestsPerMinute_other": "{{count}} requests per minute",
     "revoked": "Revoked",
     "showScopes_one": "Show the {{count}} permission",
     "showScopes_other": "Show all {{count}} permissions",
@@ -78,6 +80,21 @@
     "moreLogins": "Load more tool sign-ins",
     "ownSandboxesOnly": "Own sandboxes only",
     "ownSandboxesOnlyHint": "Only sandboxes originally created with this credential, including commands, files and operations. Host commands are not limited by this option.",
+    "poolsWriteNeedsAllUsable": "Pool management requires All currently usable pools.",
+    "keyLimits": {
+      "maxLiveSandboxes": {
+        "label": "Live sandbox limit",
+        "hint": "Enter 1–1000. Leave blank for no limit.",
+        "invalid": "Enter a whole number from 1 to 1000."
+      },
+      "requestsPerMinute": {
+        "label": "Requests per minute",
+        "hint": "Leave blank to use the deployment default. The deployment caps this limit.",
+        "invalid": "Enter a whole number from 1 to 100,000.",
+        "aboveMax": "Enter a request limit within the deployment maximum.",
+        "aboveMaxWithLimit": "Enter a limit of {{maximum}} requests per minute or less."
+      }
+    },
     "hostScopeWarning": "The daemon user is an Incus admin. Host commands and host file tools can reach every sandbox on the host, including other users’ sandboxes in shared pools. “Own sandboxes only” does not limit host access. Host access also requires the setting to be enabled on the host.",
     "access": "Access",
     "preset": {
@@ -173,7 +190,8 @@
       "cancel": "Cancel operations (with the scope for the work)."
     },
     "pools": {
-      "read": "Discover pools and permitted members."
+      "read": "Discover pools and permitted members.",
+      "write": "Create, change and delete your pools (all pools mode only)."
     },
     "webhooks": {
       "write": "Manage webhook endpoints that receive events for every sandbox on the account. Needs a credential over all owned resources and all usable pools."
@@ -188,6 +206,9 @@
     }
   },
   "scopeNeeds": {
+    "pools": {
+      "write": "Also select pools:read."
+    },
     "operations": {
       "cancel": "Also select the scope for the work to cancel (for example sandboxes:manage or commands:execute)."
     },
@@ -236,7 +257,8 @@
       "files": "Read and change host files"
     },
     "pools": {
-      "read": "View pools"
+      "read": "View pools",
+      "write": "Manage pools"
     },
     "templates": {
       "read": "View templates",

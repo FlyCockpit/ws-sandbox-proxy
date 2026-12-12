@@ -14,10 +14,12 @@ dashboard says "not configured", `/v1/capabilities` does not list
 
 | Event                          | When it fires                                                                                                                                                                                                                                             |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sandbox.ready`                | Every time a sandbox enters READY: create, cold or warm reconnect, recovery, or ERROR → READY. `data.sandbox.previousState` tells them apart.                                                                                                             |
+| `sandbox.created`              | A workload sandbox is committed, including a sandbox waiting for capacity. Replaying a create or placing a queued sandbox does not emit it again.                                                                                                         |
+| `sandbox.ready`                | A sandbox enters READY after initial provisioning, a cold start, a restore, or a recovery. A warm reconnect that remains READY emits no sandbox lifecycle event.                                                                                          |
 | `sandbox.stopped`              | A sandbox enters STOPPED.                                                                                                                                                                                                                                 |
 | `sandbox.create_failed`        | A sandbox that was never ready leaves a pre-READY state (REQUESTED, SCHEDULED, PROVISIONING, or waiting for capacity) into ERROR, or into DELETED with an error code. A kill before READY sends only `sandbox.destroyed`.                                 |
 | `sandbox.destroyed`            | A sandbox enters DELETED.                                                                                                                                                                                                                                 |
+| `sandbox.offloaded`            | A sandbox enters OFFLOADED.                                                                                                                                                                                                                               |
 | `operation.completed`          | An operation reaches SUCCEEDED, FAILED, CANCELLED or UNKNOWN_OUTCOME. An UNKNOWN_OUTCOME that later resolves fires a second time with the final state.                                                                                                    |
 | `credential.capture_failed`    | A CLI login could not be captured on your stop or kill, so the stop was refused and the sandbox kept running with the login still attached.                                                                                                               |
 | `credential.capture_lost`      | A login's newest value was lost: the disk holding it was destroyed before a capture committed. The previous value is kept.                                                                                                                                |
@@ -29,6 +31,10 @@ dashboard says "not configured", `/v1/capabilities` does not list
 lifecycle kinds plus commands: `CREATE_SANDBOX`, `STOP_SANDBOX`,
 `KILL_SANDBOX`, `RECONNECT_SANDBOX`, `RENEW_SANDBOX_LEASE` and `RUN_COMMAND`.
 Pass `"all"` for every kind; file and process reads are high-volume.
+
+New dashboard endpoints start with `sandbox.created`, `sandbox.ready`,
+`sandbox.create_failed` and `sandbox.destroyed` selected. Add `sandbox.stopped`
+and `sandbox.offloaded` when you track usage.
 
 Events are emitted for transitions that commit after the endpoint exists. They
 are written in the same database transaction as the state change, so a change
@@ -55,6 +61,9 @@ Every body is one JSON object (schema version 1):
       "templateId": "tpl…",
       "templateRevisionId": "rev…",
       "originPoolId": null,
+      "cpuCount": 2,
+      "memoryMiB": 2048,
+      "diskGiB": 32,
       "metadata": { "team": "ci" }
     }
   }
@@ -72,14 +81,16 @@ Every body is one JSON object (schema version 1):
   code such as `capture_lost`, `census_settlement` or `files_missing`. They
   are the fields `GET /v1/credentials/{id}/events` returns, never a login
   value, a file path or a host.
-- A payload never discloses more than `GET /v1/sandboxes/{id}` or
-  `GET /v1/operations/{id}` would for the same owner. `hostId` is `null` when
-  the sandbox runs on another owner's shared host.
-- The state fields describe the transition that fired the event, not the
-  sandbox's current state. Fetch current state through the API when it matters.
-- `name` is the sandbox's name when the payload is rendered, at delivery: a
-  rename between the event and a delivery or retry shows the new name. A
-  rename itself fires no event.
+- Sandbox and operation resource fields follow the owner projections of
+  `GET /v1/sandboxes/{id}` and `GET /v1/operations/{id}`. `hostId` is `null`
+  when the sandbox runs on another owner's shared host.
+- State, metadata, template revision and size describe the sandbox as of the
+  transition. Size is reported as `cpuCount`, `memoryMiB` and `diskGiB`.
+  Events recorded before transition snapshots use the row at initial render
+  time. Older frozen delivery bodies can lack the size fields.
+- `name` comes from the sandbox when the payload is first rendered. Retries
+  and redeliveries reuse the same body. Editing the name or metadata alone
+  emits no event.
 
 The full schemas are the `webhooks` section of the OpenAPI document
 (`GET /v1/openapi.json`, committed as `packages/sandbox-contracts/openapi.json`).
@@ -140,8 +151,46 @@ Rules for receivers:
   restored database can send the same event again.
 - Answer `2xx` quickly and do the work afterwards. Anything else (including a
   redirect or a timeout) is retried.
-- Delivery order is **not** guaranteed, not even per endpoint. Order by
-  `(sandbox.id, generation, occurredAt)` and read current state from the API.
+- Deliveries can arrive out of order. Group sandbox events by `data.sandbox.id`
+  and sort by ascending `data.sandbox.generation`, then `occurredAt`.
+  Generation is the sandbox's own non-decreasing lifecycle fence. If both
+  values tie, the payload does not guarantee the order.
+
+## Computing usage (billing)
+
+These intervals measure logical allocation. Subscribe to creation, readiness,
+stop, offload and destruction. Dedupe and order events per sandbox as above.
+Use `occurredAt` for interval timestamps.
+
+- Compute opens at `sandbox.ready`. Another `sandbox.ready` while the
+  interval is open leaves it open with its opening attribution, whatever its
+  generation (a stop whose login capture failed returns the VM to READY at a
+  higher generation without a close). The first
+  `sandbox.stopped`, `sandbox.offloaded` or `sandbox.destroyed` closes it.
+  Each fires on every entry into its state. Use the opening event's vCPU
+  count, memory, metadata and template revision for usage and attribution.
+- Disk runs from `sandbox.created` to `sandbox.destroyed`, using the opening
+  event's `diskGiB`, metadata and template revision. This includes capacity
+  wait and offload. The disk lives in the image store while offloaded. You
+  can open a separate logical interval at the first `sandbox.offloaded`.
+  Further offload events, including after failed restores, leave that interval
+  open from its original start. `sandbox.ready` or `sandbox.destroyed` closes it.
+  Sandboxes created before this release
+  have no `sandbox.created`. Use API `createdAt` as the start, or start known
+  usage at their first recorded event.
+- A warm reconnect emits no sandbox lifecycle event and opens no compute
+  interval. A successful reconnect is `operation.completed` with
+  `data.operation.kind` set to `RECONNECT_SANDBOX` and `state` set to
+  `SUCCEEDED`.
+- Gaps: first recover what exists. A failed delivery can be redelivered
+  from the endpoint's deliveries until its redelivery window ends, and an
+  event recorded for another of your endpoints is in that receiver's records.
+  An event is recorded only when some enabled endpoint subscribes to its type,
+  so a transition with no subscriber at all is gone. Treat every interval
+  still unresolved after that as incomplete: read current state with
+  `GET /v1/sandboxes/{id}`, report the gap separately from measured usage,
+  and never infer a close or a new attribution from `generation` or
+  `previousState` alone.
 
 ## Retries, failures and disabling
 
@@ -235,6 +284,8 @@ The SDK wraps all of this as `client.webhooks.endpoints` and
 `client.webhooks.deliveries`; see the [SDK README](../../packages/sdk/README.md#webhooks).
 
 ## Operator setup
+
+Upgrade the server and worker together. An older worker skips `sandbox.created` and renders sandbox events without transition snapshots.
 
 | Variable                          | Meaning                                                                                                                                                                                                                                                |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

@@ -81,6 +81,8 @@ export const serverVars = {
   RATE_LIMIT_SDK_IP_POINTS: z.coerce.number().int().positive().default(300),
   RATE_LIMIT_SDK_KEY_POINTS: z.coerce.number().int().positive().default(100),
   RATE_LIMIT_SDK_OWNER_POINTS: z.coerce.number().int().positive().default(300),
+  RATE_LIMIT_SDK_KEY_MAX_POINTS: z.coerce.number().int().positive().default(3000),
+  SDK_LONG_POLL_OWNER_MAX: z.coerce.number().int().min(1).max(256).default(16),
   // EMAIL family — per-RECIPIENT caps on the anonymous endpoints that mail a
   // caller-supplied address: verification resend / password reset (this
   // reference, 3 per hour), signup (6), and sign-in-triggered mails (10).

@@ -33,6 +33,7 @@ import { ChevronRight, Plus } from "lucide-react";
 import { type ReactNode, useId, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
+import { z } from "zod";
 import { ConfirmDeleteDialog } from "@/components/confirm-delete-dialog";
 import {
   CredentialDates,
@@ -535,6 +536,11 @@ function SdkKeyRow({
           {t("sdkKeys:list.maxLiveSandboxes", { count: sdkKey.maxLiveSandboxes })}
         </p>
       ) : null}
+      {sdkKey.requestsPerMinute != null ? (
+        <p className="text-sm">
+          {t("sdkKeys:list.requestsPerMinute", { count: sdkKey.requestsPerMinute })}
+        </p>
+      ) : null}
       <CredentialDates
         createdAt={sdkKey.createdAt}
         lastUsedAt={sdkKey.lastUsedAt}
@@ -615,6 +621,18 @@ const DEFAULT_DRAFT: SdkKeyDraft = {
   credentialIds: [],
   expiry: "90d",
   ownSandboxesOnly: false,
+};
+
+const optionalLimit = (max: number) =>
+  z
+    .string()
+    .regex(/^[0-9]*$/)
+    .refine((value) => value === "" || (Number(value) >= 1 && Number(value) <= max))
+    .transform((value) => (value === "" ? undefined : Number(value)));
+
+const sdkKeyLimits = {
+  maxLiveSandboxes: optionalLimit(1000),
+  requestsPerMinute: optionalLimit(100_000),
 };
 
 type CredentialGrantEditorProps = {
@@ -735,6 +753,10 @@ function GrantEditor({
   const [agentCustomDate, setAgentCustomDate] = useState("");
   const [revisionPoolId, setRevisionPoolId] = useState("");
   const [problem, setProblem] = useState<CredentialProblem | null>(null);
+  const [rejectedRate, setRejectedRate] = useState<{
+    value: string;
+    maximum: number | undefined;
+  } | null>(null);
   const [attempted, setAttempted] = useState(false);
   // Consent picks from the requested scopes; the create forms start from a preset.
   const [access, setAccess] = useState<AccessChoice>(
@@ -749,10 +771,12 @@ function GrantEditor({
   });
   const hosts = selectableHosts(hostsQuery.data?.pages.flatMap((page) => page.items) ?? []);
 
-  const initialDraft: SdkKeyDraft = {
+  const initialDraft: SdkKeyDraft & Record<keyof typeof sdkKeyLimits, string> = {
     ...DEFAULT_DRAFT,
     name: consentName,
     ownSandboxesOnly: mode !== "sdk",
+    maxLiveSandboxes: "",
+    requestsPerMinute: "",
     // Never preselected: host, API-key-only and MCP-only (`setup:write`) scopes.
     scopes:
       mode === "consent"
@@ -794,7 +818,13 @@ function GrantEditor({
               if (expiresAt === undefined) throw new Error("Invalid agent token expiry");
               return orpc.agentTokens.create.call({ ...input, expiresAt });
             }
-            return orpc.sdkKeys.create.call(input);
+            const live = sdkKeyLimits.maxLiveSandboxes.parse(value.maxLiveSandboxes);
+            const rate = sdkKeyLimits.requestsPerMinute.parse(value.requestsPerMinute);
+            return orpc.sdkKeys.create.call({
+              ...input,
+              ...(live === undefined ? {} : { maxLiveSandboxes: live }),
+              ...(rate === undefined ? {} : { requestsPerMinute: rate }),
+            });
           },
           (result) => ({ secret: result.secret, meta: { id: result.key.id } }),
           // Closed while creating: nobody saw this key, so revoke the orphan.
@@ -805,7 +835,16 @@ function GrantEditor({
       } catch (error) {
         if (!redirect(error)) {
           const next = credentialProblem(error);
-          setProblem(next);
+          if (mode === "sdk" && next === "rateLimitAboveMax") {
+            const details = z.object({
+              data: z.object({ maxRequestsPerMinute: z.int().positive() }),
+            });
+            const maximum = details.safeParse(error).data?.data.maxRequestsPerMinute;
+            flushSync(() => setRejectedRate({ value: value.requestsPerMinute, maximum }));
+            focusFirstInvalidField(formRef.current);
+          } else {
+            setProblem(next);
+          }
           // The server saw a different host/template picture: reload the pickers.
           if (next === "templateOffHost" || next === "changed") {
             void hostsQuery.refetch();
@@ -894,7 +933,11 @@ function GrantEditor({
   const messagesFor = (field: ReturnType<typeof draftProblemField>) =>
     problems
       .filter((item) => draftProblemField(item) === field)
-      .map((item) => t(`credentials:draft.${item}`));
+      .map((item) =>
+        item === "poolsWriteNeedsAllUsable"
+          ? t("sdkKeys:form.poolsWriteNeedsAllUsable")
+          : t(`credentials:draft.${item}`),
+      );
   const nameDisplayError =
     attempted && mode !== "consent" ? displayTextError(t, values.name) : null;
   const errors = {
@@ -904,6 +947,22 @@ function GrantEditor({
     pools: messagesFor("pools"),
   };
   const expiryInvalid = attempted && agentExpiryInvalid();
+  const limitErrors = {
+    maxLiveSandboxes:
+      attempted && !sdkKeyLimits.maxLiveSandboxes.safeParse(values.maxLiveSandboxes).success
+        ? t("sdkKeys:form.keyLimits.maxLiveSandboxes.invalid")
+        : null,
+    requestsPerMinute:
+      attempted && !sdkKeyLimits.requestsPerMinute.safeParse(values.requestsPerMinute).success
+        ? t("sdkKeys:form.keyLimits.requestsPerMinute.invalid")
+        : rejectedRate?.value === values.requestsPerMinute
+          ? rejectedRate.maximum === undefined
+            ? t("sdkKeys:form.keyLimits.requestsPerMinute.aboveMax")
+            : t("sdkKeys:form.keyLimits.requestsPerMinute.aboveMaxWithLimit", {
+                maximum: rejectedRate.maximum,
+              })
+          : null,
+  };
   // Cancelling discards a create still in flight (it is revoked, never shown).
   const close = () => {
     oneTime?.discardPending();
@@ -1063,6 +1122,35 @@ function GrantEditor({
       >
         {/* One cell: consecutive sections join into one ruled list. */}
         <div className="min-w-0 space-y-8">
+          {mode === "sdk" ? (
+            <div className="grid gap-4 sm:grid-cols-2">
+              {(["maxLiveSandboxes", "requestsPerMinute"] as const).map((name) => (
+                <form.Field key={name} name={name}>
+                  {(field) => (
+                    <TextField
+                      inputClassName="min-h-11"
+                      field={{
+                        name: field.name,
+                        state: {
+                          value: field.state.value,
+                          meta: { errors: limitErrors[name] ? [limitErrors[name]] : [] },
+                        },
+                        handleBlur: field.handleBlur,
+                        handleChange: (value) => {
+                          if (name === "requestsPerMinute") setRejectedRate(null);
+                          field.handleChange(value);
+                        },
+                      }}
+                      label={t(`sdkKeys:form.keyLimits.${name}.label`)}
+                      description={t(`sdkKeys:form.keyLimits.${name}.hint`)}
+                      autoComplete="off"
+                      inputMode="numeric"
+                    />
+                  )}
+                </form.Field>
+              ))}
+            </div>
+          ) : null}
           <AdvancedSection
             title={t("sdkKeys:form.sections.resources")}
             summary={resourceSummary}
@@ -1377,8 +1465,10 @@ function GrantEditor({
       </form>
     );
   }
-  const invalidCount =
-    errors.name.length + errors.scopes.length + errors.resources.length + errors.pools.length;
+  const hasErrors =
+    Object.values(errors).some((messages) => messages.length > 0) ||
+    Object.values(limitErrors).some(Boolean) ||
+    expiryInvalid;
   return (
     <Sheet
       open
@@ -1401,7 +1491,7 @@ function GrantEditor({
           {/* Status first, then the actions with the primary last (shell rules). */}
           <SheetFooter className="min-w-0 flex-row flex-wrap items-center gap-x-4 gap-y-2">
             <p className="min-w-0 flex-1 text-sm text-muted-foreground" data-sheet-status="">
-              {attempted && (invalidCount > 0 || expiryInvalid)
+              {attempted && hasErrors
                 ? t("common:form.fixErrors")
                 : `${t(`sdkKeys:form.preset.${accessChoiceFor(values.scopes)}.title`)} · ${t(
                     "sdkKeys:form.scopeCount",

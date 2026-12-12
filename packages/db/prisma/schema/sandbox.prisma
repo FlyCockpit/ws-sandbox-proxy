@@ -407,6 +407,8 @@ model SdkKey {
   ownSandboxesOnly    Boolean                     @default(false)
   /// Live WORKLOAD sandboxes this key may have created at once; null = no limit. Immutable after mint.
   maxLiveSandboxes    Int?
+  /// Per-key /v1 request budget per 60 s for a service key. Null uses the deployment default. Immutable after mint.
+  requestsPerMinute   Int?
   McpGrant            McpGrant?
   HostQueuedCommands  HostQueuedCommand[]
   HostFileReceipts    HostFileReceipt[]
@@ -434,6 +436,7 @@ model SdkKey {
 
   // @check sdk_key_kind_secret: ("kind" = 'OAUTH_GRANT' AND "lookupPrefix" IS NULL AND "secretDigest" IS NULL) OR ("kind" <> 'OAUTH_GRANT' AND "lookupPrefix" IS NOT NULL AND "secretDigest" IS NOT NULL)
   // @check sdk_key_max_live_sandboxes: "maxLiveSandboxes" IS NULL OR "maxLiveSandboxes" BETWEEN 1 AND 1000
+  // @check sdk_key_requests_per_minute: "requestsPerMinute" IS NULL OR "requestsPerMinute" BETWEEN 1 AND 100000
   // @check sdk_key_credential_mode: ("resourceMode"::text <> 'ALLOWLIST' OR "credentialMode" IS NULL OR "credentialMode"::text = 'SELECTED') AND COALESCE("resourceMode"::text = 'ALL_OWNED' AND "credentialMode"::text = 'SELECTED', false) = COALESCE('credentials:selected-fence' = ANY("scopes"), false)
   // @check sdk_key_name_text: "name" !~ '[\u0001-\u001f\u007f-\u009f\u200b\u2028-\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]'
   @@unique([lookupPrefix])

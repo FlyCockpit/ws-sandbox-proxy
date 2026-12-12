@@ -43,6 +43,21 @@
     "moreLogins": "Cargar más inicios de sesión de herramientas",
     "ownSandboxesOnly": "Solo sandboxes propios",
     "ownSandboxesOnlyHint": "Solo sandboxes creados originalmente con esta credencial, incluidos comandos, archivos y operaciones. Esta opción no limita los comandos del host.",
+    "poolsWriteNeedsAllUsable": "Para administrar grupos, selecciona Todos los grupos utilizables.",
+    "keyLimits": {
+      "maxLiveSandboxes": {
+        "label": "Límite de sandboxes activos",
+        "hint": "Ingresa un valor de 1 a 1000. Déjalo vacío para no imponer un límite.",
+        "invalid": "Ingresa un número entero de 1 a 1000."
+      },
+      "requestsPerMinute": {
+        "label": "Solicitudes por minuto",
+        "hint": "Déjalo vacío para usar el valor predeterminado. La implementación establece un máximo.",
+        "invalid": "Ingresa un número entero de 1 a 100,000.",
+        "aboveMax": "Ingresa un límite de solicitudes dentro del máximo de la implementación.",
+        "aboveMaxWithLimit": "Ingresa un límite de {{maximum}} solicitudes por minuto o menos."
+      }
+    },
     "hostScopeWarning": "El usuario del daemon es administrador de Incus. Los comandos y las herramientas de archivos del host pueden acceder a todos los sandboxes del host, incluidos los de otras personas en grupos compartidos. “Solo sandboxes propios” no limita el acceso al host. El acceso al host también requiere habilitar la opción en el host.",
     "access": "Acceso",
     "preset": {
@@ -100,6 +115,8 @@
     "cliLogin": "Sesión de la CLI de wssp",
     "maxLiveSandboxes_one": "Hasta {{count}} sandbox activo",
     "maxLiveSandboxes_other": "Hasta {{count}} sandboxes activos",
+    "requestsPerMinute_one": "{{count}} solicitud por minuto",
+    "requestsPerMinute_other": "{{count}} solicitudes por minuto",
     "revoked": "Revocada",
     "showScopes_one": "Mostrar {{count}} permiso",
     "showScopes_other": "Mostrar los {{count}} permisos",
@@ -164,7 +181,8 @@
       "cancel": "Cancelar operaciones (con el alcance del trabajo)."
     },
     "pools": {
-      "read": "Consultar grupos y miembros permitidos."
+      "read": "Consultar grupos y miembros permitidos.",
+      "write": "Crea, cambia y elimina tus grupos (solo en el modo de todos los grupos)."
     },
     "webhooks": {
       "write": "Administrar endpoints de webhook que reciben eventos de todos los sandboxes de la cuenta. Requiere una credencial sobre todos los recursos propios y todos los grupos utilizables."
@@ -196,6 +214,9 @@
     "setup": "Permite que un agente configure grupos y plantillas por ti: crear, cambiar y eliminar tus grupos, y agregar, habilitar, deshabilitar o quitar tus propios hosts de ellos. Con templates:write también puede registrar, retirar y eliminar permanentemente plantillas. Compartir, invitar e inscribir hosts siguen en tus manos."
   },
   "scopeNeeds": {
+    "pools": {
+      "write": "Selecciona también pools:read."
+    },
     "operations": {
       "cancel": "Selecciona también el alcance del trabajo que se cancela (por ejemplo sandboxes:manage o commands:execute)."
     },
@@ -236,7 +257,8 @@
       "files": "Leer y cambiar archivos del host"
     },
     "pools": {
-      "read": "Ver grupos"
+      "read": "Ver grupos",
+      "write": "Administrar grupos"
     },
     "templates": {
       "read": "Ver plantillas",

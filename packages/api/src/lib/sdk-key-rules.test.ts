@@ -37,12 +37,16 @@ describe("SDK-key mint rules shared by the server and the web form", () => {
     expect(unusableScopes(["setup:write"])).toEqual(["setup:write"]);
     expect(unusableScopes(["setup:write", "pools:read"])).toEqual([]);
     expect(unusableScopes(["setup:write", "templates:write"])).toEqual([]);
+    // `pools:write` (native pool writes) needs `pools:read` like setup:write.
+    expect(unusableScopes(["pools:write"])).toEqual(["pools:write"]);
+    expect(unusableScopes(["pools:write", "pools:read"])).toEqual([]);
     for (const scope of SERVICE_SCOPES) {
       if (
         scope === "operations:cancel" ||
         scope === "commands:read" ||
         scope === "credentials:use" ||
-        scope === "setup:write"
+        scope === "setup:write" ||
+        scope === "pools:write"
       )
         continue;
       expect(unusableScopes([scope])).toEqual([]);

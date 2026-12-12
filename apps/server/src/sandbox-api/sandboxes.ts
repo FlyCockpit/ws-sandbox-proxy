@@ -38,7 +38,7 @@ export const sandboxMutationHandlers = {
     await createSandbox(owner, requestInput(createSandboxInput, { ...body, idempotencyKey }));
     return mutationOperationReceipt(owner, idempotencyKey, "sandboxes.create");
   },
-  /** Rename: returns the fresh Sandbox (not an operation, no idempotency key). */
+  /** Update: returns the fresh Sandbox (not an operation, no idempotency key). */
   updateSandbox: (owner, { params, body }) => sdkUpdateSandbox(owner, params.id, body),
   destroySandbox: async (owner, { params, body, idempotencyKey }) => {
     await killSandbox(

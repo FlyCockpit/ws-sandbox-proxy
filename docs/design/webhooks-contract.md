@@ -17,16 +17,18 @@ Each inserts one `webhook_event` row per event type that at least one of the
 owner's enabled endpoints subscribes to, in the writer's transaction. A
 rollback emits nothing; every writer is covered, raw SQL included. An update
 that leaves `state` unchanged emits nothing (`UPDATE OF state` plus an
-`IS NOT DISTINCT FROM` guard). An INSERT counts as a transition from `null`.
+`IS NOT DISTINCT FROM` guard). An INSERT counts as a transition from `null`. Sandbox events cover WORKLOAD rows.
 
 Predicates (`from` = `OLD.state::text`, `to` = `NEW.state::text`):
 
 | Type                    | Fires when                                                                                                                        |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `sandbox.created`       | INSERT of a WORKLOAD row, including WAITING_FOR_CAPACITY. Replay and queue placement preserve the row.                            |
 | `sandbox.ready`         | `to = READY`                                                                                                                      |
 | `sandbox.stopped`       | `to = STOPPED`                                                                                                                    |
 | `sandbox.create_failed` | `NEW.readyAt IS NULL` and `from` is pre-READY and (`to = ERROR` or (`to = DELETED` and `NEW.lastErrorCode IS NOT NULL`))          |
 | `sandbox.destroyed`     | `to = DELETED`                                                                                                                    |
+| `sandbox.offloaded`     | `to = OFFLOADED`                                                                                                                  |
 | `operation.completed`   | `to` in SUCCEEDED, FAILED, CANCELLED, UNKNOWN_OUTCOME, and the endpoint's kind filter is empty or names `NEW.kind`                |
 | `credential.<type>`     | `NEW.type` in `capture_failed`, `capture_lost`, `recovery_required`, `needs_login` (credential_event rows, not state transitions) |
 
@@ -38,7 +40,15 @@ covers the capacity queue's `WAITING_FOR_CAPACITY → DELETED` with
 `create_failed`, while a cancelled wait (no error code) is `destroyed` only.
 
 `facts` freezes the transition: `{from, to, generation, errorCode}` (raw error
-code), plus `kind` for operations. Only the renderer reads them. A
+code), plus `kind` for operations. Sandbox facts also snapshot `cpuCount`,
+`memoryMiB`, `diskGiB`, `templateRevisionId` and `metadata` in the writer's
+transaction. The renderer uses these owner-public values when present and
+falls back to the owner-redacted row for earlier events. Transitions serialize
+on the sandbox row, where the trigger records the sandbox generation and
+transition time. Receivers order events for one sandbox by generation and then
+by `occurredAt`. Equal values leave the order ambiguous. The global
+`webhook_event.seq` is an internal scan cursor. The rendered body is frozen
+at fan-out. A
 `credential.*` event's facts are `{credentialEventId}` only: the renderer
 re-reads that owner's `credential_event` row through
 `webhookCredentialEventRenderSelect` (ids, type and reason; never `hostId`,

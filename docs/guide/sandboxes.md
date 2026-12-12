@@ -180,8 +180,7 @@ longer tied to the host that created it.
    capacity and has no lease. Eviction is refused while no eligible restore
    host exists, so the disk then stays cached; you are never left with a
    disk nothing can restore. The webhook `sandbox.offloaded` fires on every
-   `STOPPED → OFFLOADED` change (an eviction, or a detach from an offline or
-   forgotten host) and never when a failed restore returns to `OFFLOADED`.
+   entry into `OFFLOADED`, including detaches after failed restores.
 4. **Restore.** A start (`connect` / cold reconnect) of an `OFFLOADED`
    sandbox creates a `RECONNECT_SANDBOX` operation that picks an eligible
    host. The sandbox moves to `PROVISIONING` with progress phases
@@ -493,9 +492,11 @@ accept `waitMs` (0–25000). The server then holds a read that has nothing new
 (a pending operation, an empty output page of a running command, a result that
 is not ready yet) until the operation changes, and answers as soon as it does;
 otherwise it answers with the unchanged read when `waitMs` runs out. A
-long-poll counts as one request against the `/v1` budget. The server may answer
-earlier than `waitMs` (shutdown, or more than 16 held reads for one owner), so
-always look at the answer, not the elapsed time. The SDK does this for you.
+long-poll counts as one request against the `/v1` budget. Each server process
+can hold up to `SDK_LONG_POLL_OWNER_MAX` reads per owner (default 16) and 256
+across all owners. The server may answer before `waitMs` during shutdown or
+when either limit is reached. The SDK checks the response to decide whether
+to poll again.
 
 | Operation state                               | Meaning                                                                                           |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------- |
@@ -711,12 +712,17 @@ VM and unchanged by guest root.
 
 ## Metadata
 
-Optional string-only `metadata` at create: at most 32 keys (1–64 UTF-16 units),
+Optional string-only `metadata` at create or update: at most 32 keys (1–64 UTF-16 units),
 values of at most 1024 UTF-16 units, and 8,192 UTF-8 bytes of JSON in total
 (`sandbox.metadata_invalid` otherwise). Non-string values are rejected without
 coercion. NUL, malformed Unicode and prototype-related keys are refused. It
 is a label for you, never configuration: it cannot widen egress or change the
 guest.
+
+Use `PUT /v1/sandboxes/{id}` with `sandboxes:manage` to replace the entire map,
+for example with `{"metadata":{"team":"infra"}}`. Use `{"metadata":{}}` to
+clear it. Updates that omit `metadata` preserve the current map. Subsequent
+list filters see the replacement when the update commits.
 
 `GET /v1/sandboxes` discovers every visible non-deleted sandbox by default,
 including sandboxes still starting. `metadata` is one bounded
@@ -725,7 +731,7 @@ comma-separated state list. Listing also supports `templateRevisionId`, strict
 `startedAfter` (VM start time), and `order=asc|desc` on `(createdAt, id)`.
 Filtering and owner/key visibility happen in SQL before pagination. Reuse the opaque
 sandbox cursor only with the same owner, filters and order. The dashboard requests
-history explicitly; detail still reads any retained state. No metadata update exists.
+history explicitly; detail still reads any retained state.
 Metadata is validated on reads as well as writes; non-string historical values
 are not silently coerced. Logical `templateId`, exact `templateRevisionId` and
 `poolId` filters select stored identities. Filtering does not re-run placement.
@@ -988,4 +994,4 @@ timer or refused redispatch alone never proves absence or frees capacity.
 budgets and shared owner reservations; [pools](./pools.md) explains ranking and
 authorized fit diagnostics. Deploy matching server, SDK and daemon builds; see the [capacity and storage qualification](hosts.md#capacity-and-storage-qualification).
 
-SDK scopes separate creation (`sandboxes:create`), stop/reconnect/lease/rename (`sandboxes:manage`) and destruction (`sandboxes:destroy`). Capture also needs `templates:write`. Keys with **own sandboxes only** see and operate only on sandboxes originally created by that key; allowlist keys always have this restriction. Host commands are outside this restriction because the daemon is an Incus admin.
+SDK scopes separate creation (`sandboxes:create`), stop/reconnect/lease/metadata and name updates (`sandboxes:manage`) and destruction (`sandboxes:destroy`). Capture also needs `templates:write`. Keys with **own sandboxes only** see and operate only on sandboxes originally created by that key; allowlist keys always have this restriction. Host commands are outside this restriction because the daemon is an Incus admin.

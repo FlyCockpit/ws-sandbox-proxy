@@ -1003,6 +1003,8 @@ const RECOVER_END = "-- end wssp:recover";
 const RELAX_PREFIX = "-- wssp:relax";
 const TAG_LIVENESS_PREFIX = "-- wssp:tag-liveness";
 const TAG_LIVENESS_END = "-- end wssp:tag-liveness";
+const WEBHOOK_SANDBOX_FACTS_PREFIX = "-- wssp:webhook-sandbox-facts";
+const WEBHOOK_SANDBOX_FACTS_END = "-- end wssp:webhook-sandbox-facts";
 
 /**
  * @typedef {{ base: string, length?: number, precision?: number, scale?: number, array: boolean }} NormalizedType
@@ -1091,7 +1093,7 @@ function headerTokens(text) {
 }
 
 /**
- * Parse a `-- wssp:enum-remove|recover|relax <vN> …` header comment.
+ * Parse a versioned `-- wssp:<template> <vN> …` header comment.
  * Returns null for any other comment; `malformed: true` when the shape is
  * wrong; `version: null` when the version token is missing.
  */
@@ -1102,6 +1104,7 @@ export function parseTemplateHeader(line) {
     ["recover", RECOVER_PREFIX],
     ["relax", RELAX_PREFIX],
     ["tag-liveness", TAG_LIVENESS_PREFIX],
+    ["webhook-sandbox-facts", WEBHOOK_SANDBOX_FACTS_PREFIX],
   ];
   const match = kinds.find(([, prefix]) => text === prefix || text.startsWith(`${prefix} `));
   if (!match) return null;
@@ -1110,8 +1113,9 @@ export function parseTemplateHeader(line) {
   const version = typeof tokens?.[0] === "string" && /^v\d+$/.test(tokens[0]) ? tokens[0] : null;
   const malformed = { kind, version, malformed: true };
   if (!tokens || !version) return malformed;
-  // The tag-liveness block takes no parameters: its text is fixed.
-  if (kind === "tag-liveness") return tokens.length === 1 ? { kind, version } : malformed;
+  // These fixed-text blocks take no parameters.
+  if (kind === "tag-liveness" || kind === "webhook-sandbox-facts")
+    return tokens.length === 1 ? { kind, version } : malformed;
   let i = 1;
   const id = () => {
     const token = tokens[i];
@@ -1494,6 +1498,45 @@ function tagLivenessV1() {
   ].join("\n");
 }
 
+/** The workload trigger records creation and billing facts in the transition transaction. */
+function webhookSandboxFactsV1() {
+  return `${WEBHOOK_SANDBOX_FACTS_PREFIX} v1
+CREATE OR REPLACE FUNCTION public.wssp_webhook_sandbox_event() RETURNS trigger LANGUAGE plpgsql AS $wssp$
+DECLARE
+  from_state text := CASE WHEN TG_OP = 'UPDATE' THEN OLD.state::text END;
+  to_state text := NEW.state::text;
+  t text;
+  types text[] := '{}';
+BEGIN
+  IF to_regclass('public.webhook_endpoint') IS NULL OR to_regclass('public.webhook_event') IS NULL THEN RETURN NULL; END IF;
+  IF from_state IS NOT DISTINCT FROM to_state THEN RETURN NULL; END IF;
+  -- Managed sandboxes (CREDENTIAL_LOGIN, TEMPLATE_BUILD, TEMPLATE_VERIFY) emit no webhooks (MS0).
+  IF NEW.purpose::text <> 'WORKLOAD' THEN RETURN NULL; END IF;
+  -- Queue placement and idempotent replay preserve the original sandbox row.
+  IF TG_OP = 'INSERT' THEN types := types || 'sandbox.created'::text; END IF;
+  IF to_state = 'READY' THEN types := types || 'sandbox.ready'::text; END IF;
+  IF to_state = 'STOPPED' THEN types := types || 'sandbox.stopped'::text; END IF;
+  IF NEW."readyAt" IS NULL AND from_state = ANY(public.wssp_webhook_pre_ready_states())
+     AND (to_state = 'ERROR' OR (to_state = 'DELETED' AND NEW."lastErrorCode" IS NOT NULL)) THEN
+    types := types || 'sandbox.create_failed'::text;
+  END IF;
+  IF to_state = 'DELETED' THEN types := types || 'sandbox.destroyed'::text; END IF;
+  -- Every entry into OFFLOADED closes compute allocation, including recovery detaches.
+  IF to_state = 'OFFLOADED' THEN types := types || 'sandbox.offloaded'::text; END IF;
+  FOREACH t IN ARRAY types LOOP
+    IF EXISTS (SELECT 1 FROM webhook_endpoint e WHERE e."userId" = NEW."userId" AND e."disabledAt" IS NULL AND t = ANY(e.events)) THEN
+      INSERT INTO webhook_event (id, "userId", type, "sandboxId", "occurredAt", facts)
+      VALUES ('evt_' || replace(gen_random_uuid()::text, '-', ''), NEW."userId", t, NEW.id, clock_timestamp() AT TIME ZONE 'UTC',
+        jsonb_build_object('from', from_state, 'to', to_state, 'generation', NEW.generation, 'errorCode', NEW."lastErrorCode",
+          'cpuCount', NEW."cpuCount", 'memoryMiB', NEW."memoryMiB", 'diskGiB', NEW."diskGiB",
+          'templateRevisionId', NEW."templateRevisionId", 'metadata', NEW.metadata));
+    END IF;
+  END LOOP;
+  RETURN NULL;
+END $wssp$;
+${WEBHOOK_SANDBOX_FACTS_END}`;
+}
+
 /**
  * Every released template version. Generators always write
  * LATEST_TEMPLATE_VERSION; recognizers dispatch on the header's token, so a
@@ -1507,6 +1550,7 @@ export const TEMPLATES = Object.freeze({
     recoverBlock: recoverBlockV1,
     relax: relaxV1,
     tagLiveness: tagLivenessV1,
+    webhookSandboxFacts: webhookSandboxFactsV1,
   }),
 });
 
@@ -1593,6 +1637,15 @@ function recognizeTemplates(sql, parsed, { folder, file }) {
           continue;
         }
         candidates.push(["migration", set.tagLiveness()]);
+      } else if (header.kind === "webhook-sandbox-facts") {
+        if (file === "contract") {
+          problems.set(
+            index,
+            "wssp:webhook-sandbox-facts belongs in migration.sql only, never in contract.sql",
+          );
+          continue;
+        }
+        candidates.push(["migration", set.webhookSandboxFacts()]);
       } else {
         const full = { ...header, folder };
         try {
@@ -1603,7 +1656,14 @@ function recognizeTemplates(sql, parsed, { folder, file }) {
           continue;
         }
       }
-      const hit = candidates.find(([, text]) => at >= 0 && sql.startsWith(text, at));
+      const hit = candidates.find(
+        ([, text]) =>
+          at >= 0 &&
+          sql.startsWith(text, at) &&
+          (header.kind !== "webhook-sandbox-facts" ||
+            at + text.length === sql.length ||
+            sql[at + text.length] === "\n"),
+      );
       if (!hit) {
         problems.set(
           index,
@@ -2347,7 +2407,13 @@ export function catalogFromSql(input, start) {
       catalog.unparsed.push({ line: 1, text: `whole file: ${error.message}` });
       continue;
     }
-    for (const statement of parsed) foldStatement(catalog, sql, statement, Boolean(start));
+    const { templates } = recognizeTemplates(sql, parsed, { file: "any" });
+    const webhookReplacements = new Set(
+      templates.filter((t) => t.kind === "webhook-sandbox-facts").map((t) => t.index),
+    );
+    // The verified replacement leaves the structural catalog unchanged.
+    for (const [index, statement] of parsed.entries())
+      if (!webhookReplacements.has(index)) foldStatement(catalog, sql, statement, Boolean(start));
   }
   return catalog;
 }

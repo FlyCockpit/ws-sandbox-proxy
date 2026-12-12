@@ -4769,11 +4769,12 @@
                   },
                   "events": {
                     "minItems": 1,
-                    "maxItems": 10,
+                    "maxItems": 11,
                     "type": "array",
                     "items": {
                       "type": "string",
                       "enum": [
+                        "sandbox.created",
                         "sandbox.ready",
                         "sandbox.stopped",
                         "sandbox.create_failed",
@@ -5364,11 +5365,12 @@
                   },
                   "events": {
                     "minItems": 1,
-                    "maxItems": 10,
+                    "maxItems": 11,
                     "type": "array",
                     "items": {
                       "type": "string",
                       "enum": [
+                        "sandbox.created",
                         "sandbox.ready",
                         "sandbox.stopped",
                         "sandbox.create_failed",
@@ -17963,6 +17965,300 @@
             }
           }
         }
+      },
+      "post": {
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                  "slug": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+                  },
+                  "label": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "maxLeaseMs": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 300000,
+                        "maximum": 2073600000
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "unlimitedLeaseForShares": {
+                    "description": "Reserved for the dashboard. Any supplied value is forbidden."
+                  }
+                },
+                "required": [
+                  "slug",
+                  "label"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "operationId": "createPool",
+        "summary": "Create an owned pool. Requires an API key with access to all usable pools.",
+        "x-wssp-scopes": [
+          "pools:read",
+          "pools:write"
+        ],
+        "x-wssp-feature": "pools.write",
+        "parameters": [],
+        "responses": {
+          "201": {
+            "description": "Create an owned pool. Requires an API key with access to all usable pools.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Location": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pool"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error codes: OPERATION_RESULT_UNSUPPORTED, RESULT_CURSOR_INVALID, sandbox.vm_size_invalid, sandbox.disk_below_image, sandbox.metadata_invalid, sandbox.name_invalid, sandbox.egress_policy_invalid, lease_exceeds_policy, capacity_wait_exceeds_policy, BAD_REQUEST, sandbox.template_image_rejected, sandbox.capture_invalid, host_runtime_unsupported, UNSUPPORTED_CAPABILITY, sandbox.unsupported_capability, sandbox.tunnel_port_undeclared, sandbox.tunnel_ports_limit, webhook.destination_invalid, webhook.destination_blocked, template.build_recipe_invalid, template.build_context_required, template.build_context_too_large, template.build_context_mismatch, template.build_egress_mode_unavailable, credential.unavailable, credential.repin_confirm_erase, credential.value_invalid, credential.spec_too_large, definition.invalid, definition.spec_too_large, definition.schema_version_unsupported.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error codes: UNAUTHORIZED.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error codes: host.not_owned, key.self_revoke_forbidden, FORBIDDEN, template.community_key_scope.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error codes: host.command_not_found, sandbox.process_not_found, NOT_FOUND, sandbox.template_not_found, sandbox.host_not_found, sandbox.pool_not_found, sandbox.not_found, sandbox.operation_not_found, sandbox.tunnel_not_found, sandbox.tunnel_link_not_found, webhook.endpoint_not_found, webhook.delivery_not_found, credential.not_found, credential.account_not_found, credential.instance_not_found, credential.lease_not_found, credential.definition_not_found, credential.not_attached, credential.login_session_not_found.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error codes: host.agent_access_off, host.node_offline, host_queue.limit, host.file_outcome_unknown, OPERATION_RESULT_NOT_READY, RESULT_CURSOR_STALE, sandbox.process_exited, sandbox.process_stale, sandbox.process_not_started, sandbox.process_stdin_closed, sandbox.process_cancel_pending, sandbox.process_permission_denied, sandbox.process_unknown_outcome, sandbox.process_unavailable, sandbox.vm_size_unsupported, sandbox.vm_size_mismatch, sandbox.name_taken, sandbox.capacity_queue_full, sandbox.key_limit_reached, digest_key_changed, digest_key_unavailable, receipt_digest_pruned, CONFLICT, sandbox.idempotency_conflict, sandbox.state_conflict, sandbox.managed, sandbox.template_not_archived, sandbox.template_revision_tagged, sandbox.template_in_use, sandbox.template_image_missing, sandbox.template_unavailable, sandbox.template_revision_exists, sandbox.template_slug_exists, sandbox.template_image_unavailable, sandbox.template_store_unavailable, sandbox.capture_unsupported, sandbox.capture_policy_forbidden, sandbox.capture_busy, sandbox.disk_evicting, sandbox.restoring, restore_no_allowed_host, sandbox.disk_offloaded, sandbox.disk_unavailable, sandbox.host_forget_unsafe, sandbox.image_quota_exceeded, sandbox.pool_no_compatible_host, sandbox.pool_unavailable, sandbox.share_quota, sandbox.member_quota, sandbox.pool_policy_changed, sandbox.pool_full, sandbox.host_capacity, sandbox.host_draining, sandbox.host_delete_conflict, sandbox.host_unavailable, sandbox.invalid_transition, sandbox.host_capability_missing, sandbox.tunnel_not_ready, sandbox.tunnel_quota, TRANSFER_NOT_READY, webhook.endpoint_limit, webhook.endpoint_disabled, template.build_disabled, template.build_no_builder, template.build_concurrency, template.build_minutes_exhausted, template.build_not_cancellable, template.community_unavailable, template.community_managed, credential.in_use, credential.account_paused, credential.needs_login, credential.limit_reached, credential.repin_blocked, credential.definition_corrupt, credential.name_taken, credential.busy, credential.pending_drain, credential.recovery_required, credential.capture_in_progress, credential.host_forbidden, credential.env_conflict, credential.path_conflict, credential.proxy_not_enabled, credential.already_attached, credential.login_needs_consent, credential.login_requires_upload, credential.login_state.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "description": "On host.node_offline, capacity, quota and pool refusals with `retryable: true` (the deployment's `CAPACITY_RETRY_AFTER_SECONDS`). Never sent with `retryable: false`.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Error codes: PAYLOAD_TOO_LARGE.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Error codes: UNSUPPORTED_MEDIA_TYPE.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error codes: OPERATION_RESULT_QUOTA, TOO_MANY_REQUESTS, TRANSFER_QUOTA, template.build_context_busy.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error codes: INTERNAL_SERVER_ERROR.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/pools/{id}": {
@@ -18000,6 +18296,616 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PoolDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error codes: OPERATION_RESULT_UNSUPPORTED, RESULT_CURSOR_INVALID, sandbox.vm_size_invalid, sandbox.disk_below_image, sandbox.metadata_invalid, sandbox.name_invalid, sandbox.egress_policy_invalid, lease_exceeds_policy, capacity_wait_exceeds_policy, BAD_REQUEST, sandbox.template_image_rejected, sandbox.capture_invalid, host_runtime_unsupported, UNSUPPORTED_CAPABILITY, sandbox.unsupported_capability, sandbox.tunnel_port_undeclared, sandbox.tunnel_ports_limit, webhook.destination_invalid, webhook.destination_blocked, template.build_recipe_invalid, template.build_context_required, template.build_context_too_large, template.build_context_mismatch, template.build_egress_mode_unavailable, credential.unavailable, credential.repin_confirm_erase, credential.value_invalid, credential.spec_too_large, definition.invalid, definition.spec_too_large, definition.schema_version_unsupported.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error codes: UNAUTHORIZED.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error codes: host.not_owned, key.self_revoke_forbidden, FORBIDDEN, template.community_key_scope.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error codes: sandbox.pool_not_found.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error codes: host.agent_access_off, host.node_offline, host_queue.limit, host.file_outcome_unknown, OPERATION_RESULT_NOT_READY, RESULT_CURSOR_STALE, sandbox.process_exited, sandbox.process_stale, sandbox.process_not_started, sandbox.process_stdin_closed, sandbox.process_cancel_pending, sandbox.process_permission_denied, sandbox.process_unknown_outcome, sandbox.process_unavailable, sandbox.vm_size_unsupported, sandbox.vm_size_mismatch, sandbox.name_taken, sandbox.capacity_queue_full, sandbox.key_limit_reached, digest_key_changed, digest_key_unavailable, receipt_digest_pruned, CONFLICT, sandbox.idempotency_conflict, sandbox.state_conflict, sandbox.managed, sandbox.template_not_archived, sandbox.template_revision_tagged, sandbox.template_in_use, sandbox.template_image_missing, sandbox.template_unavailable, sandbox.template_revision_exists, sandbox.template_slug_exists, sandbox.template_image_unavailable, sandbox.template_store_unavailable, sandbox.capture_unsupported, sandbox.capture_policy_forbidden, sandbox.capture_busy, sandbox.disk_evicting, sandbox.restoring, restore_no_allowed_host, sandbox.disk_offloaded, sandbox.disk_unavailable, sandbox.host_forget_unsafe, sandbox.image_quota_exceeded, sandbox.pool_no_compatible_host, sandbox.pool_unavailable, sandbox.share_quota, sandbox.member_quota, sandbox.pool_policy_changed, sandbox.pool_full, sandbox.host_capacity, sandbox.host_draining, sandbox.host_delete_conflict, sandbox.host_unavailable, sandbox.invalid_transition, sandbox.host_capability_missing, sandbox.tunnel_not_ready, sandbox.tunnel_quota, TRANSFER_NOT_READY, webhook.endpoint_limit, webhook.endpoint_disabled, template.build_disabled, template.build_no_builder, template.build_concurrency, template.build_minutes_exhausted, template.build_not_cancellable, template.community_unavailable, template.community_managed, credential.in_use, credential.account_paused, credential.needs_login, credential.limit_reached, credential.repin_blocked, credential.definition_corrupt, credential.name_taken, credential.busy, credential.pending_drain, credential.recovery_required, credential.capture_in_progress, credential.host_forbidden, credential.env_conflict, credential.path_conflict, credential.proxy_not_enabled, credential.already_attached, credential.login_needs_consent, credential.login_requires_upload, credential.login_state.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "description": "On host.node_offline, capacity, quota and pool refusals with `retryable: true` (the deployment's `CAPACITY_RETRY_AFTER_SECONDS`). Never sent with `retryable: false`.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Error codes: PAYLOAD_TOO_LARGE.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Error codes: UNSUPPORTED_MEDIA_TYPE.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error codes: OPERATION_RESULT_QUOTA, TOO_MANY_REQUESTS, TRANSFER_QUOTA, template.build_context_busy.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error codes: INTERNAL_SERVER_ERROR.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                  "slug": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+                  },
+                  "label": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  },
+                  "maxLeaseMs": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 300000,
+                        "maximum": 2073600000
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "unlimitedLeaseForShares": {
+                    "description": "Reserved for the dashboard. Any supplied value is forbidden."
+                  },
+                  "ownHostsOnly": {
+                    "type": "boolean"
+                  },
+                  "preferOwnHosts": {
+                    "type": "boolean"
+                  },
+                  "capacityWaitMaxMs": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2073600000
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "capacityQueuePerKeyMax": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100000
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "capacityQueuePerOwnerMax": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 100000
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "disconnectGraceSeconds": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2592000
+                  },
+                  "memberImageCacheMaxGiB": {
+                    "anyOf": [
+                      {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 1048576
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "minProperties": 1
+              }
+            }
+          }
+        },
+        "operationId": "updatePool",
+        "summary": "Update an owned pool. Omitted fields are unchanged. Requires an API key with access to all usable pools.",
+        "x-wssp-scopes": [
+          "pools:read",
+          "pools:write"
+        ],
+        "x-wssp-feature": "pools.write",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Update an owned pool. Omitted fields are unchanged. Requires an API key with access to all usable pools.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pool"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Error codes: OPERATION_RESULT_UNSUPPORTED, RESULT_CURSOR_INVALID, sandbox.vm_size_invalid, sandbox.disk_below_image, sandbox.metadata_invalid, sandbox.name_invalid, sandbox.egress_policy_invalid, lease_exceeds_policy, capacity_wait_exceeds_policy, BAD_REQUEST, sandbox.template_image_rejected, sandbox.capture_invalid, host_runtime_unsupported, UNSUPPORTED_CAPABILITY, sandbox.unsupported_capability, sandbox.tunnel_port_undeclared, sandbox.tunnel_ports_limit, webhook.destination_invalid, webhook.destination_blocked, template.build_recipe_invalid, template.build_context_required, template.build_context_too_large, template.build_context_mismatch, template.build_egress_mode_unavailable, credential.unavailable, credential.repin_confirm_erase, credential.value_invalid, credential.spec_too_large, definition.invalid, definition.spec_too_large, definition.schema_version_unsupported.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Error codes: UNAUTHORIZED.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "WWW-Authenticate": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Error codes: host.not_owned, key.self_revoke_forbidden, FORBIDDEN, template.community_key_scope.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Error codes: sandbox.pool_not_found.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Error codes: host.agent_access_off, host.node_offline, host_queue.limit, host.file_outcome_unknown, OPERATION_RESULT_NOT_READY, RESULT_CURSOR_STALE, sandbox.process_exited, sandbox.process_stale, sandbox.process_not_started, sandbox.process_stdin_closed, sandbox.process_cancel_pending, sandbox.process_permission_denied, sandbox.process_unknown_outcome, sandbox.process_unavailable, sandbox.vm_size_unsupported, sandbox.vm_size_mismatch, sandbox.name_taken, sandbox.capacity_queue_full, sandbox.key_limit_reached, digest_key_changed, digest_key_unavailable, receipt_digest_pruned, CONFLICT, sandbox.idempotency_conflict, sandbox.state_conflict, sandbox.managed, sandbox.template_not_archived, sandbox.template_revision_tagged, sandbox.template_in_use, sandbox.template_image_missing, sandbox.template_unavailable, sandbox.template_revision_exists, sandbox.template_slug_exists, sandbox.template_image_unavailable, sandbox.template_store_unavailable, sandbox.capture_unsupported, sandbox.capture_policy_forbidden, sandbox.capture_busy, sandbox.disk_evicting, sandbox.restoring, restore_no_allowed_host, sandbox.disk_offloaded, sandbox.disk_unavailable, sandbox.host_forget_unsafe, sandbox.image_quota_exceeded, sandbox.pool_no_compatible_host, sandbox.pool_unavailable, sandbox.share_quota, sandbox.member_quota, sandbox.pool_policy_changed, sandbox.pool_full, sandbox.host_capacity, sandbox.host_draining, sandbox.host_delete_conflict, sandbox.host_unavailable, sandbox.invalid_transition, sandbox.host_capability_missing, sandbox.tunnel_not_ready, sandbox.tunnel_quota, TRANSFER_NOT_READY, webhook.endpoint_limit, webhook.endpoint_disabled, template.build_disabled, template.build_no_builder, template.build_concurrency, template.build_minutes_exhausted, template.build_not_cancellable, template.community_unavailable, template.community_managed, credential.in_use, credential.account_paused, credential.needs_login, credential.limit_reached, credential.repin_blocked, credential.definition_corrupt, credential.name_taken, credential.busy, credential.pending_drain, credential.recovery_required, credential.capture_in_progress, credential.host_forbidden, credential.env_conflict, credential.path_conflict, credential.proxy_not_enabled, credential.already_attached, credential.login_needs_consent, credential.login_requires_upload, credential.login_state.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "description": "On host.node_offline, capacity, quota and pool refusals with `retryable: true` (the deployment's `CAPACITY_RETRY_AFTER_SECONDS`). Never sent with `retryable: false`.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Error codes: PAYLOAD_TOO_LARGE.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Error codes: UNSUPPORTED_MEDIA_TYPE.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Error codes: OPERATION_RESULT_QUOTA, TOO_MANY_REQUESTS, TRANSFER_QUOTA, template.build_context_busy.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Error codes: INTERNAL_SERVER_ERROR.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Error codes: key.authority_changed, sandbox.host_reconnecting, SERVICE_UNAVAILABLE, sandbox.tunnel_unavailable, TRANSFER_IO.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              },
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deletePool",
+        "summary": "Delete an owned pool while preserving accepted work. Requires an API key with access to all usable pools.",
+        "x-wssp-scopes": [
+          "pools:read",
+          "pools:write"
+        ],
+        "x-wssp-feature": "pools.write",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Delete an owned pool while preserving accepted work. Requires an API key with access to all usable pools.",
+            "headers": {
+              "X-Request-Id": {
+                "description": "Server-generated request ID, also echoed in error bodies.",
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PoolDeleted"
                 }
               }
             }
@@ -22326,6 +23232,21 @@
                       }
                     ],
                     "description": "When a stopped disk is exported to the image store: `on_stop` (default), `after` a delay, or `on_pressure` (only when its host needs the space). Host pressure and `wssp host drain --offload` export early whatever the policy."
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "additionalProperties": {
+                      "type": "string",
+                      "maxLength": 1024
+                    },
+                    "maxProperties": 32,
+                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
+                    "x-wssp-maxSerializedBytes": 8192
                   }
                 },
                 "additionalProperties": false,
@@ -22339,6 +23260,11 @@
                     "required": [
                       "offload"
                     ]
+                  },
+                  {
+                    "required": [
+                      "metadata"
+                    ]
                   }
                 ]
               }
@@ -22346,7 +23272,7 @@
           }
         },
         "operationId": "updateSandbox",
-        "summary": "Rename a sandbox and/or change its offload policy. A name must be free among the owner's live sandboxes; neither change touches the VM. A policy change applies to the next export decision; an export already running finishes.",
+        "summary": "Update a sandbox's name, offload policy or metadata. Metadata replaces the entire map; an empty map clears it. A changed name must be free among the owner's live sandboxes. Offload policy applies to the next export decision.",
         "x-wssp-scopes": [
           "sandboxes:manage"
         ],
@@ -22364,7 +23290,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Rename a sandbox and/or change its offload policy. A name must be free among the owner's live sandboxes; neither change touches the VM. A policy change applies to the next export decision; an export already running finishes.",
+            "description": "Update a sandbox's name, offload policy or metadata. Metadata replaces the entire map; an empty map clears it. A changed name must be free among the owner's live sandboxes. Offload policy applies to the next export decision.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -34017,6 +34943,59 @@
     }
   },
   "webhooks": {
+    "sandbox.created": {
+      "post": {
+        "operationId": "webhook_sandbox_created",
+        "summary": "Delivered when `sandbox.created` occurs. At-least-once, unordered; dedupe by webhook-id.",
+        "security": [],
+        "parameters": [
+          {
+            "name": "webhook-id",
+            "in": "header",
+            "required": true,
+            "description": "Event id. Stable across retries and redeliveries: the dedupe key.",
+            "schema": {
+              "type": "string",
+              "pattern": "^evt_[0-9a-f]{32}$"
+            }
+          },
+          {
+            "name": "webhook-timestamp",
+            "in": "header",
+            "required": true,
+            "description": "Unix seconds when this attempt was signed. Reject values more than 300 s from your clock.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]+$"
+            }
+          },
+          {
+            "name": "webhook-signature",
+            "in": "header",
+            "required": true,
+            "description": "Space-separated `v1,<base64 HMAC-SHA256>` values over `<webhook-id>.<webhook-timestamp>.<raw body>`, keyed by the base64-decoded part of the `whsec_` secret. Two values during a rotation overlap.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookEventSandboxCreated"
+              }
+            }
+          }
+        },
+        "responses": {
+          "2XX": {
+            "description": "Accepted. Any other status, a redirect or a timeout is retried."
+          }
+        }
+      }
+    },
     "sandbox.ready": {
       "post": {
         "operationId": "webhook_sandbox_ready",
@@ -36605,6 +37584,24 @@
           "createdAt",
           "updatedAt",
           "memberCount"
+        ],
+        "additionalProperties": false
+      },
+      "PoolDeleted": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,64}$"
+          },
+          "deleted": {
+            "type": "boolean",
+            "const": true
+          }
+        },
+        "required": [
+          "id",
+          "deleted"
         ],
         "additionalProperties": false
       },
@@ -39727,6 +40724,7 @@
                 "hosts.execute",
                 "hosts.files",
                 "pools.read",
+                "pools.write",
                 "templates.read",
                 "sandboxes.read",
                 "operations.read",
@@ -40270,6 +41268,7 @@
                     "hosts:execute",
                     "hosts:files",
                     "pools:read",
+                    "pools:write",
                     "templates:read",
                     "templates:write",
                     "templates:build",
@@ -40365,6 +41364,7 @@
                 "hosts.execute",
                 "hosts.files",
                 "pools.read",
+                "pools.write",
                 "templates.read",
                 "sandboxes.read",
                 "operations.read",
@@ -40622,6 +41622,7 @@
                 "hosts:execute",
                 "hosts:files",
                 "pools:read",
+                "pools:write",
                 "templates:read",
                 "templates:write",
                 "templates:build",
@@ -41073,7 +42074,7 @@
                     "properties": {
                       "missingScopes": {
                         "minItems": 1,
-                        "maxItems": 25,
+                        "maxItems": 26,
                         "type": "array",
                         "items": {
                           "type": "string",
@@ -41082,6 +42083,7 @@
                             "hosts:execute",
                             "hosts:files",
                             "pools:read",
+                            "pools:write",
                             "templates:read",
                             "templates:write",
                             "templates:build",
@@ -42524,6 +43526,7 @@
             "items": {
               "type": "string",
               "enum": [
+                "sandbox.created",
                 "sandbox.ready",
                 "sandbox.stopped",
                 "sandbox.create_failed",
@@ -44950,6 +45953,185 @@
         ],
         "additionalProperties": false
       },
+      "WebhookEventSandboxCreated": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^evt_[0-9a-f]{32}$"
+          },
+          "type": {
+            "type": "string",
+            "const": "sandbox.created"
+          },
+          "schemaVersion": {
+            "type": "number",
+            "const": 1
+          },
+          "occurredAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "sandbox": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "description": "Sandbox name: a lowercase DNS label (1-63 characters of a-z, 0-9 and inner hyphens), unique among the owner's live sandboxes. Not UUID-shaped and not starting with `wssp-`.",
+                    "example": "quiet-otter"
+                  },
+                  "state": {
+                    "type": "string",
+                    "enum": [
+                      "REQUESTED",
+                      "SCHEDULED",
+                      "PROVISIONING",
+                      "READY",
+                      "STOPPING",
+                      "STOPPED",
+                      "RECLAIMING",
+                      "DELETED",
+                      "UNREACHABLE",
+                      "RECOVERED",
+                      "HOST_LOST",
+                      "ERROR",
+                      "WAITING_FOR_CAPACITY",
+                      "OFFLOADED"
+                    ]
+                  },
+                  "previousState": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "enum": [
+                          "REQUESTED",
+                          "SCHEDULED",
+                          "PROVISIONING",
+                          "READY",
+                          "STOPPING",
+                          "STOPPED",
+                          "RECLAIMING",
+                          "DELETED",
+                          "UNREACHABLE",
+                          "RECOVERED",
+                          "HOST_LOST",
+                          "ERROR",
+                          "WAITING_FOR_CAPACITY",
+                          "OFFLOADED"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "generation": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "hostId": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "templateId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                  },
+                  "templateRevisionId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                  },
+                  "originPoolId": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[A-Za-z0-9_-]{1,64}$"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "metadata": {
+                    "type": "object",
+                    "propertyNames": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    },
+                    "additionalProperties": {
+                      "type": "string",
+                      "maxLength": 1024
+                    },
+                    "maxProperties": 32,
+                    "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
+                    "x-wssp-maxSerializedBytes": 8192
+                  },
+                  "cpuCount": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32
+                  },
+                  "memoryMiB": {
+                    "type": "integer",
+                    "minimum": 512,
+                    "maximum": 65536,
+                    "multipleOf": 256
+                  },
+                  "diskGiB": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2048
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "state",
+                  "previousState",
+                  "generation",
+                  "hostId",
+                  "templateId",
+                  "templateRevisionId",
+                  "originPoolId",
+                  "metadata"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "sandbox"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "schemaVersion",
+          "occurredAt",
+          "data"
+        ],
+        "additionalProperties": false
+      },
       "WebhookEventSandboxReady": {
         "type": "object",
         "properties": {
@@ -45081,6 +46263,22 @@
                     "maxProperties": 32,
                     "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
                     "x-wssp-maxSerializedBytes": 8192
+                  },
+                  "cpuCount": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32
+                  },
+                  "memoryMiB": {
+                    "type": "integer",
+                    "minimum": 512,
+                    "maximum": 65536,
+                    "multipleOf": 256
+                  },
+                  "diskGiB": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2048
                   }
                 },
                 "required": [
@@ -45244,6 +46442,22 @@
                     "maxProperties": 32,
                     "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
                     "x-wssp-maxSerializedBytes": 8192
+                  },
+                  "cpuCount": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32
+                  },
+                  "memoryMiB": {
+                    "type": "integer",
+                    "minimum": 512,
+                    "maximum": 65536,
+                    "multipleOf": 256
+                  },
+                  "diskGiB": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2048
                   }
                 },
                 "required": [
@@ -45407,6 +46621,22 @@
                     "maxProperties": 32,
                     "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
                     "x-wssp-maxSerializedBytes": 8192
+                  },
+                  "cpuCount": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32
+                  },
+                  "memoryMiB": {
+                    "type": "integer",
+                    "minimum": 512,
+                    "maximum": 65536,
+                    "multipleOf": 256
+                  },
+                  "diskGiB": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2048
                   }
                 },
                 "required": [
@@ -45701,6 +46931,22 @@
                     "maxProperties": 32,
                     "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
                     "x-wssp-maxSerializedBytes": 8192
+                  },
+                  "cpuCount": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32
+                  },
+                  "memoryMiB": {
+                    "type": "integer",
+                    "minimum": 512,
+                    "maximum": 65536,
+                    "multipleOf": 256
+                  },
+                  "diskGiB": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2048
                   }
                 },
                 "required": [
@@ -45864,6 +47110,22 @@
                     "maxProperties": 32,
                     "description": "String metadata; keys use 1–64 UTF-16 units, values at most 1024; canonical JSON at most 8192 UTF-8 bytes. NUL, malformed Unicode and prototype-related keys are refused.",
                     "x-wssp-maxSerializedBytes": 8192
+                  },
+                  "cpuCount": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32
+                  },
+                  "memoryMiB": {
+                    "type": "integer",
+                    "minimum": 512,
+                    "maximum": 65536,
+                    "multipleOf": 256
+                  },
+                  "diskGiB": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 2048
                   }
                 },
                 "required": [

@@ -4,6 +4,7 @@ import {
   hostScopesNeedHostGrant,
   isTemplateOnSelectedHosts,
   MCP_ONLY_SCOPES,
+  poolsWriteNeedsAllUsable,
   SDK_KEY_CREDENTIALS_USE_NEEDS_LOGINS_CODE,
   SDK_KEY_TEMPLATE_NOT_ON_HOST_CODE,
   SDK_KEY_UNUSABLE_SCOPES_CODE,
@@ -34,7 +35,7 @@ export { SERVICE_SCOPES, type ServiceScope, unusableScopes };
  */
 export const SCOPE_GROUPS: readonly { id: string; scopes: readonly ServiceScope[] }[] = [
   { id: "hosts", scopes: ["hosts:read", "hosts:execute", "hosts:files"] },
-  { id: "pools", scopes: ["pools:read"] },
+  { id: "pools", scopes: ["pools:read", "pools:write"] },
   {
     id: "templates",
     scopes: ["templates:read", "templates:write", "templates:build", "templates:retire"],
@@ -151,6 +152,7 @@ export function draftProblemField(
     case "webhooksRequireAllOwned":
       return "scopes";
     case "unknownPool":
+    case "poolsWriteNeedsAllUsable":
       return "pools";
     default:
       return "resources";
@@ -233,6 +235,7 @@ export type SdkKeyDraftProblem =
   | "unknownHost"
   | "unknownTemplate"
   | "unknownPool"
+  | "poolsWriteNeedsAllUsable"
   | "credentialsUseNeedsLogins";
 
 export const CREDENTIAL_NAME_MAX = 120;
@@ -264,6 +267,9 @@ export function sdkKeyDraftProblems(
   else if (unusableScopes(draft.scopes).length > 0) problems.push("unusableScopes");
   if (webhooksScopeNeedsAllOwned(draft.scopes, draft.resourceMode, draft.poolMode))
     problems.push("webhooksRequireAllOwned");
+  const poolMode =
+    draft.poolMode ?? (draft.resourceMode === "ALL_OWNED" ? "ALL_USABLE" : "SELECTED");
+  if (poolsWriteNeedsAllUsable(draft.scopes, poolMode)) problems.push("poolsWriteNeedsAllUsable");
   if (credentialsUseNeedsLogins(draft.scopes, draft.resourceMode, draft.credentialIds ?? []))
     problems.push("credentialsUseNeedsLogins");
   if (hostScopesNeedHostGrant(draft.scopes, draft.resourceMode, draft.hostIds))
@@ -391,6 +397,7 @@ export type CredentialProblem =
   | "forbidden"
   | "invalid"
   | "rateLimited"
+  | "rateLimitAboveMax"
   | "generic";
 
 /** Map a failed credential mint/revoke to the explanation shown next to it. */
@@ -404,6 +411,7 @@ export function credentialProblem(error: unknown): CredentialProblem {
       : undefined;
   if (code === "agent_token.limit") return "agentLimit";
   if (code === "agent_token.expiry_policy") return "agentExpiryPolicy";
+  if (code === "sdk_key.rate_limit_above_max") return "rateLimitAboveMax";
   if (code === SDK_KEY_UNUSABLE_SCOPES_CODE) return "unusableScopes";
   if (code === SDK_KEY_TEMPLATE_NOT_ON_HOST_CODE) return "templateOffHost";
   if (code === SDK_KEY_WEBHOOKS_REQUIRES_ALL_OWNED_CODE) return "webhooksRequireAllOwned";

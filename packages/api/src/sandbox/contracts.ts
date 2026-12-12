@@ -520,7 +520,7 @@ export const setSandboxTimeoutInput = sandboxIdInput
 export type SetSandboxTimeoutInput = z.infer<typeof setSandboxTimeoutInput>;
 
 /**
- * Update (rename and/or offload policy): not an operation, so no idempotency
+ * Update (name, offload policy or metadata): not an operation, so no idempotency
  * key. `name` is checked by the service (`sandbox.name_invalid`), not the
  * input schema. At least one field.
  */
@@ -528,11 +528,13 @@ export const updateSandboxInput = sandboxIdInput
   .extend({
     name: z.string().max(256).optional(),
     offload: sandboxOffloadPolicySchema.optional(),
+    metadata: metadataSchema.optional(),
   })
   .strict()
   .refine(
-    (input) => input.name !== undefined || input.offload !== undefined,
-    "Set name, offload or both.",
+    (input) =>
+      input.name !== undefined || input.offload !== undefined || input.metadata !== undefined,
+    "Set at least one of name, offload or metadata.",
   );
 export type UpdateSandboxInput = z.infer<typeof updateSandboxInput>;
 

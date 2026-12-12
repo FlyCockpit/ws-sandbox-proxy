@@ -266,13 +266,14 @@ export async function sdkGetSandbox(
 export async function sdkUpdateSandbox(
   principal: Principal,
   id: string,
-  body: Pick<UpdateSandboxInput, "name" | "offload">,
+  body: Pick<UpdateSandboxInput, "name" | "offload" | "metadata">,
 ): Promise<SandboxDto> {
   return toSandboxDto(
     await updateSandbox(principal, {
       id,
       ...(body.name !== undefined ? { name: body.name } : {}),
       ...(body.offload !== undefined ? { offload: body.offload } : {}),
+      ...(body.metadata !== undefined ? { metadata: body.metadata } : {}),
     }),
   );
 }
@@ -325,7 +326,7 @@ export async function sdkListPools(owner: Principal, query: { cursor?: string; l
   const page = await listPools(owner, { ...query, limit: query.limit ?? PAGE_SIZE_DEFAULT });
   return { items: page.items.map(toPoolDto), nextCursor: page.nextCursor };
 }
-function toPoolDto(row: Awaited<ReturnType<typeof listPools>>["items"][number]) {
+export function toPoolDto(row: Awaited<ReturnType<typeof listPools>>["items"][number]) {
   return {
     id: row.id,
     slug: row.slug,

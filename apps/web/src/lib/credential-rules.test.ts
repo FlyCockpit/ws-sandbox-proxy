@@ -89,6 +89,23 @@ describe("scope dependencies", () => {
   });
 });
 
+it("allows pool management only as an explicit API-key scope with all usable pools", () => {
+  const scopes = ["pools:read", "pools:write"] as const;
+  const offered = (mode: "sdk" | "agent" | "consent") =>
+    offeredScopeGroups(mode, scopes).flatMap((group) => group.scopes);
+  expect(offered("sdk")).toEqual(scopes);
+  expect(offered("agent")).toEqual(["pools:read"]);
+  expect(offered("consent")).toEqual(["pools:read"]);
+  for (const preset of SCOPE_PRESETS) expect(presetScopes(preset)).not.toContain("pools:write");
+  expect(
+    sdkKeyDraftProblems(draft({ scopes, poolMode: "SELECTED" }), { hosts, templates }),
+  ).toEqual(["poolsWriteNeedsAllUsable"]);
+  expect(
+    sdkKeyDraftProblems(draft({ scopes, poolMode: "ALL_USABLE" }), { hosts, templates }),
+  ).toEqual([]);
+  expect(draftProblemField("poolsWriteNeedsAllUsable")).toBe("pools");
+});
+
 describe("credentials:use login allowlist", () => {
   const allowlist = {
     scopes: [

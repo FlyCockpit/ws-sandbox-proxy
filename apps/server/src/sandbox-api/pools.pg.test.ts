@@ -13,6 +13,8 @@ vi.mock("@wssp/env/server", () => ({
     RATE_LIMIT_RPC_POINTS: 10000,
     RATE_LIMIT_RPC_WINDOW_SECONDS: 60,
     RATE_LIMIT_SDK_IP_POINTS: 30000,
+    RATE_LIMIT_SDK_KEY_MAX_POINTS: 3000,
+    SDK_LONG_POLL_OWNER_MAX: 16,
     RATE_LIMIT_SDK_KEY_POINTS: 10000,
     RATE_LIMIT_SDK_OWNER_POINTS: 30000,
     SANDBOX_MAX_TIMEOUT_MS: 86400000,
@@ -32,15 +34,19 @@ vi.mock("rate-limiter-flexible", async (original) => {
 import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import {
+  keyInfoSchema,
+  poolDeletedSchema,
   poolDetailSchema,
   poolMemberPageSchema,
   poolPageSchema,
+  poolSchema,
   sandboxPageSchema,
 } from "@wssp/sandbox-contracts";
 import { Hono } from "hono";
 import { afterAll, expect, it, vi } from "vitest";
 import { deletePool } from "../../../../packages/api/src/sandbox/services/pools";
 import { createSandbox } from "../../../../packages/api/src/sandbox/services/sandboxes";
+import { createSdkKey } from "../../../../packages/api/src/sandbox/services/sdk-keys";
 import {
   allOwnedPoolKey,
   poolFixture,
@@ -254,4 +260,134 @@ it("T12 HTTP pool lease discovery is the best visible path and respects the key'
     data: { enabled: false },
   });
   expect((await lease(all.secret)).maxTimeoutMs).toBe(21_600_000);
+});
+
+it("native pool writes require both scopes, an all-usable mode and ownership", async () => {
+  const f = await poolFixture(db);
+  const other = await poolFixture(db);
+  const scopes = ["pools:read", "pools:write"] as const;
+  const mintInput = {
+    name: "native pools",
+    resourceMode: "ALL_OWNED" as const,
+    hostIds: [],
+    templateRevisionIds: [],
+  };
+  const key = await createSdkKey(f.owner, { ...mintInput, scopes: [...scopes] });
+  const reader = await createSdkKey(f.owner, { ...mintInput, scopes: ["pools:read"] });
+  const selectedInput = { ...mintInput, poolMode: "SELECTED" as const, poolIds: [f.pool.id] };
+  const selected = await createSdkKey(f.owner, { ...selectedInput, scopes: ["pools:read"] });
+  const write = (secret: string, method: string, id: string | null, body?: unknown) =>
+    app.request(id === null ? "/v1/pools" : `/v1/pools/${id}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${secret}`,
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const fields = { slug: "native", label: "Native pool" };
+  const forbidden = async (response: Response) => {
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: { code: "FORBIDDEN" } });
+  };
+  // Force the otherwise unmintable scope combinations to prove service checks
+  // from authenticated stored rows, independently of dashboard mint validation.
+  await db.inspect.sdkKey.update({ where: { id: selected.key.id }, data: { scopes: [...scopes] } });
+  for (const secret of [reader.secret, selected.secret]) {
+    await forbidden(await write(secret, "POST", null, fields));
+    await forbidden(await write(secret, "PATCH", f.pool.id, { label: "Denied" }));
+    await forbidden(await write(secret, "DELETE", f.pool.id));
+  }
+  await db.inspect.sdkKey.update({
+    where: { id: reader.key.id },
+    data: { scopes: ["pools:write"] },
+  });
+  await forbidden(await write(reader.secret, "POST", null, fields));
+  await forbidden(await write(reader.secret, "PATCH", f.pool.id, { label: "Denied" }));
+  await forbidden(await write(reader.secret, "DELETE", f.pool.id));
+
+  const missing = async (id: string, method: "PATCH" | "DELETE") => {
+    const response = await write(
+      key.secret,
+      method,
+      id,
+      method === "PATCH" ? { label: "Denied" } : undefined,
+    );
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: "sandbox.pool_not_found" } });
+  };
+  for (const method of ["PATCH", "DELETE"] as const) {
+    await missing(other.pool.id, method);
+    await missing("absent", method);
+  }
+  await db.inspect.share.create({
+    data: { poolId: other.pool.id, ownerUserId: other.id, granteeUserId: f.id },
+  });
+  expect((await request(key.secret, `/v1/pools/${other.pool.id}`)).status).toBe(200);
+  for (const method of ["PATCH", "DELETE"] as const) await missing(other.pool.id, method);
+
+  for (const unlimitedLeaseForShares of [true, false, null]) {
+    await forbidden(await write(key.secret, "POST", null, { ...fields, unlimitedLeaseForShares }));
+    await forbidden(await write(key.secret, "PATCH", f.pool.id, { unlimitedLeaseForShares }));
+  }
+  expect(await db.inspect.sandboxPool.count({ where: { userId: f.id } })).toBe(1);
+  expect(
+    await db.inspect.sandboxPool.findUniqueOrThrow({ where: { id: f.pool.id } }),
+  ).toMatchObject({
+    label: f.pool.label,
+    deletedAt: null,
+    unlimitedLeaseForShares: false,
+  });
+
+  const self = await request(key.secret, "/v1/key");
+  expect(self.status).toBe(200);
+  expect(keyInfoSchema.parse(await self.json()).scopes).toEqual(scopes);
+  const creation = await write(key.secret, "POST", null, fields);
+  expect(creation.status, await creation.clone().text()).toBe(201);
+  const pool = poolSchema.parse(await creation.json());
+  expect(creation.headers.get("Location")).toBe(`/v1/pools/${pool.id}`);
+  expect(pool).toMatchObject(fields);
+  const conflict = await write(key.secret, "POST", null, fields);
+  expect(conflict.status).toBe(409);
+  expect(await conflict.json()).toMatchObject({ error: { code: "CONFLICT" } });
+  expect((await write(key.secret, "PATCH", pool.id, { slug: f.pool.slug })).status).toBe(409);
+
+  const update = await write(key.secret, "PATCH", pool.id, {
+    label: "Updated",
+    maxLeaseMs: 300_000,
+  });
+  expect(update.status).toBe(200);
+  expect(poolSchema.parse(await update.json())).toMatchObject({
+    id: pool.id,
+    slug: fields.slug,
+    label: "Updated",
+    lease: { maxTimeoutMs: 300_000 },
+  });
+  const deletion = await write(key.secret, "DELETE", pool.id);
+  expect(deletion.status).toBe(200);
+  expect(poolDeletedSchema.parse(await deletion.json())).toEqual({ id: pool.id, deleted: true });
+  expect(
+    (await db.inspect.sandboxPool.findUniqueOrThrow({ where: { id: pool.id } })).deletedAt,
+  ).not.toBeNull();
+  await missing(pool.id, "DELETE");
+});
+
+it("mint refuses pools:write with selected pools", async () => {
+  const f = await poolFixture(db);
+  const refusal: unknown = await createSdkKey(f.owner, {
+    name: "invalid pool writer",
+    resourceMode: "ALL_OWNED",
+    hostIds: [],
+    templateRevisionIds: [],
+    poolMode: "SELECTED",
+    poolIds: [f.pool.id],
+    scopes: ["pools:read", "pools:write"],
+  }).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  expect(refusal).toMatchObject({
+    code: "BAD_REQUEST",
+    message: expect.stringMatching(/all usable pools/i),
+  });
 });

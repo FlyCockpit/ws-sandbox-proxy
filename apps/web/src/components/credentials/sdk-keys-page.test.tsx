@@ -213,6 +213,8 @@ vi.mock("@/utils/orpc", () => {
               lastUsedAt: null,
               revokedAt: null,
               expiresAt: input.expiresAt,
+              maxLiveSandboxes: input.maxLiveSandboxes,
+              requestsPerMinute: input.requestsPerMinute,
               createdAt: new Date(),
               hostAllowlist: (input.hostIds as string[]).map((id) => ({ id, slug: id, label: id })),
               revisionAllowlist: (input.templateRevisionIds as string[]).map((id) => ({
@@ -405,6 +407,84 @@ async function openMint(user: ReturnType<typeof userEvent.setup>, name = "ci", c
 
 const submit = (user: ReturnType<typeof userEvent.setup>) =>
   user.click(within(dialog()).getByRole("button", { name: enSdkKeys.mint.submit }));
+
+describe("SDK key mint limits", () => {
+  const labels = enSdkKeys.form.keyLimits;
+
+  it("omits both limits on a default mint", async () => {
+    const user = userEvent.setup();
+    mount();
+    await openMint(user, "default", false);
+    expect(within(dialog()).getByLabelText(labels.maxLiveSandboxes.label)).toHaveProperty(
+      "value",
+      "",
+    );
+    expect(within(dialog()).getByLabelText(labels.requestsPerMinute.label)).toHaveProperty(
+      "value",
+      "",
+    );
+    await submit(user);
+    await screen.findByText(enCredentials.reveal.onceWarning);
+    expect(calls("create")[0]?.input).not.toHaveProperty("maxLiveSandboxes");
+    expect(calls("create")[0]?.input).not.toHaveProperty("requestsPerMinute");
+  });
+
+  it("validates both limits inline, maps the server cap to the rate field, and shows saved values", async () => {
+    const user = userEvent.setup();
+    mount();
+    await openMint(user, "service", false);
+    const live = within(dialog()).getByLabelText(labels.maxLiveSandboxes.label);
+    const rate = within(dialog()).getByLabelText(labels.requestsPerMinute.label);
+    await user.type(live, "1001");
+    await user.type(rate, "1.5");
+    await submit(user);
+    expect(within(dialog()).getByText(labels.maxLiveSandboxes.invalid)).toBeTruthy();
+    expect(within(dialog()).getByText(labels.requestsPerMinute.invalid)).toBeTruthy();
+    expect(calls("create")).toHaveLength(0);
+    await waitFor(() => expect(document.activeElement).toBe(live));
+
+    await user.clear(live);
+    await user.type(live, "50");
+    await user.clear(rate);
+    await user.type(rate, "3001");
+    server.mintError = { status: 400, data: { code: "sdk_key.rate_limit_above_max" } };
+    await submit(user);
+    expect(await within(dialog()).findByText(labels.requestsPerMinute.aboveMax)).toBeTruthy();
+    await waitFor(() => expect(document.activeElement).toBe(rate));
+
+    await user.clear(rate);
+    await user.type(rate, "3002");
+    expect(within(dialog()).queryByText(labels.requestsPerMinute.aboveMax)).toBeNull();
+    server.mintError = {
+      status: 400,
+      data: { code: "sdk_key.rate_limit_above_max", maxRequestsPerMinute: 750 },
+    };
+    await submit(user);
+    const capMessage = labels.requestsPerMinute.aboveMaxWithLimit.replace("{{maximum}}", "750");
+    expect(await within(dialog()).findByText(capMessage)).toBeTruthy();
+
+    await user.clear(rate);
+    await user.type(rate, "750");
+    expect(within(dialog()).queryByText(capMessage)).toBeNull();
+    await submit(user);
+    await screen.findByText(enCredentials.reveal.onceWarning);
+    expect(calls("create").at(-1)?.input).toMatchObject({
+      maxLiveSandboxes: 50,
+      requestsPerMinute: 750,
+    });
+    expect(await screen.findByText("Up to 50 live sandboxes")).toBeTruthy();
+    expect(screen.getByText("750 requests per minute")).toBeTruthy();
+  });
+
+  it("does not expose either input on the agent mint form", async () => {
+    const user = userEvent.setup();
+    mount(true);
+    await user.click(await screen.findByRole("button", { name: enAgents.mint.action }));
+    await within(dialog()).findByLabelText(enCredentials.form.name);
+    expect(within(dialog()).queryByLabelText(labels.maxLiveSandboxes.label)).toBeNull();
+    expect(within(dialog()).queryByLabelText(labels.requestsPerMinute.label)).toBeNull();
+  });
+});
 
 describe("sdk key list", () => {
   it("a failed first load shows a retry that recovers", async () => {

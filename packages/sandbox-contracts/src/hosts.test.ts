@@ -26,6 +26,7 @@ it("keeps the service scope order and splits lifecycle mutation authority", () =
     "hosts:execute",
     "hosts:files",
     "pools:read",
+    "pools:write",
     "templates:read",
     "templates:write",
     "templates:build",

@@ -23,6 +23,8 @@ vi.mock("@wssp/env/server", () => ({
     RATE_LIMIT_SDK_IP_POINTS: 30_000,
     RATE_LIMIT_SDK_KEY_POINTS: 10_000,
     RATE_LIMIT_SDK_OWNER_POINTS: 30_000,
+    RATE_LIMIT_SDK_KEY_MAX_POINTS: 3000,
+    SDK_LONG_POLL_OWNER_MAX: 16,
     SANDBOX_MAX_TIMEOUT_MS: 86_400_000,
     TRANSFER_MAX_BYTES: 1_073_741_824,
   },
@@ -150,7 +152,9 @@ async function fixture(mode: Mode) {
     hostIds: [],
     templateRevisionIds: [],
     // webhooks:write needs ALL_OWNED + ALL_USABLE; not under test here.
-    scopes: API_KEY_SCOPES.filter((scope) => scope !== "webhooks:write"),
+    scopes: API_KEY_SCOPES.filter(
+      (scope) => scope !== "webhooks:write" && (mode !== "selected" || scope !== "pools:write"),
+    ),
   });
   const keyRow = await db.inspect.sdkKey.findUniqueOrThrow({
     where: { id: key.key.id },

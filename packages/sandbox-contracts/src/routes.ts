@@ -38,9 +38,11 @@ import {
   pageQuerySchema,
   poolCapacityQuerySchema,
   poolCapacitySchema,
+  poolDeletedSchema,
   poolDetailSchema,
   poolMemberPageSchema,
   poolPageSchema,
+  poolSchema,
   resourceIdParamsSchema,
   resourceIdSchema,
   type SdkFeature,
@@ -88,6 +90,7 @@ import {
   attachCredentialBodySchema,
   captureBodySchema,
   commandBodySchema,
+  createPoolBodySchema,
   createSandboxBodySchema,
   downloadBodySchema,
   emptyBodySchema,
@@ -108,6 +111,7 @@ import {
   teardownBodySchema,
   templateBodySchema,
   templateTagNameSchema,
+  updatePoolBodySchema,
   updateSandboxBodySchema,
 } from "./mutations";
 import { commandOutputPageSchema, outputQuerySchema } from "./output";
@@ -161,7 +165,7 @@ import {
 type ObjectSchema = z.ZodObject;
 
 export type SdkRoute = {
-  method: "get" | "post" | "delete" | "put";
+  method: "get" | "post" | "delete" | "put" | "patch";
   transport?: "upload" | "download";
   /** Request body is one binary chunk (uploads). */
   binary?: boolean;
@@ -1285,6 +1289,54 @@ export const JSON_ROUTES = {
     notFound: "sandbox.pool_not_found",
     paginated: false,
   },
+  createPool: {
+    method: "post",
+    path: "/v1/pools",
+    summary: "Create an owned pool. Requires an API key with access to all usable pools.",
+    feature: "pools.write",
+    scopes: ["pools:read", "pools:write"],
+    idempotency: false,
+    successStatus: 201,
+    body: createPoolBodySchema,
+    params: null,
+    query: emptyQuerySchema,
+    response: { name: "Pool", schema: poolSchema },
+    notFound: null,
+    paginated: false,
+    errors: ["CONFLICT"],
+  },
+  updatePool: {
+    method: "patch",
+    path: "/v1/pools/{id}",
+    summary:
+      "Update an owned pool. Omitted fields are unchanged. Requires an API key with access to all usable pools.",
+    feature: "pools.write",
+    scopes: ["pools:read", "pools:write"],
+    idempotency: false,
+    successStatus: 200,
+    body: updatePoolBodySchema,
+    params: resourceIdParamsSchema,
+    query: emptyQuerySchema,
+    response: { name: "Pool", schema: poolSchema },
+    notFound: "sandbox.pool_not_found",
+    paginated: false,
+    errors: ["CONFLICT"],
+  },
+  deletePool: {
+    method: "delete",
+    path: "/v1/pools/{id}",
+    summary:
+      "Delete an owned pool while preserving accepted work. Requires an API key with access to all usable pools.",
+    feature: "pools.write",
+    scopes: ["pools:read", "pools:write"],
+    idempotency: false,
+    successStatus: 200,
+    params: resourceIdParamsSchema,
+    query: emptyQuerySchema,
+    response: { name: "PoolDeleted", schema: poolDeletedSchema },
+    notFound: "sandbox.pool_not_found",
+    paginated: false,
+  },
   getPoolCapacity: {
     method: "get",
     path: "/v1/pools/{id}/capacity",
@@ -1444,7 +1496,7 @@ export const JSON_ROUTES = {
     method: "put",
     path: "/v1/sandboxes/{id}",
     summary:
-      "Rename a sandbox and/or change its offload policy. A name must be free among the owner's live sandboxes; neither change touches the VM. A policy change applies to the next export decision; an export already running finishes.",
+      "Update a sandbox's name, offload policy or metadata. Metadata replaces the entire map; an empty map clears it. A changed name must be free among the owner's live sandboxes. Offload policy applies to the next export decision.",
     feature: "sandboxes.manage",
     scopes: ["sandboxes:manage"],
     idempotency: false,
@@ -1455,7 +1507,12 @@ export const JSON_ROUTES = {
     response: { name: "Sandbox", schema: sandboxSchema },
     notFound: "sandbox.not_found",
     paginated: false,
-    errors: ["sandbox.name_taken", "sandbox.name_invalid"],
+    errors: [
+      "sandbox.name_taken",
+      "sandbox.name_invalid",
+      "sandbox.metadata_invalid",
+      "sandbox.managed",
+    ],
   },
   getSandboxTunnel: {
     method: "get",
@@ -1858,6 +1915,7 @@ export const SDK_FEATURE_ROUTES = {
   ],
   "hosts.files": ["readHostFile", "listHostFiles", "writeHostFile", "editHostFile"],
   "pools.read": ["listPools", "getPool", "listPoolMembers"],
+  "pools.write": ["createPool", "updatePool", "deletePool"],
   "pools.capacity": ["getPoolCapacity"],
   "sandboxes.capacityWait": ["createSandbox", "getSandbox", "getOperation", "destroySandbox"],
   "templates.read": ["listTemplates", "listTemplateRevisions", "listTemplateAvailability"],

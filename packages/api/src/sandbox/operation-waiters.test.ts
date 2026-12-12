@@ -7,7 +7,6 @@ import {
   notifyOperationsChanged,
   OPERATION_WAIT_GLOBAL_MAX,
   OPERATION_WAIT_MAX_WAKE_REREADS,
-  OPERATION_WAIT_OWNER_MAX,
   OPERATION_WAIT_PROGRESS_HOLD_MS,
   OPERATION_WAIT_RECHECK_MS,
   OPERATION_WAIT_THROTTLE_MS,
@@ -18,6 +17,11 @@ import {
   watchOperation,
   withOperationWait,
 } from "./operation-waiters";
+
+const { operationEnv } = vi.hoisted(() => ({
+  operationEnv: { RATE_LIMIT_SDK_KEY_MAX_POINTS: 3000, SDK_LONG_POLL_OWNER_MAX: 16 },
+}));
+vi.mock("@wssp/env/server", () => ({ env: operationEnv }));
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -111,7 +115,7 @@ describe("watchOperation", () => {
 
 describe("admission caps", () => {
   it("caps holds per owner and globally; releases are idempotent", () => {
-    const owner = Array.from({ length: OPERATION_WAIT_OWNER_MAX }, () =>
+    const owner = Array.from({ length: operationEnv.SDK_LONG_POLL_OWNER_MAX }, () =>
       admitOperationWaiter("owner-a"),
     );
     expect(owner.every(Boolean)).toBe(true);
@@ -129,6 +133,25 @@ describe("admission caps", () => {
     expect(many.every(Boolean)).toBe(true);
     expect(admitOperationWaiter("owner-new")).toBeNull();
     for (const release of many) release?.();
+  });
+
+  it("uses the deployment's owner limit and admits again after a release", () => {
+    operationEnv.SDK_LONG_POLL_OWNER_MAX = 1;
+    const first = admitOperationWaiter("owner-a");
+    const other = admitOperationWaiter("owner-b");
+    try {
+      expect(first).not.toBeNull();
+      expect(admitOperationWaiter("owner-a")).toBeNull();
+      expect(other).not.toBeNull();
+      first?.();
+      const again = admitOperationWaiter("owner-a");
+      expect(again).not.toBeNull();
+      again?.();
+    } finally {
+      first?.();
+      other?.();
+      operationEnv.SDK_LONG_POLL_OWNER_MAX = 16;
+    }
   });
 });
 
@@ -395,7 +418,7 @@ describe("withOperationWait", () => {
   });
 
   it("over the owner cap the read answers at once (no 429)", async () => {
-    const releases = Array.from({ length: OPERATION_WAIT_OWNER_MAX }, () =>
+    const releases = Array.from({ length: operationEnv.SDK_LONG_POLL_OWNER_MAX }, () =>
       admitOperationWaiter("owner-a"),
     );
     const { read } = scripted(pending);

@@ -1,5 +1,5 @@
 import { DEFAULT_LOCALE, type Locale } from "@wssp/config/locales";
-import { SDK_SCOPES } from "@wssp/sandbox-contracts";
+import { API_KEY_ONLY_SCOPES, SDK_SCOPES, type SdkScope } from "@wssp/sandbox-contracts";
 
 export const MCP_ACCESS_TOKEN_LIFETIME_SECONDS = 10 * 60;
 
@@ -14,15 +14,10 @@ export const MCP_CIMD_REGISTRATION_POLICY = {
   dynamicClientRegistration: true,
 } as const;
 
-/**
- * `sandboxes:connect` (CLI shells) and `templates:retire` (native `/v1`
- * template archive, retirement and delete; MCP uses `templates:write` +
- * `setup:write`) are never MCP scopes: agent tokens and OAuth grants cannot
- * hold them.
- */
-type McpSdkScope = Exclude<(typeof SDK_SCOPES)[number], "sandboxes:connect" | "templates:retire">;
-const MCP_SDK_SCOPES: readonly McpSdkScope[] = SDK_SCOPES.filter(
-  (scope): scope is McpSdkScope => scope !== "sandboxes:connect" && scope !== "templates:retire",
+// Every published MCP catalog excludes scopes that a backing grant cannot hold.
+type McpSdkScope = Exclude<SdkScope, (typeof API_KEY_ONLY_SCOPES)[number]>;
+const MCP_SDK_SCOPES = SDK_SCOPES.filter(
+  (scope): scope is McpSdkScope => !API_KEY_ONLY_SCOPES.some((apiOnly) => apiOnly === scope),
 );
 
 export const MCP_SCOPES = [...MCP_SDK_SCOPES, "offline_access"] as const;

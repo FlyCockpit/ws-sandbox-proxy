@@ -34,6 +34,8 @@ vi.mock("@wssp/env/server", () => ({
     RATE_LIMIT_RPC_POINTS: 10000,
     RATE_LIMIT_RPC_WINDOW_SECONDS: 60,
     RATE_LIMIT_SDK_IP_POINTS: 30_000,
+    RATE_LIMIT_SDK_KEY_MAX_POINTS: 3000,
+    SDK_LONG_POLL_OWNER_MAX: 16,
     RATE_LIMIT_SDK_KEY_POINTS: 10_000,
     RATE_LIMIT_SDK_OWNER_POINTS: 30_000,
   },
@@ -164,6 +166,7 @@ const routeIds = SDK_ROUTE_IDS.filter(
     // (templates.pg.test.ts covers it).
     id !== "deleteTemplate" &&
     SDK_ROUTES[id].feature !== "webhooks.write" &&
+    SDK_ROUTES[id].feature !== "pools.write" &&
     // Host routes answer directly (no receipt); host-access tests cover them.
     !SDK_ROUTES[id].path.startsWith("/v1/hosts/") &&
     SDK_ROUTES[id].feature !== "templates.build" &&
@@ -776,9 +779,9 @@ it("rechecks owner, creating key and revocation while retained replay survives f
     const restricted = await createSdkKey(f.owner, {
       name: "restricted",
       scopes: API_KEY_SCOPES.filter(
-        // An allowlist key can hold neither webhooks:write (all-owned only) nor
-        // credentials:use without an allowlisted login.
-        (scope) => scope !== "webhooks:write" && scope !== "credentials:use",
+        // These fixtures use the default selected pool and login grants.
+        (scope) =>
+          scope !== "webhooks:write" && scope !== "credentials:use" && scope !== "pools:write",
       ),
       resourceMode: "ALLOWLIST",
       hostIds: [f.host.id],
@@ -1211,9 +1214,9 @@ it.each(["host", "revision"] as const)(
     const key = await createSdkKey(f.owner, {
       name: "matrix",
       scopes: API_KEY_SCOPES.filter(
-        // An allowlist key can hold neither webhooks:write (all-owned only) nor
-        // credentials:use without an allowlisted login.
-        (scope) => scope !== "webhooks:write" && scope !== "credentials:use",
+        // These fixtures use the default selected pool and login grants.
+        (scope) =>
+          scope !== "webhooks:write" && scope !== "credentials:use" && scope !== "pools:write",
       ),
       resourceMode: "ALLOWLIST",
       hostIds: [f.host.id],
@@ -1328,9 +1331,9 @@ it("3B typed non-sandbox action receipt requires its exact revision grant", asyn
   const key = await createSdkKey(f.owner, {
     name: "typed-receipt",
     scopes: API_KEY_SCOPES.filter(
-      // An allowlist key can hold neither webhooks:write (all-owned only) nor
-      // credentials:use without an allowlisted login.
-      (scope) => scope !== "webhooks:write" && scope !== "credentials:use",
+      // These fixtures use the default selected pool and login grants.
+      (scope) =>
+        scope !== "webhooks:write" && scope !== "credentials:use" && scope !== "pools:write",
     ),
     resourceMode: "ALLOWLIST",
     hostIds: [f.host.id],
@@ -1373,9 +1376,9 @@ it("3E a logical ID or resourceId fallback never authorizes an exact revision re
   const key = await createSdkKey(f.owner, {
     name: "exact",
     scopes: API_KEY_SCOPES.filter(
-      // An allowlist key can hold neither webhooks:write (all-owned only) nor
-      // credentials:use without an allowlisted login.
-      (scope) => scope !== "webhooks:write" && scope !== "credentials:use",
+      // These fixtures use the default selected pool and login grants.
+      (scope) =>
+        scope !== "webhooks:write" && scope !== "credentials:use" && scope !== "pools:write",
     ),
     resourceMode: "ALLOWLIST",
     hostIds: [f.host.id],
@@ -1413,9 +1416,9 @@ it("3E an interrupted append keeps a visible logical context and replays UNKNOWN
   const key = await createSdkKey(f.owner, {
     name: "append",
     scopes: API_KEY_SCOPES.filter(
-      // An allowlist key can hold neither webhooks:write (all-owned only) nor
-      // credentials:use without an allowlisted login.
-      (scope) => scope !== "webhooks:write" && scope !== "credentials:use",
+      // These fixtures use the default selected pool and login grants.
+      (scope) =>
+        scope !== "webhooks:write" && scope !== "credentials:use" && scope !== "pools:write",
     ),
     resourceMode: "ALLOWLIST",
     hostIds: [f.host.id],

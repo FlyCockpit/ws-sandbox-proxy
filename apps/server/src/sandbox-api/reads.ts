@@ -26,8 +26,15 @@ import {
   sdkListTemplateRevisions,
   sdkListTemplates,
   toHostDto,
+  toPoolDto,
 } from "@wssp/api/sandbox/sdk-reads";
 import { getSandboxCapabilities } from "@wssp/api/sandbox/services/capabilities";
+
+import {
+  createPoolFromApi,
+  deletePoolFromApi,
+  updatePoolFromApi,
+} from "@wssp/api/sandbox/services/pools";
 import { getCommandOutput } from "@wssp/api/sandbox/services/sandboxes";
 import { getSelfKey, revokeSelfKey } from "@wssp/api/sandbox/services/self-key";
 import { tunnelConfigured } from "@wssp/api/sandbox/tunnels/config";
@@ -119,6 +126,7 @@ const CREATED_LOCATION: Partial<Record<JsonRouteId, (value: unknown) => string>>
   createCredentialDefinition: (value) =>
     `/v1/credential-definitions/${(value as { id: string }).id}`,
   createCredential: (value) => `/v1/credentials/${(value as { id: string }).id}`,
+  createPool: (value) => `/v1/pools/${(value as { id: string }).id}`,
 };
 
 /**
@@ -216,6 +224,10 @@ export function sdkReadHandlers(registered: readonly SdkRouteId[]): RouteHandler
     },
     listPools: (principal, { query }) => sdkListPools(principal, query),
     getPool: (principal, { params }) => sdkGetPool(principal, params.id),
+    createPool: async (principal, { body }) => toPoolDto(await createPoolFromApi(principal, body)),
+    updatePool: async (principal, { params, body }) =>
+      toPoolDto(await updatePoolFromApi(principal, { ...body, id: params.id })),
+    deletePool: (principal, { params }) => deletePoolFromApi(principal, params),
     listPoolMembers: (principal, { params, query }) =>
       sdkListPoolMembers(principal, params.id, query),
     getPoolCapacity: (principal, { params, query }) =>

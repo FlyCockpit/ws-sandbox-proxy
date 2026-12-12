@@ -139,6 +139,7 @@ it.each(["maxMemoryMiB", "maxVcpu", "maxDiskGiB"] as const)(
           (scope) =>
             scope !== "webhooks:write" &&
             scope !== "credentials:use" &&
+            scope !== "pools:write" &&
             scope !== "hosts:execute" &&
             scope !== "hosts:files",
         ),
@@ -424,6 +425,7 @@ it("SDK foreign-host exemption is recomputed for a reused context and cannot out
       (scope) =>
         scope !== "webhooks:write" &&
         scope !== "credentials:use" &&
+        scope !== "pools:write" &&
         scope !== "hosts:execute" &&
         scope !== "hosts:files",
     ),
@@ -525,6 +527,7 @@ it("the creating P-only SDK key loses use after P to Q attribution (warm and col
       (scope) =>
         scope !== "webhooks:write" &&
         scope !== "credentials:use" &&
+        scope !== "pools:write" &&
         scope !== "hosts:execute" &&
         scope !== "hosts:files",
     ),

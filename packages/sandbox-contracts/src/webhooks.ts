@@ -15,6 +15,7 @@ import {
 } from "./dto";
 import { metadataSchema } from "./metadata";
 import { sandboxNameSchema } from "./sandbox-name";
+import { vmSizeSchema } from "./vm-size";
 
 /**
  * Public webhook contract (payload v1). Endpoints, deliveries and the event
@@ -30,6 +31,7 @@ import { sandboxNameSchema } from "./sandbox-name";
  * instance needs a new login); they carry ids and a reason code only.
  */
 export const WEBHOOK_EVENT_TYPES = [
+  "sandbox.created",
   "sandbox.ready",
   "sandbox.stopped",
   "sandbox.create_failed",
@@ -263,7 +265,7 @@ export const webhookSandboxDataSchema = z
     sandbox: z
       .object({
         id: resourceIdSchema,
-        /** The sandbox's name when the event is delivered (a later rename shows on retries). */
+        /** The sandbox's name at initial rendering. Retries reuse the rendered body. */
         name: sandboxNameSchema,
         state: z.enum(SANDBOX_STATES),
         previousState: z.enum(SANDBOX_STATES).nullable(),
@@ -273,6 +275,8 @@ export const webhookSandboxDataSchema = z
         templateRevisionId: resourceIdSchema,
         originPoolId: resourceIdSchema.nullable(),
         metadata: metadataSchema,
+        // Frozen deliveries created before size was added can still be replayed.
+        ...vmSizeSchema.partial().shape,
       })
       .strict(),
   })
@@ -337,6 +341,7 @@ const envelope = <T extends string, D extends z.ZodType>(type: T, data: D) =>
     .strict();
 
 export const webhookEventSchemas = {
+  "sandbox.created": envelope("sandbox.created", webhookSandboxDataSchema),
   "sandbox.ready": envelope("sandbox.ready", webhookSandboxDataSchema),
   "sandbox.stopped": envelope("sandbox.stopped", webhookSandboxDataSchema),
   "sandbox.create_failed": envelope("sandbox.create_failed", webhookCreateFailedDataSchema),
@@ -357,6 +362,7 @@ export const webhookEventSchemas = {
 } as const satisfies Record<WebhookEventType, z.ZodType>;
 
 export const webhookEventPayloadSchema = z.discriminatedUnion("type", [
+  webhookEventSchemas["sandbox.created"],
   webhookEventSchemas["sandbox.ready"],
   webhookEventSchemas["sandbox.stopped"],
   webhookEventSchemas["sandbox.create_failed"],

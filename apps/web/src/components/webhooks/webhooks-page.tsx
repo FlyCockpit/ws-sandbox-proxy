@@ -41,7 +41,7 @@ export function invalidateWebhooks(queryClient: QueryClient) {
 export const DEFAULT_WEBHOOK_DRAFT: WebhookDraft = {
   url: "",
   description: "",
-  events: ["sandbox.ready", "sandbox.create_failed", "sandbox.destroyed"],
+  events: ["sandbox.created", "sandbox.ready", "sandbox.create_failed", "sandbox.destroyed"],
   kinds: "default",
 };
 

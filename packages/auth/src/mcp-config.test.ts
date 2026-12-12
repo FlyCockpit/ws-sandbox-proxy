@@ -1,4 +1,4 @@
-import { SDK_SCOPES } from "@wssp/sandbox-contracts";
+import { API_KEY_ONLY_SCOPES, SDK_SCOPES } from "@wssp/sandbox-contracts";
 import { expect, it } from "vitest";
 import {
   MCP_CLIENT_REGISTRATION_ALLOWED_EXTRA_SCOPES,
@@ -7,20 +7,18 @@ import {
   MCP_SCOPES,
 } from "./mcp-config";
 
-it("API-key-only scopes (sandboxes:connect, templates:retire) are never MCP scopes; every other SDK scope is", () => {
-  const excluded = new Set(["sandboxes:connect", "templates:retire"]);
-  for (const list of [
-    MCP_SCOPES,
-    MCP_RESOURCE_SCOPES,
-    MCP_CLIENT_REGISTRATION_ALLOWED_EXTRA_SCOPES,
-  ]) {
-    expect(list as readonly string[]).not.toContain("sandboxes:connect");
-    expect(list as readonly string[]).not.toContain("templates:retire");
-  }
-  expect([...MCP_RESOURCE_SCOPES].sort()).toEqual(
-    SDK_SCOPES.filter((scope) => !excluded.has(scope)).sort(),
+it("excludes every API-key-only scope from OAuth discovery and registration", () => {
+  expect(API_KEY_ONLY_SCOPES).toEqual(
+    expect.arrayContaining(["sandboxes:connect", "templates:retire", "pools:write"]),
   );
-  expect(MCP_SCOPES).toContain("offline_access");
+  const resourceScopes = SDK_SCOPES.filter(
+    (scope) => !API_KEY_ONLY_SCOPES.some((apiOnly) => apiOnly === scope),
+  );
+  expect(MCP_RESOURCE_SCOPES).toEqual(resourceScopes);
+  expect(MCP_CLIENT_REGISTRATION_ALLOWED_EXTRA_SCOPES).toEqual(resourceScopes);
+  expect(MCP_SCOPES).toEqual([...resourceScopes, "offline_access"]);
+  for (const scope of API_KEY_ONLY_SCOPES)
+    expect(MCP_CLIENT_REGISTRATION_DEFAULT_SCOPES).not.toContain(scope);
 });
 
 it("setup:write (MCP-only) is an MCP scope clients may register, never a default", () => {

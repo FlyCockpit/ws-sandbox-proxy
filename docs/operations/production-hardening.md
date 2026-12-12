@@ -17,9 +17,14 @@ Walk this checklist before taking real traffic. Pair it with
   without it when signup or verification needs email.
 - Rate limiters stay enabled (`apps/server/src/rate-limit.ts` and
   `apps/server/src/sandbox-api/middleware.ts`). Native `/v1` uses separate
-  fail-closed Redis IP/key/owner budgets, each tuned by its own
-  `RATE_LIMIT_SDK_*_POINTS` variable (per 60 s); see the
-  [HTTP contract](../design/native-http-contract.md).
+  fail-closed Redis budgets per 60 seconds. Every request passes
+  `RATE_LIMIT_SDK_IP_POINTS` before authentication. Raise it for a control
+  plane sharing one egress IP. Ordinary keys use `RATE_LIMIT_SDK_KEY_POINTS`
+  and `RATE_LIMIT_SDK_OWNER_POINTS`. `RATE_LIMIT_SDK_KEY_MAX_POINTS` caps
+  service keys and gives each owner separate aggregates for output reads and
+  other routes. `SDK_LONG_POLL_OWNER_MAX` caps held reads per owner within
+  the 256 process-wide slots. See the
+  [HTTP contract](../design/native-http-contract.md#resource-limits).
 - CSRF stays on for `/rpc` and cookie OpenAPI procedures, including same-origin
   requests (`CORS_ORIGIN` does not control this check).
 - Forced 2FA defaults in `packages/auth/src/two-factor-policy.ts` stay on for

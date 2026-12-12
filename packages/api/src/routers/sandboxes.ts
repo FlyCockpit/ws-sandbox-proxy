@@ -257,7 +257,7 @@ export const sandboxesRouter = {
       return setSandboxTimeout(sessionPrincipal(context.session.user.id), input);
     }),
 
-  /** Rename. The service charges the ordinary budget and checks the name. */
+  /** Update sandbox properties under the ordinary write budget. */
   updateSandbox: protectedProcedure
     .input(updateSandboxInput)
     .handler(async ({ input, context }) => {

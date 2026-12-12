@@ -192,6 +192,11 @@ export function isApiRetireActor(p: Principal): boolean {
   }
 }
 
+/** Native pool writes are a kind-API credential action. */
+export function isApiPoolWriteActor(p: Principal): boolean {
+  return p.kind === "sdkKey" && p.credentialKind === "API";
+}
+
 /** The agent credential (agent token or OAuth grant) a setup receipt belongs
  * to; null for sessions, API keys and builds. */
 export function agentKeyIdOf(p: Principal): string | null {
@@ -338,10 +343,10 @@ export function buildIdOf(p: Principal | AuthorizingPrincipal): string | null {
 /** The SDK key a principal calls as, or null. A session holds no key. A build
  * records its accepting key but never acts as it: it creates managed VMs, which
  * the key's live-sandbox limit does not count, and has no key self-routes. */
-export function callingKeyOf(p: Principal): { readonly keyId: string } | null {
+export function callingKeyOf(p: Principal): Extract<Principal, { kind: "sdkKey" }> | null {
   switch (p.kind) {
     case "sdkKey":
-      return { keyId: p.keyId };
+      return p;
     case "session":
     case "build":
       return null;

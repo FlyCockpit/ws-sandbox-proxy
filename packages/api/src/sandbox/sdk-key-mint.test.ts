@@ -32,6 +32,25 @@ describe("mint grant provenance", () => {
     poolIds: [],
     credentialIds: [],
   } as const;
+  it.each(["request", "stored"] as const)(
+    "requires all usable pools for %s pool writes",
+    (source) => {
+      const scopes = ["pools:read", "pools:write"] as const;
+      expect(() =>
+        assertMintableGrant(
+          [...scopes],
+          { ...grant, poolMode: "SELECTED", poolIds: ["pool"] },
+          source,
+        ),
+      ).toThrow(
+        expect.objectContaining({
+          code: "BAD_REQUEST",
+          message: "pools:write needs a key with access to all usable pools.",
+        }),
+      );
+      expect(() => assertMintableGrant([...scopes], grant, source)).not.toThrow();
+    },
+  );
   it.each([
     [
       "credentialIds",

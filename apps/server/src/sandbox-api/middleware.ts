@@ -4,7 +4,7 @@ import { createProcedureBudget } from "@wssp/api/lib/procedure-budget";
 import { requestInputRefusal } from "@wssp/api/lib/request-input";
 import { authorizeServiceIntent } from "@wssp/api/lib/sdk-key-access";
 import { env } from "@wssp/env/server";
-import { assertUniqueInputMapKeys, JSON_BODY_MAX_BYTES } from "@wssp/sandbox-contracts";
+import { assertUniqueInputMapKeys, JSON_BODY_MAX_BYTES, SDK_ROUTES } from "@wssp/sandbox-contracts";
 import { Hono, type MiddlewareHandler } from "hono";
 import { resolveClientIp } from "../client-ip.js";
 import { createPathOnlyRequestLogger } from "../request-logger.js";
@@ -29,12 +29,16 @@ const SDK_BUDGET_WINDOW_SECONDS = 60;
  * from `RATE_LIMIT_SDK_{IP,KEY,OWNER}_POINTS` (defaults 300 / 100 / 300); /v1
  * deliberately does not follow the RPC family (`RATE_LIMIT_RPC_*`) scaling.
  */
-function budget(dimension: "ip" | "key" | "owner", points: number) {
+function budget(
+  dimension: "ip" | "key" | "owner" | "key-output" | "service-owner" | "service-owner-output",
+  points: number,
+) {
   // The env schema enforces this; a mocked or hand-built env must not yield a
   // limiter with NaN/0 points (0 would lock /v1 out, NaN would never count).
   if (!Number.isSafeInteger(points) || points <= 0) {
+    const setting = dimension.includes("-") ? "KEY_MAX" : dimension.toUpperCase();
     throw new TypeError(
-      `[sandbox-api] RATE_LIMIT_SDK_${dimension.toUpperCase()}_POINTS must be a positive integer, got ${points}.`,
+      `[sandbox-api] RATE_LIMIT_SDK_${setting}_POINTS must be a positive integer, got ${points}.`,
     );
   }
   return createProcedureBudget({
@@ -48,6 +52,11 @@ function budget(dimension: "ip" | "key" | "owner", points: number) {
     redactErrors: true,
   });
 }
+
+// Mirrors the router: Hono matches the decoded path, `{id}` is one segment,
+// and HEAD dispatches to the GET handler. Every request the output handler
+// would run is therefore an output read (encoded spellings included).
+const outputReadPath = new RegExp(`^${SDK_ROUTES.getCommandOutput.path.replace("{id}", "[^/]+")}$`);
 
 /** Absolute deadline for one JSON body read; a stalled sender loses its slot. */
 const JSON_BODY_READ_DEADLINE_MS = 60_000;
@@ -170,6 +179,11 @@ export function createSandboxApi(
   const ipBudget = budget("ip", env.RATE_LIMIT_SDK_IP_POINTS);
   const keyBudget = budget("key", env.RATE_LIMIT_SDK_KEY_POINTS);
   const ownerBudget = budget("owner", env.RATE_LIMIT_SDK_OWNER_POINTS);
+  const serviceMax = env.RATE_LIMIT_SDK_KEY_MAX_POINTS;
+  const serviceOwnerBudget = budget("service-owner", serviceMax);
+  const serviceOwnerOutputBudget = budget("service-owner-output", serviceMax);
+  const serviceKeyBudgets = new Map<number, ReturnType<typeof budget>>();
+  const serviceKeyOutputBudgets = new Map<number, ReturnType<typeof budget>>();
   app.onError((error, c) => sdkErrorResponse(c, error));
   app.use("*", async (c, next) => {
     const id = randomUUID();
@@ -196,8 +210,24 @@ export function createSandboxApi(
   );
   app.use("*", sdkAuthentication);
   app.use("*", async (c, next) => {
-    await keyBudget(c.var.principal.keyId);
-    await ownerBudget(c.var.principal.ownerId);
+    const { keyId, ownerId, requestsPerMinute } = c.var.principal;
+    // The minted opt-in and the output route alone select the output family.
+    if (requestsPerMinute == null) {
+      await keyBudget(keyId);
+      await ownerBudget(ownerId);
+    } else {
+      const outputRead =
+        (c.req.method === "GET" || c.req.method === "HEAD") && outputReadPath.test(c.req.path);
+      const points = Math.min(requestsPerMinute, serviceMax);
+      const budgets = outputRead ? serviceKeyOutputBudgets : serviceKeyBudgets;
+      let perKey = budgets.get(points);
+      if (!perKey) {
+        perKey = budget(outputRead ? "key-output" : "key", points);
+        budgets.set(points, perKey);
+      }
+      await perKey(keyId);
+      await (outputRead ? serviceOwnerOutputBudget : serviceOwnerBudget)(ownerId);
+    }
     await next();
   });
   app.options("*", () => {

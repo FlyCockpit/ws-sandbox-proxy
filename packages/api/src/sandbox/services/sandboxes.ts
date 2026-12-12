@@ -44,8 +44,10 @@ import { parseRequestInput, requestInputRefusal } from "../../lib/request-input"
 import {
   authorizeServiceAction,
   buildRoleOf,
+  currentCustodyAllowed,
   insufficientScope,
   queuedPoolContext,
+  readSandboxCustody,
   serviceActionForOperationKind,
   serviceAdmissionError,
   serviceProcedure,
@@ -204,6 +206,7 @@ import {
   attributionOf,
   budgetSubjectOf,
   buildIdOf,
+  callingKeyOf,
   isBrowserSession,
   managedFlowOf,
   recordedKeyIdOf,
@@ -2177,7 +2180,7 @@ export const setSandboxTimeout = serviceProcedure(
 );
 
 /**
- * Update: rename and/or set the offload policy (`PUT /v1/sandboxes/{id}`,
+ * Update name, offload policy or metadata (`PUT /v1/sandboxes/{id}`,
  * oRPC `updateSandbox`). A policy change only steers later export decisions
  * (`offloadCandidates` and the `enqueueOffload` recheck under this row's
  * lock): an export already running finishes and a stored copy is kept. It
@@ -2200,6 +2203,8 @@ export const updateSandbox = serviceProcedure(
     if (budgetOwner) await consumeSandboxWriteBudget(budgetOwner, "ordinary");
     if (input.name !== undefined && !sandboxNameSchema.safeParse(input.name).success)
       throw sandboxNameInvalid();
+    if (input.metadata !== undefined && !metadataSchema.safeParse(input.metadata).success)
+      throw new ORPCError("BAD_REQUEST", { data: { code: "sandbox.metadata_invalid" } });
     try {
       return await prisma.$transaction(async (tx) => {
         await lockOwnerForAdmission(tx, owner.ownerId);
@@ -2213,13 +2218,30 @@ export const updateSandbox = serviceProcedure(
           WHERE id = ${input.id} AND "userId" = ${owner.ownerId} AND state <> 'DELETED'::"SandboxState"
           FOR NO KEY UPDATE`;
         if (!row) throw new ORPCError("NOT_FOUND", { message: NOT_FOUND });
+        // Check the locked custody against the credential sampled above.
+        const key = callingKeyOf(owner);
+        if (key) {
+          const custody = await readSandboxCustody(tx, owner.ownerId, row.id);
+          if (!custody || !currentCustodyAllowed(key, custody))
+            throw new ORPCError("FORBIDDEN", { message: "Sandbox resource grants are required." });
+        }
         if (input.name !== undefined)
           await assertSandboxNameFree(tx, owner.ownerId, input.name, row.id);
+        if (key) {
+          const now = new Date();
+          if (
+            (key.expiresAt && key.expiresAt <= now) ||
+            (key.twoFactorGraceEndsAt && key.twoFactorGraceEndsAt <= now)
+          )
+            throw new ORPCError("FORBIDDEN", { message: "Credential is inactive." });
+        }
         const sandbox = await tx.sandbox.update({
           where: { id: row.id, userId: owner.ownerId },
           data: {
             ...(input.name !== undefined ? { name: input.name } : {}),
             ...(input.offload !== undefined ? offloadPolicyColumns(input.offload) : {}),
+            // Replace the whole map under the sandbox lock; omission preserves it.
+            ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
           },
           select: sandboxReadSelect,
         });

@@ -49,6 +49,33 @@ describe("webhook contract", () => {
       ]);
   });
 
+  it("publishes sandbox-local generation without the ledger cursor for every sandbox webhook", () => {
+    const doc = buildSdkOpenApiDocument() as {
+      components: { schemas: Record<string, unknown> };
+    };
+    const schemas = Object.entries(doc.components.schemas).filter(([name]) =>
+      name.startsWith("WebhookEventSandbox"),
+    );
+    expect(schemas).toHaveLength(
+      WEBHOOK_EVENT_TYPES.filter((type) => type.startsWith("sandbox.")).length,
+    );
+    for (const [, schema] of schemas) {
+      expect(schema).toMatchObject({
+        properties: {
+          data: {
+            properties: {
+              sandbox: {
+                properties: { generation: { type: "integer", minimum: 0 } },
+                required: expect.arrayContaining(["generation"]),
+              },
+            },
+          },
+        },
+      });
+      expect(schema).not.toHaveProperty("properties.data.properties.sandbox.properties.sequence");
+    }
+  });
+
   it("refuses the test event as a subscription and duplicate events", () => {
     expect(
       createWebhookEndpointBodySchema.safeParse({
@@ -99,6 +126,56 @@ describe("webhook contract", () => {
     expect(
       webhookEndpointWithSecretSchema.safeParse({ endpoint, secret: "wssp_sdk_x" }).success,
     ).toBe(false);
+  });
+
+  it("accepts created subscriptions and sandbox payloads without a ledger cursor", () => {
+    expect(
+      createWebhookEndpointBodySchema.safeParse({
+        url: "https://x.example",
+        events: ["sandbox.created"],
+      }).success,
+    ).toBe(true);
+    const sandbox = {
+      id: "sb1",
+      name: "quiet-otter",
+      state: "READY",
+      previousState: "PROVISIONING",
+      generation: 1,
+      hostId: null,
+      templateId: "tpl",
+      templateRevisionId: "rev",
+      originPoolId: null,
+      metadata: {},
+    };
+    const event = {
+      id: `evt_${"a".repeat(32)}`,
+      type: "sandbox.ready",
+      schemaVersion: 1,
+      occurredAt: "2026-11-02T00:00:00.000Z",
+      data: { sandbox },
+    };
+    expect(webhookEventPayloadSchema.parse(event)).toEqual(event);
+    expect(
+      webhookEventPayloadSchema.safeParse({
+        ...event,
+        data: { sandbox: { ...sandbox, sequence: 44 } },
+      }).success,
+    ).toBe(false);
+    const created = {
+      ...event,
+      type: "sandbox.created",
+      data: {
+        sandbox: {
+          ...sandbox,
+          previousState: null,
+          state: "REQUESTED",
+          cpuCount: 2,
+          memoryMiB: 2048,
+          diskGiB: 32,
+        },
+      },
+    };
+    expect(webhookEventPayloadSchema.parse(created)).toEqual(created);
   });
 
   it("rejects payload fields beyond the public subset", () => {

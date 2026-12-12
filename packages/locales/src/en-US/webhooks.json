@@ -25,6 +25,7 @@
     "disabledForFailures": "Disabled after sustained delivery failures (72 hours and 20 consecutive failures). Fix the receiver, then enable it again."
   },
   "event": {
+    "sandbox.created": "Sandbox created",
     "sandbox.ready": "Sandbox ready",
     "sandbox.stopped": "Sandbox stopped",
     "sandbox.create_failed": "Sandbox creation failed",

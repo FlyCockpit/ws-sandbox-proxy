@@ -1,9 +1,12 @@
 import type { Prisma } from "@wssp/db";
 import {
+  metadataSchema,
   OPERATION_STATES,
   operationOutcome,
   publicOperationErrorCode,
+  resourceIdSchema,
   SANDBOX_STATES,
+  vmSizeSchema,
   WEBHOOK_BODY_MAX_BYTES,
   WEBHOOK_CREDENTIAL_REASON_PATTERN,
   WEBHOOK_PAYLOAD_VERSION,
@@ -15,14 +18,12 @@ import { sandboxDiskSelect } from "../sandbox/disk-offload/disk-view";
 import { redactSandbox, toOperationDto, toSandboxDto } from "../sandbox/public-dto";
 
 /**
- * Renders a webhook event body ONCE, at fan-out; retries and redeliveries send
- * the identical bytes. The payload is built by picking fields from the same
- * public `/v1` projections `GET /v1/sandboxes/{id}` and `GET /v1/operations/{id}`
- * use (`../sandbox/public-dto.ts`, with host redaction for shared hosts), so a
- * webhook never discloses more than those reads. The transition itself (state,
- * previous state, generation, error code) comes from the trigger's frozen
- * `facts`, not the live row: two `operation.completed` events for one
- * operation (UNKNOWN_OUTCOME, then resolved) render their own states.
+ * Renders the event at fan-out. Retries and redeliveries send identical bytes.
+ * Live fields come from the owner projections for `GET /v1/sandboxes/{id}`
+ * and `GET /v1/operations/{id}`, including shared-host redaction. The trigger's
+ * facts freeze state, previous state, generation, error code and sandbox
+ * billing fields. Two `operation.completed` events for one operation
+ * (UNKNOWN_OUTCOME, then resolved) render their respective states.
  * `credential.*` events re-read their credential_event row through a fixed
  * projection: ids and a reason code, the owner's own event-list fields.
  */
@@ -32,6 +33,9 @@ const sandboxFactsSchema = z.object({
   to: z.enum(SANDBOX_STATES),
   generation: z.number().int().min(0),
   errorCode: z.string().nullable(),
+  ...vmSizeSchema.partial().shape,
+  templateRevisionId: resourceIdSchema.optional(),
+  metadata: metadataSchema.optional(),
 });
 const operationFactsSchema = z.object({
   from: z.enum(OPERATION_STATES).nullable(),
@@ -234,6 +238,7 @@ export async function renderWebhookEvent(
     });
   }
   if (
+    event.type !== "sandbox.created" &&
     event.type !== "sandbox.ready" &&
     event.type !== "sandbox.stopped" &&
     event.type !== "sandbox.create_failed" &&
@@ -256,6 +261,7 @@ export async function renderWebhookEvent(
   }
   const sandbox = {
     id: dto.id,
+    // The public payload uses sandbox-local facts. The ledger cursor stays internal.
     // The name as of delivery (a rename between event and delivery shows).
     name: dto.name,
     state: facts.data.to,
@@ -263,9 +269,13 @@ export async function renderWebhookEvent(
     generation: facts.data.generation,
     hostId: dto.hostId,
     templateId: dto.templateId,
-    templateRevisionId: dto.templateRevisionId,
+    // Delayed fan-out preserves transition-time attribution for new facts.
+    templateRevisionId: facts.data.templateRevisionId ?? dto.templateRevisionId,
+    cpuCount: facts.data.cpuCount ?? dto.cpuCount,
+    memoryMiB: facts.data.memoryMiB ?? dto.memoryMiB,
+    diskGiB: facts.data.diskGiB ?? dto.diskGiB,
     originPoolId: dto.originPoolId,
-    metadata: dto.metadata,
+    metadata: facts.data.metadata ?? dto.metadata,
   };
   if (event.type === "sandbox.create_failed")
     return serializeWebhookPayload(event.type, {

@@ -24,6 +24,8 @@ vi.mock("@wssp/db", async () => ({
 }));
 vi.mock("@wssp/env/server", () => ({
   env: {
+    RATE_LIMIT_SDK_KEY_MAX_POINTS: 3000,
+    SDK_LONG_POLL_OWNER_MAX: 16,
     SANDBOX_REQUEST_HMAC_SECRET: "0123456789abcdef".repeat(4),
     BETTER_AUTH_URL: "http://localhost:3000",
   },

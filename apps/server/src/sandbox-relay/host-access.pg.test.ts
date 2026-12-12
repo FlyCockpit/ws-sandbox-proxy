@@ -73,7 +73,7 @@ async function credential(
 ) {
   const key = await createSdkKey(owner, {
     name: "full",
-    scopes: [...API_KEY_SCOPES],
+    scopes: API_KEY_SCOPES.filter((scope) => mode === "ALL_OWNED" || scope !== "pools:write"),
     resourceMode: mode,
     hostIds: mode === "ALLOWLIST" ? [hostId] : [],
     templateRevisionIds: [],

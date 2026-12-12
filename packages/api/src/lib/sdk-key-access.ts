@@ -77,6 +77,7 @@ export {
 export type ServicePrincipal = {
   kind: "sdkKey";
   credentialKind: "API" | "AGENT_TOKEN" | "OAUTH_GRANT";
+  requestsPerMinute?: number | null;
   ownSandboxesOnly: boolean;
   expiresAt: Date | null;
   keyId: string;
@@ -109,6 +110,7 @@ export const sdkKeyListSelect = {
   kind: true,
   origin: true,
   maxLiveSandboxes: true,
+  requestsPerMinute: true,
   ownSandboxesOnly: true,
   poolMode: true,
   credentialMode: true,
@@ -141,6 +143,7 @@ const sdkKeyCredentialSelect = {
   resourceMode: true,
   kind: true,
   ownSandboxesOnly: true,
+  requestsPerMinute: true,
   poolMode: true,
   credentialMode: true,
   scopes: true,
@@ -207,7 +210,7 @@ function principalFromRow(
     | "HostAllowlist"
     | "RevisionAllowlist"
     | "PoolAllowlist"
-  >,
+  > & { requestsPerMinute?: number | null },
   scopes: ReadonlySet<ServiceScope>,
   twoFactorGraceEndsAt?: Date | null,
 ): ServicePrincipal {
@@ -227,6 +230,7 @@ function principalFromRow(
   return {
     kind: "sdkKey",
     credentialKind: row.kind,
+    ...(row.kind === "API" ? { requestsPerMinute: row.requestsPerMinute } : {}),
     ownSandboxesOnly: row.ownSandboxesOnly,
     expiresAt: row.expiresAt,
     keyId: row.id,
@@ -480,12 +484,14 @@ async function custodyOf(
     hostId: sandbox.sandboxHostId ?? placement?.originHostId ?? null,
     hostOwnerId: sandbox.hostOwnerId ?? placement?.hostOwnerId ?? null,
     // Hosted: the current usage pool (null = direct, or an own host's
-    // cleared attribution). Hostless: the last placement's pool.
+    // cleared attribution). Hostless: the last placement's pool. Never
+    // placed (a queued pool create): the pool it was admitted to, so a
+    // selected-pool key's pool leg applies before promotion as after it.
     poolId: sandbox.sandboxHostId
       ? (sandbox.usagePoolId ?? null)
       : placement
         ? placement.originPoolId
-        : null,
+        : (sandbox.originPoolId ?? null),
   };
 }
 
@@ -2421,6 +2427,9 @@ export const SERVICE_ACTION_CUSTODY: Readonly<Record<ServiceAction, "retained" |
   "pools.create": "custody",
   "pools.update": "custody",
   "pools.delete": "custody",
+  "pools.createFromApi": "custody",
+  "pools.updateFromApi": "custody",
+  "pools.deleteFromApi": "custody",
   "pools.addMember": "custody",
   "pools.updateMember": "custody",
   "pools.removeMember": "custody",

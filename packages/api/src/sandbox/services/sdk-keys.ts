@@ -74,6 +74,8 @@ export const createSdkKeyInput = z
     credentialIds: z.array(entityId).max(200).default([]),
     expiresAt: z.coerce.date().nullable().optional(),
     ownSandboxesOnly: z.boolean().default(false),
+    maxLiveSandboxes: z.number().int().min(1).max(1000).nullish(),
+    requestsPerMinute: z.number().int().positive().nullish(),
   })
   .strict()
   .superRefine((input, ctx) => {
@@ -121,6 +123,7 @@ function serializeSdkKey(row: Prisma.SdkKeyGetPayload<{ select: typeof sdkKeyLis
     kind: row.kind,
     origin: row.origin,
     maxLiveSandboxes: row.maxLiveSandboxes,
+    requestsPerMinute: row.requestsPerMinute,
     ownSandboxesOnly: row.ownSandboxesOnly,
     name: row.name,
     resourceMode: row.resourceMode,
@@ -216,6 +219,16 @@ export const mintCredentialKey = serviceProcedure(
       "Invalid SDK key input.",
     );
     input = parsed;
+    if (kind !== "API" && input.requestsPerMinute !== undefined)
+      throw new ORPCError("BAD_REQUEST", {
+        message: "Only API keys support a request budget.",
+      });
+    const maxRequestsPerMinute = Math.min(env.RATE_LIMIT_SDK_KEY_MAX_POINTS, 100_000);
+    if (input.requestsPerMinute != null && input.requestsPerMinute > maxRequestsPerMinute)
+      throw new ORPCError("BAD_REQUEST", {
+        message: "The request budget exceeds the maximum for API keys.",
+        data: { code: "sdk_key.rate_limit_above_max", maxRequestsPerMinute },
+      });
     const scopes = parseServiceScopeSet(input.scopes);
     // CLI shells: kind API only (agent tokens never connect).
     if (scopesUnusableForKind(scopes, kind))
@@ -285,6 +298,8 @@ export const mintCredentialKey = serviceProcedure(
           credentialIds: input.credentialIds ?? [],
           ownSandboxesOnly: input.ownSandboxesOnly ?? kind === "AGENT_TOKEN",
           expiresAt: input.expiresAt ?? null,
+          maxLiveSandboxes: input.maxLiveSandboxes,
+          requestsPerMinute: input.requestsPerMinute,
           credential,
         });
       });

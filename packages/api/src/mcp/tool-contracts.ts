@@ -831,6 +831,11 @@ export const MCP_EXCLUDED_ACTIONS = {
   "hostCommands.writeStdin": `streaming stdin to a running host command; ${notCli}`,
   "hosts.storagePools": notCli,
   "pools.capacity": notCli,
+  "pools.createFromApi":
+    "API-key pool creation (pools:write); agents use pool_create (setup:write)",
+  "pools.updateFromApi": "API-key pool updates (pools:write); agents use pool_update (setup:write)",
+  "pools.deleteFromApi":
+    "API-key pool deletion (pools:write); agents use pool_delete (setup:write)",
   "templates.create":
     "the SDK-key registration route; agents register templates with template_create (`templates.registerFromAgent`)",
   "templates.delete":
@@ -847,7 +852,7 @@ export const MCP_EXCLUDED_ACTIONS = {
   "templates.retireRevision":
     "revision retirement is a person-approved CLI/SDK opt-in (`templates:retire`); no MCP tool retires a single revision",
   "sandboxes.probe": notCli,
-  "sandboxes.update": `rename and offload policy; ${notCli}`,
+  "sandboxes.update": `name, offload policy and metadata; ${notCli}`,
   "sandboxes.capabilities": notCli,
   "sandboxes.connect": stream,
   "sandboxes.tunnelLink": links,

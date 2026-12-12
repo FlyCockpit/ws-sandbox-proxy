@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { SandboxState } from "@wssp/db";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,15 +9,28 @@ vi.mock("@wssp/db", async () => ({
   default: (await (await import("@wssp/db/testing/pg")).pgTestDatabase()).prisma,
 }));
 vi.mock("@wssp/env/server", () => ({
-  env: { SANDBOX_REQUEST_HMAC_SECRET: "a".repeat(64) },
+  env: {
+    SANDBOX_REQUEST_HMAC_SECRET: "a".repeat(64),
+    BETTER_AUTH_URL: "http://localhost:3000",
+    BETTER_AUTH_SECRET: "webhook-emission-pg-test-fixture",
+  },
   ADMIN_EMAILS: new Set<string>(),
 }));
 vi.mock("@wssp/env/shared", () => ({ env: {} }));
+vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
+vi.mock("../sandbox/budgets", () => ({
+  consumeCreateConnectBudget: async () => {},
+  consumeSandboxWriteBudget: async () => {},
+}));
 
 const db = await pgTestDatabase();
 const { SANDBOX_TRANSITIONS } = await import("../sandbox/state-transitions");
 const { seedEndpoint, seedOwner, seedSandbox } = await import("./testing/fixtures");
-const { offloadSandboxForTest } = await import("../sandbox/testing/offload-fixtures");
+const { offloadSandboxForTest, seedStoppedOnHost, seedStoredOffload } = await import(
+  "../sandbox/testing/offload-fixtures"
+);
+const { detachToOffloaded } = await import("../sandbox/disk-offload/detach");
+const { lockHostByEpoch } = await import("../sandbox/relay-fence");
 afterAll(() => db.close());
 
 /**
@@ -43,7 +57,15 @@ async function eventsFor(sandboxId: string) {
   const rows = await db.inspect.webhookEvent.findMany({
     where: { sandboxId },
     orderBy: { seq: "asc" },
-    select: { type: true, facts: true, userId: true, id: true, occurredAt: true },
+    select: {
+      type: true,
+      facts: true,
+      userId: true,
+      id: true,
+      seq: true,
+      occurredAt: true,
+      body: true,
+    },
   });
   return rows;
 }
@@ -101,27 +123,84 @@ describe("webhook emission triggers (real PostgreSQL)", () => {
       for (const event of events) {
         expect(event.id).toMatch(/^evt_[0-9a-f]{32}$/);
         expect(event.userId).toBe(owner);
-        expect(event.facts).toEqual({ from, to, generation: 1, errorCode });
+        expect(event.facts).toEqual({
+          from,
+          to,
+          generation: 1,
+          errorCode,
+          cpuCount: 1,
+          memoryMiB: 1024,
+          diskGiB: 32,
+          templateRevisionId: sandbox.templateRevisionId,
+          metadata: {},
+        });
       }
     }
   });
 
-  it("sandbox.offloaded fires for STOPPED → OFFLOADED only", async () => {
-    for (const from of ["STOPPED", "ERROR", "STOPPING"] as const) {
-      const sandbox = await seedSandbox(db.inspect, owner, from);
-      await db.inspect.webhookEvent.deleteMany({ where: { sandboxId: sandbox.id } });
-      await db.inspect.$transaction((tx) =>
-        offloadSandboxForTest(tx, { userId: owner, sandboxId: sandbox.id, hostId: "host-none" }),
+  const detachSources = [
+    ["STOPPED", { kind: "root_absent" }],
+    ["PROVISIONING", { kind: "restore_no_effect" }],
+    ["ERROR", { kind: "root_absent" }],
+    ["STOPPING", { kind: "system_detach_kill" }],
+  ] as const;
+
+  it("emits a compute close for every source state of the production detach", async () => {
+    const sources = Object.entries(SANDBOX_TRANSITIONS)
+      .filter(([, targets]) => targets.includes("OFFLOADED"))
+      .map(([from]) => from);
+    expect(detachSources.map(([from]) => from).sort()).toEqual(sources.sort());
+    for (const [from, proof] of detachSources) {
+      const { host, sandbox } = await seedStoppedOnHost(db.inspect, {
+        userId: owner,
+        sandbox: { state: "READY", readyAt: new Date() },
+      });
+      const stored = await seedStoredOffload(db.inspect, {
+        userId: owner,
+        sandboxId: sandbox.id,
+        hostId: host.id,
+      });
+      await db.inspect.sandbox.update({
+        where: { id: sandbox.id },
+        data: { state: from, diskOffloadId: stored.offloadId, offloadSeq: 1 },
+      });
+
+      await db.prisma.$transaction(async (tx) => {
+        await lockHostByEpoch(tx, host.id, host.connectionEpoch, owner);
+        expect(
+          await detachToOffloaded(tx, {
+            sandboxId: sandbox.id,
+            userId: owner,
+            hostId: host.id,
+            generation: sandbox.generation,
+            proof,
+          }),
+        ).toBe(true);
+      });
+      await db.inspect.sandbox.update({ where: { id: sandbox.id }, data: { state: "OFFLOADED" } });
+      const events = (await eventsFor(sandbox.id)).filter((event) =>
+        event.type.startsWith("sandbox."),
       );
-      const events = await eventsFor(sandbox.id);
       expect(
         events.map((event) => event.type),
         from,
-      ).toEqual(from === "STOPPED" ? ["sandbox.offloaded"] : []);
-      for (const event of events)
-        expect(event.facts).toEqual({ from, to: "OFFLOADED", generation: 1, errorCode: null });
+      ).toEqual([
+        "sandbox.created",
+        "sandbox.ready",
+        ...(from === "STOPPED" ? ["sandbox.stopped"] : []),
+        "sandbox.offloaded",
+      ]);
+      expect(events.at(-1)?.facts).toMatchObject({
+        from,
+        to: "OFFLOADED",
+        generation: sandbox.generation + 1,
+        errorCode: null,
+        templateRevisionId: sandbox.templateRevisionId,
+      });
     }
-    // Not for an endpoint that did not subscribe to it.
+  });
+
+  it("does not emit sandbox.offloaded if no endpoint subscribes", async () => {
     const other = await seedOwner(db.inspect);
     await seedEndpoint(db.inspect, other, { events: ["sandbox.stopped"] });
     const quiet = await seedSandbox(db.inspect, other, "STOPPED");
@@ -190,9 +269,123 @@ describe("webhook emission triggers (real PostgreSQL)", () => {
     expect(await eventsFor(b.id)).toEqual([]);
   });
 
-  it("an INSERT directly into READY is itself a ready transition", async () => {
+  it("an INSERT directly into READY emits both created and ready for workloads", async () => {
     const sandbox = await seedSandbox(db.inspect, owner, "READY", { readyAt: new Date() });
-    expect((await eventsFor(sandbox.id)).map((e) => e.type)).toEqual(["sandbox.ready"]);
+    expect((await eventsFor(sandbox.id)).map((e) => e.type)).toEqual([
+      "sandbox.created",
+      "sandbox.ready",
+    ]);
+    const managed = await seedSandbox(db.inspect, owner, "READY", {
+      purpose: "CREDENTIAL_LOGIN",
+      guestSudo: false,
+    });
+    expect(await eventsFor(managed.id)).toEqual([]);
+  });
+
+  it("direct and queued service creates snapshot the insert once across replay and placement", async () => {
+    const { createSandbox, updateSandbox } = await import("../sandbox/services/sandboxes");
+    const { runCapacityQueuePass } = await import("../sandbox/capacity-queue");
+    const { leaseNow } = await import("../sandbox/lease");
+    const { poolFixture } = await import("../sandbox/testing/pool-fixtures");
+    const { renderWebhookEvent } = await import("./render");
+    const f = await poolFixture(db);
+    // Multiple subscribing endpoints still share one durable event.
+    for (let i = 0; i < 2; i++)
+      await seedEndpoint(db.inspect, f.id, { events: ["sandbox.created"] });
+    const labels = { customer: "opening" };
+    const directInput = {
+      sandboxHostId: f.host.id,
+      template: f.input.template,
+      idempotencyKey: randomUUID(),
+      metadata: labels,
+    };
+    const direct = await createSandbox(f.owner, directInput);
+    expect((await createSandbox(f.owner, directInput)).id).toBe(direct.id);
+
+    await db.inspect.sandboxHost.updateMany({ where: { userId: f.id }, data: { draining: true } });
+    const queuedInput = { ...f.input, waitForCapacityMs: 60_000, metadata: labels };
+    const queued = await createSandbox(f.owner, queuedInput);
+    expect(queued.state).toBe("WAITING_FOR_CAPACITY");
+    expect((await createSandbox(f.owner, queuedInput)).id).toBe(queued.id);
+    await updateSandbox(f.owner, { id: queued.id, metadata: { customer: "later" } });
+    await db.inspect.sandboxHost.updateMany({ where: { userId: f.id }, data: { draining: false } });
+    await runCapacityQueuePass(leaseNow, () => false, { poolIds: [f.pool.id] });
+    expect(await db.inspect.sandbox.findUniqueOrThrow({ where: { id: queued.id } })).toMatchObject({
+      state: "REQUESTED",
+      metadata: { customer: "later" },
+    });
+    for (const sandbox of [direct, queued]) {
+      const snapshot = {
+        cpuCount: sandbox.cpuCount,
+        memoryMiB: sandbox.memoryMiB,
+        diskGiB: sandbox.diskGiB,
+        templateRevisionId: sandbox.templateRevisionId,
+        metadata: labels,
+      };
+      const events = await eventsFor(sandbox.id);
+      expect(events).toHaveLength(1);
+      const event = events[0]!;
+      expect(event).toMatchObject({
+        type: "sandbox.created",
+        facts: { from: null, to: sandbox.state, ...snapshot },
+      });
+      const body = await renderWebhookEvent(db.inspect, {
+        ...event,
+        sandboxId: sandbox.id,
+        operationId: null,
+      });
+      expect(JSON.parse(body ?? "null")).toMatchObject({
+        data: { sandbox: snapshot },
+      });
+    }
+  });
+
+  it("snapshots the sandbox fence through all five billing events without exposing the ledger cursor", async () => {
+    const { fanOutEvents } = await import("./ledger");
+    const sandbox = await seedSandbox(db.inspect, owner, "REQUESTED");
+    await db.inspect.sandbox.update({
+      where: { id: sandbox.id },
+      data: { state: "READY", readyAt: new Date() },
+    });
+    const other = await seedOwner(db.inspect);
+    await seedEndpoint(db.inspect, other);
+    const otherSandbox = await seedSandbox(db.inspect, other, "READY");
+    await db.inspect.sandbox.update({
+      where: { id: sandbox.id },
+      data: { state: "STOPPING", generation: { increment: 1 } },
+    });
+    await db.inspect.sandbox.update({ where: { id: sandbox.id }, data: { state: "STOPPED" } });
+    await db.inspect.$transaction((tx) =>
+      offloadSandboxForTest(tx, { userId: owner, sandboxId: sandbox.id, hostId: "host-none" }),
+    );
+    await db.inspect.sandbox.update({
+      where: { id: sandbox.id },
+      data: { state: "DELETED", diskOffloadId: null, generation: { increment: 1 } },
+    });
+
+    await fanOutEvents(db.prisma);
+    const events = await eventsFor(sandbox.id);
+    expect(events.map(({ type }) => type)).toEqual([
+      "sandbox.created",
+      "sandbox.ready",
+      "sandbox.stopped",
+      "sandbox.offloaded",
+      "sandbox.destroyed",
+    ]);
+    const otherCreated = (await eventsFor(otherSandbox.id))[0]!;
+    expect(otherCreated.seq).toBeGreaterThan(events[1]!.seq);
+    expect(otherCreated.seq).toBeLessThan(events[2]!.seq);
+    const delivered = [];
+    for (const event of events) {
+      const parsed = JSON.parse(event.body ?? "null");
+      expect(parsed).toMatchObject({
+        type: event.type,
+        occurredAt: event.occurredAt.toISOString(),
+      });
+      expect(parsed.data.sandbox).not.toHaveProperty("sequence");
+      delivered.push(parsed.data.sandbox.generation);
+    }
+    expect(delivered).toEqual([1, 1, 2, 2, 3]);
   });
 
   it("does not fire on updates that leave state unchanged", async () => {
@@ -357,6 +550,7 @@ describe("webhook emission triggers (real PostgreSQL)", () => {
       orderBy: { seq: "asc" },
       select: {
         id: true,
+        seq: true,
         type: true,
         sandboxId: true,
         facts: true,

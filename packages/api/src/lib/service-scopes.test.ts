@@ -88,6 +88,9 @@ const expected = {
   "pools.create": { scopes: ["pools:read", "setup:write"] },
   "pools.update": { scopes: ["pools:read", "setup:write"], requiresPool: true },
   "pools.delete": { scopes: ["pools:read", "setup:write"], requiresPool: true },
+  "pools.createFromApi": { scopes: ["pools:read", "pools:write"] },
+  "pools.updateFromApi": { scopes: ["pools:read", "pools:write"], requiresPool: true },
+  "pools.deleteFromApi": { scopes: ["pools:read", "pools:write"], requiresPool: true },
   "pools.addMember": { scopes: ["pools:read", "hosts:read", "setup:write"], requiresPool: true },
   "pools.updateMember": { scopes: ["pools:read", "hosts:read", "setup:write"], requiresPool: true },
   "pools.removeMember": { scopes: ["pools:read", "hosts:read", "setup:write"], requiresPool: true },
@@ -211,6 +214,7 @@ const expected = {
 } as const;
 const allScopes: ServiceScope[] = [
   "pools:read",
+  "pools:write",
   "hosts:read",
   "hosts:execute",
   "hosts:files",
@@ -675,6 +679,10 @@ describe("independent SDK scope and service inventory", () => {
         // The calling key itself: /v1 only (GET/DELETE /v1/key), never MCP.
         "key.get",
         "key.revokeSelf",
+        // Native pool writes require a kind-API key.
+        "pools.createFromApi",
+        "pools.updateFromApi",
+        "pools.deleteFromApi",
         // MCP template_create / template_delete: agent variants with setup:write.
         "templates.registerFromAgent",
         "templates.deleteFromAgent",

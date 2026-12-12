@@ -19,6 +19,7 @@ it.each([false, true])("reports command zero policy state %s", (enabled) => {
 
 it("requires every endpoint for a feature, including status/result/output dependencies", () => {
   const dependencies = {
+    "pools.write": ["createPool", "updatePool", "deletePool"],
     "files.list": ["listDir", "getOperation", "getOperationResult"],
     "commands.background": ["startCommand", "getOperation", "getOperationResult"],
     "processes.connect": ["connectProcess", "getOperation", "getCommandOutput"],
@@ -110,4 +111,20 @@ it("documents alternative scopes for build metadata only", async () => {
     expect(sdkRouteErrorStatuses(SDK_ROUTES[id])).toContain(409);
   }
   expect(SDK_ROUTES.captureSandbox.errors).toContain("template.community_managed");
+});
+
+it("publishes pool writes requiring both scopes and without idempotency keys", () => {
+  expect(SDK_ROUTES.createPool.method).toBe("post");
+  expect(SDK_ROUTES.updatePool.method).toBe("patch");
+  expect(SDK_ROUTES.deletePool.method).toBe("delete");
+  for (const route of [SDK_ROUTES.createPool, SDK_ROUTES.updatePool, SDK_ROUTES.deletePool]) {
+    expect(route.scopes).toEqual(["pools:read", "pools:write"]);
+    expect(route.idempotency).toBe(false);
+  }
+  expect(sdkRouteErrorStatuses(SDK_ROUTES.createPool)).toContain(409);
+  expect(sdkRouteErrorStatuses(SDK_ROUTES.updatePool)).toContain(409);
+  expect(SDK_ROUTES.updatePool.body.safeParse({}).success).toBe(false);
+  expect(SDK_ROUTES.updatePool.body.parse({ label: "Production" })).toEqual({
+    label: "Production",
+  });
 });

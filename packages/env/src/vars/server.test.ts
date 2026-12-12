@@ -2,6 +2,26 @@ import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { serverVars } from "./server";
 
+describe("native SDK service-key settings", () => {
+  it("defaults the key ceiling to 3000 requests and accepts positive integers", () => {
+    const schema = serverVars.RATE_LIMIT_SDK_KEY_MAX_POINTS;
+    expect(schema.parse(undefined)).toBe(3000);
+    expect(schema.parse("1")).toBe(1);
+    expect(schema.parse("100001")).toBe(100001);
+    for (const value of ["0", "-1", "1.5", "Infinity"])
+      expect(schema.safeParse(value).success).toBe(false);
+  });
+
+  it("defaults to 16 held reads per owner and bounds the setting to 1 through 256", () => {
+    const schema = serverVars.SDK_LONG_POLL_OWNER_MAX;
+    expect(schema.parse(undefined)).toBe(16);
+    expect(schema.parse("1")).toBe(1);
+    expect(schema.parse("256")).toBe(256);
+    for (const value of ["0", "-1", "1.5", "257"])
+      expect(schema.safeParse(value).success).toBe(false);
+  });
+});
+
 describe("staged create/connect budget and timeout settings", () => {
   it.each([
     ["SANDBOX_CREATE_CONNECT_BUDGET_POINTS", 300, 1, 10_000],

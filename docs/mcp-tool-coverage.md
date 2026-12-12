@@ -66,6 +66,9 @@ Each is a documented exclusion (see docs/mcp.md).
 - hostCommands.writeStdin: streaming stdin to a running host command; not part of the CLI's sandbox surface
 - hosts.storagePools: not part of the CLI's sandbox surface
 - pools.capacity: not part of the CLI's sandbox surface
+- pools.createFromApi: API-key pool creation (pools:write); agents use pool_create (setup:write)
+- pools.updateFromApi: API-key pool updates (pools:write); agents use pool_update (setup:write)
+- pools.deleteFromApi: API-key pool deletion (pools:write); agents use pool_delete (setup:write)
 - templates.create: the SDK-key registration route; agents register templates with template_create (`templates.registerFromAgent`)
 - templates.delete: the API-key `/v1` deletion route (`templates:retire`); agents delete archived templates with template_delete (`templates.deleteFromAgent`)
 - templates.retireFromApi: the API-key `/v1` archive route (`templates:retire`); agents archive owned templates with template_retire (`templates.retire`)
@@ -77,7 +80,7 @@ Each is a documented exclusion (see docs/mcp.md).
 - templates.build: not part of the CLI's sandbox surface
 - templates.buildsRead: template-build metadata; no MCP build tool is exposed
 - sandboxes.probe: not part of the CLI's sandbox surface
-- sandboxes.update: rename and offload policy; not part of the CLI's sandbox surface
+- sandboxes.update: name, offload policy and metadata; not part of the CLI's sandbox surface
 - sandboxes.tunnelLink: preview-tunnel access links are bearer secrets kept person-only: a minted link would land in the agent's transcript and its model provider's logs (docs/guide/tunnels.md)
 - sandboxes.tunnelLinkRevoke: preview-tunnel access links are bearer secrets kept person-only: a minted link would land in the agent's transcript and its model provider's logs (docs/guide/tunnels.md)
 - sandboxes.connect: needs a long-lived bidirectional stream (shell, ssh, port forward, process attach); MCP never holds `sandboxes:connect` (decision 11-18)

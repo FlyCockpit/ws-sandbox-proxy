@@ -76,7 +76,8 @@ export function mintPoolKey(
     scopes: API_KEY_SCOPES.filter(
       // An allowlist key can hold neither webhooks:write (all-owned only) nor
       // credentials:use without an allowlisted login.
-      (scope) => scope !== "webhooks:write" && scope !== "credentials:use",
+      (scope) =>
+        scope !== "webhooks:write" && scope !== "credentials:use" && scope !== "pools:write",
     ),
   });
 }

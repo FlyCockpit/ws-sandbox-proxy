@@ -16,6 +16,7 @@ import {
 
 export const createAgentTokenInput = createSdkKeyInput.safeExtend({
   ownSandboxesOnly: z.boolean().default(true),
+  requestsPerMinute: z.never().optional(),
   expiresAt: z
     .union([z.date(), z.iso.datetime({ offset: true }).transform((value) => new Date(value))])
     .nullable(),

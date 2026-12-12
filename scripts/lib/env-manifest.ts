@@ -1624,7 +1624,7 @@ export const ENV_VARS: EnvVar[] = [
     advanced: true,
     source: "default",
     default: "100",
-    hint: "Native /v1 SDK API: requests per SDK key per 60 s, charged after authentication. Absolute value, positive integer; does not scale with RATE_LIMIT_RPC_*. Fails closed.",
+    hint: "Native /v1 SDK API: requests per ordinary SDK key per 60 s, charged after authentication. Absolute value, positive integer; does not scale with RATE_LIMIT_RPC_*. Fails closed.",
   },
   {
     key: "RATE_LIMIT_SDK_OWNER_POINTS",
@@ -1632,7 +1632,23 @@ export const ENV_VARS: EnvVar[] = [
     advanced: true,
     source: "default",
     default: "300",
-    hint: "Native /v1 SDK API: requests per owner (all of one user's SDK keys together) per 60 s, charged after the key budget. Absolute value, positive integer; does not scale with RATE_LIMIT_RPC_*. Fails closed.",
+    hint: "Native /v1 SDK API: requests per owner across ordinary SDK keys per 60 s, charged after the key budget. Absolute value, positive integer; does not scale with RATE_LIMIT_RPC_*. Fails closed.",
+  },
+  {
+    key: "RATE_LIMIT_SDK_KEY_MAX_POINTS",
+    group: "ratelimit",
+    hidden: true,
+    source: "default",
+    default: "3000",
+    hint: "Native /v1 SDK API: ceiling for service-key request budgets per 60 s. Also the per-owner aggregate across service keys, separately for operation output reads and other requests. Positive integer. Fails closed.",
+  },
+  {
+    key: "SDK_LONG_POLL_OWNER_MAX",
+    group: "ratelimit",
+    hidden: true,
+    source: "default",
+    default: "16",
+    hint: "Concurrent held operation reads per owner per server process (1–256). Reads answer immediately when the owner or global cap is reached.",
   },
   {
     key: "RATE_LIMIT_EMAIL_POINTS",

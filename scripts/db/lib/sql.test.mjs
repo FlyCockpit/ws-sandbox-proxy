@@ -675,6 +675,56 @@ describe("templates (v1)", () => {
     );
   });
 
+  test("the webhook sandbox facts block is exact and migration-only", () => {
+    const block = TEMPLATES.v1.webhookSandboxFacts();
+    const migration = wrapTransactional(block);
+    assert.deepEqual(checkWrapper(migration), { ok: true });
+    const analysis = analyzeMigration(migration);
+    assert.deepEqual(analysis.notAnalyzed, []);
+    assert.deepEqual(
+      analysis.templates.map(({ kind, version }) => ({ kind, version })),
+      [{ kind: "webhook-sandbox-facts", version: "v1" }],
+    );
+    assert.deepEqual(catalogFromSql(wrapTransactional(block)), catalogFromSql(""));
+    assert.ok(
+      analyzeContract(block).findings.some(({ message }) => /migration.sql only/.test(message)),
+    );
+
+    for (const [from, to, reason] of [
+      ["'sandbox.ready'", "'sandbox.started'", /does not match the generated text/],
+      ["NEW.metadata", "OLD.metadata", /does not match the generated text/],
+      [
+        "IF to_state = 'OFFLOADED'",
+        "IF from_state = 'STOPPED' AND to_state = 'OFFLOADED'",
+        /does not match the generated text/,
+      ],
+      [
+        "-- end wssp:webhook-sandbox-facts",
+        "-- end wssp:webhook-sandbox-facts extra",
+        /does not match the generated text/,
+      ],
+      ["v1\n", "v1 extra\n", /malformed wssp:webhook-sandbox-facts/],
+      ["v1\n", "v9\n", /not known to this image/],
+    ]) {
+      const altered = block.replace(from, to);
+      assert.notEqual(altered, block);
+      assert.ok(
+        analyzeMigration(altered).notAnalyzed.some((n) => reason.test(n.reason)),
+        from,
+      );
+      assert.equal(catalogFromSql(altered).unparsed.length, 1);
+    }
+
+    const reviewed = block.replace(
+      "-- wssp:webhook-sandbox-facts v1",
+      `${REVIEWED_MARKER} trust me`,
+    );
+    const [refused] = analyzeMigration(reviewed).notAnalyzed;
+    assert.equal(refused.reviewed, null);
+    assert.equal(refused.reviewIgnored, true);
+    assert.equal(analyzeMigration(`${block}\n${reviewed}`).notAnalyzed.length, 1);
+  });
+
   test("relax statements are recognized; a marker on another statement is not", () => {
     for (const sentinel of [null, "''", "0", "false", "'{}'", "'A'"]) {
       const result = analyzeMigration(relax({ table: "t", column: "x", sentinel }));

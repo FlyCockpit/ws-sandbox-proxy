@@ -103,6 +103,7 @@
     "endpoint_disabled": "Endpoint deshabilitado"
   },
   "event": {
+    "sandbox.created": "Sandbox creado",
     "sandbox.ready": "Sandbox listo",
     "sandbox.stopped": "Sandbox detenido",
     "sandbox.create_failed": "Falló la creación del sandbox",

@@ -40,7 +40,7 @@ import type {
 } from "../pool-input";
 import { lockPoolGraph, MAX_ACTIVE_POOL_MEMBERSHIPS } from "../pool-locks";
 import { poolSelect, visiblePool } from "../pool-visibility";
-import { setupActorOf, viewerOf } from "../principal-kinds";
+import { isApiPoolWriteActor, setupActorOf, viewerOf } from "../principal-kinds";
 import { lockCurrentHostEpoch, RelayFenceRejected, requireRelayFence } from "../relay-fence";
 import {
   type SetupOutcome,
@@ -304,98 +304,185 @@ function requireSetupActor(owner: Principal): boolean {
 }
 
 /** The sharing lifetime policy (`unlimitedLeaseForShares`) stays with people. */
-function refuseAgentSharingPolicy(agent: boolean, input: { unlimitedLeaseForShares?: boolean }) {
-  if (agent && input.unlimitedLeaseForShares !== undefined)
+function refuseNonBrowserSharingPolicy(
+  nonBrowser: boolean,
+  input: { unlimitedLeaseForShares?: unknown },
+) {
+  if (nonBrowser && input.unlimitedLeaseForShares !== undefined)
     throw new ORPCError("FORBIDDEN", {
       message: "Only the pool owner, in the dashboard, can change the sharing lifetime policy.",
     });
 }
 
+type CreatePoolFields = z.infer<typeof createPoolInput>;
+type UpdatePoolFields = { id: string } & Partial<Omit<z.infer<typeof updatePoolInput>, "id">>;
+
+function insertPool(tx: Prisma.TransactionClient, owner: Principal, input: CreatePoolFields) {
+  return tx.sandboxPool.create({ data: { ...input, userId: owner.ownerId }, select: poolSelect });
+}
+
+async function changePool(tx: Prisma.TransactionClient, owner: Principal, input: UpdatePoolFields) {
+  // poolWrite holds the graph lock; sharing can allow use without ownership.
+  await visiblePool(tx, owner, input.id);
+  return tx.sandboxPool.update({
+    where: { id: input.id, userId: owner.ownerId },
+    data: {
+      slug: input.slug,
+      label: input.label,
+      ownHostsOnly: input.ownHostsOnly,
+      preferOwnHosts: input.preferOwnHosts,
+      capacityWaitMaxMs: input.capacityWaitMaxMs,
+      capacityQueuePerKeyMax: input.capacityQueuePerKeyMax,
+      capacityQueuePerOwnerMax: input.capacityQueuePerOwnerMax,
+      disconnectGraceSeconds: input.disconnectGraceSeconds,
+      // The graph lock serializes lease-policy reads; poolWrite wakes the pull-in sweep.
+      maxLeaseMs: input.maxLeaseMs,
+      unlimitedLeaseForShares: input.unlimitedLeaseForShares,
+      memberImageCacheMaxGiB: input.memberImageCacheMaxGiB,
+    },
+    select: poolSelect,
+  });
+}
+
+async function markPoolDeleted(tx: Prisma.TransactionClient, owner: Principal, id: string) {
+  await visiblePool(tx, owner, id);
+  // The DB trigger clears future grants/invites; accepted work retains immutable origin.
+  return tx.sandboxPool.update({
+    where: { id, userId: owner.ownerId },
+    data: { deletedAt: new Date() },
+    select: poolSelect,
+  });
+}
+
 export const createPool = serviceProcedure(
   { action: "pools.create" },
-  async (owner: Principal, input: z.infer<typeof createPoolInput>, options?: SetupWriteOptions) => {
+  async (owner: Principal, input: CreatePoolFields, options?: SetupWriteOptions) => {
     const agent = requireSetupActor(owner);
-    refuseAgentSharingPolicy(agent, input);
+    refuseNonBrowserSharingPolicy(agent, input);
     if (agent && viewerOf(owner).allowedPoolIds !== "allUsable")
       throw new ORPCError("FORBIDDEN", {
         message:
           "This credential is limited to selected pools; creating pools needs access to all usable pools.",
       });
-    return poolWrite(
-      owner,
-      "pools.create",
-      (tx) =>
-        tx.sandboxPool.create({ data: { ...input, userId: owner.ownerId }, select: poolSelect }),
-      undefined,
-      { request: options?.receipt, outcome: (pool) => ({ poolId: pool.id }) },
-    );
+    return poolWrite(owner, "pools.create", (tx) => insertPool(tx, owner, input), undefined, {
+      request: options?.receipt,
+      outcome: (pool) => ({ poolId: pool.id }),
+    });
   },
 );
+
 export const updatePool = serviceProcedure(
   {
     action: "pools.update",
     target: (input: z.infer<typeof updatePoolInput>) => ({ poolId: input.id }),
   },
   async (owner: Principal, input: z.infer<typeof updatePoolInput>, options?: SetupWriteOptions) => {
-    refuseAgentSharingPolicy(requireSetupActor(owner), input);
-    // Owned and allowlisted before any budget or authority hold: a pool only
-    // shared with the owner is the same poolNotFound as a missing one.
+    refuseNonBrowserSharingPolicy(requireSetupActor(owner), input);
+    // Owned and allowlisted before any budget or authority hold.
     await visiblePool(prisma, owner, input.id);
-    return poolWrite(
-      owner,
-      "pools.update",
-      async (tx) => {
-        await lockPoolGraph(tx, [input.id]);
-        await visiblePool(tx, owner, input.id);
-        return tx.sandboxPool.update({
-          where: { id: input.id, userId: owner.ownerId },
-          data: {
-            slug: input.slug,
-            label: input.label,
-            ownHostsOnly: input.ownHostsOnly,
-            preferOwnHosts: input.preferOwnHosts,
-            capacityWaitMaxMs: input.capacityWaitMaxMs,
-            capacityQueuePerKeyMax: input.capacityQueuePerKeyMax,
-            capacityQueuePerOwnerMax: input.capacityQueuePerOwnerMax,
-            disconnectGraceSeconds: input.disconnectGraceSeconds,
-            // Omitted means unchanged. G (above) serializes this with every
-            // lease-policy reader; poolWrite wakes the pull-in sweep after commit.
-            maxLeaseMs: input.maxLeaseMs,
-            unlimitedLeaseForShares: input.unlimitedLeaseForShares,
-            memberImageCacheMaxGiB: input.memberImageCacheMaxGiB,
-          },
-          select: poolSelect,
-        });
-      },
-      input.id,
-      { request: options?.receipt, outcome: () => ({ poolId: input.id }) },
-    );
+    return poolWrite(owner, "pools.update", (tx) => changePool(tx, owner, input), input.id, {
+      request: options?.receipt,
+      outcome: () => ({ poolId: input.id }),
+    });
   },
 );
+
 export const deletePool = serviceProcedure(
   {
     action: "pools.delete",
     target: (input: z.infer<typeof poolIdInput>) => ({ poolId: input.id }),
   },
   async (owner: Principal, input: z.infer<typeof poolIdInput>, options?: SetupWriteOptions) => {
-    // Mirrors the dashboard: no live-sandbox refusal; accepted work is kept.
     requireSetupActor(owner);
     await visiblePool(prisma, owner, input.id);
     return poolWrite(
       owner,
       "pools.delete",
+      (tx) => markPoolDeleted(tx, owner, input.id),
+      input.id,
+      {
+        request: options?.receipt,
+        outcome: () => ({ poolId: input.id }),
+      },
+    );
+  },
+);
+
+function requireApiPoolWriter(owner: Principal) {
+  // An all-usable grant has no selected pool entry that deletion can remove.
+  // poolWrite revalidates this same grant under the credential lock.
+  if (!isApiPoolWriteActor(owner) || viewerOf(owner).allowedPoolIds !== "allUsable")
+    throw new ORPCError("FORBIDDEN", {
+      message: "Pool writes require an API key with access to all usable pools.",
+    });
+}
+
+async function withPoolLease(
+  tx: Prisma.TransactionClient,
+  owner: Principal,
+  pool: Awaited<ReturnType<typeof insertPool>>,
+) {
+  const leases = await poolLeaseViews(tx, viewerOf(owner), [pool]);
+  return { ...pool, lease: leases.get(pool.id)! };
+}
+
+export const createPoolFromApi = serviceProcedure(
+  { action: "pools.createFromApi" },
+  async (
+    owner: Principal,
+    input: Omit<CreatePoolFields, "unlimitedLeaseForShares"> & {
+      unlimitedLeaseForShares?: unknown;
+    },
+  ) => {
+    requireApiPoolWriter(owner);
+    refuseNonBrowserSharingPolicy(true, input);
+    const { unlimitedLeaseForShares: _reserved, ...fields } = input;
+    return poolWrite(owner, "pools.createFromApi", async (tx) =>
+      withPoolLease(tx, owner, await insertPool(tx, owner, fields)),
+    );
+  },
+);
+
+export const updatePoolFromApi = serviceProcedure(
+  {
+    action: "pools.updateFromApi",
+    target: (input: { id: string }) => ({ poolId: input.id }),
+  },
+  async (
+    owner: Principal,
+    input: Omit<UpdatePoolFields, "unlimitedLeaseForShares"> & {
+      unlimitedLeaseForShares?: unknown;
+    },
+  ) => {
+    requireApiPoolWriter(owner);
+    refuseNonBrowserSharingPolicy(true, input);
+    const { unlimitedLeaseForShares: _reserved, ...fields } = input;
+    await visiblePool(prisma, owner, input.id);
+    return poolWrite(
+      owner,
+      "pools.updateFromApi",
+      async (tx) => withPoolLease(tx, owner, await changePool(tx, owner, fields)),
+      input.id,
+    );
+  },
+);
+
+export const deletePoolFromApi = serviceProcedure(
+  {
+    action: "pools.deleteFromApi",
+    target: (input: { id: string }) => ({ poolId: input.id }),
+  },
+  async (owner: Principal, input: { id: string }) => {
+    requireApiPoolWriter(owner);
+    await visiblePool(prisma, owner, input.id);
+    return poolWrite(
+      owner,
+      "pools.deleteFromApi",
       async (tx) => {
-        await lockPoolGraph(tx, [input.id]);
-        await visiblePool(tx, owner, input.id);
-        // The DB trigger clears future grants/invites; accepted work retains immutable origin.
-        return tx.sandboxPool.update({
-          where: { id: input.id, userId: owner.ownerId },
-          data: { deletedAt: new Date() },
-          select: poolSelect,
-        });
+        await markPoolDeleted(tx, owner, input.id);
+        return { id: input.id, deleted: true as const };
       },
       input.id,
-      { request: options?.receipt, outcome: () => ({ poolId: input.id }) },
     );
   },
 );

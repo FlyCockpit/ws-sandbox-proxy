@@ -273,6 +273,7 @@ it.each(["mint-first", "revoke-first"] as const)(
           (scope) =>
             scope !== "webhooks:write" &&
             scope !== "credentials:use" &&
+            scope !== "pools:write" &&
             scope !== "hosts:execute" &&
             scope !== "hosts:files",
         ),
@@ -326,6 +327,7 @@ it("same creating selected key retains cleanup/read after use loss; other select
         (scope) =>
           scope !== "webhooks:write" &&
           scope !== "credentials:use" &&
+          scope !== "pools:write" &&
           scope !== "hosts:execute" &&
           scope !== "hosts:files",
       ),
@@ -524,6 +526,7 @@ it("selected-key IO needs the current foreign attribution selected (§5a W1); pa
       (scope) =>
         scope !== "webhooks:write" &&
         scope !== "credentials:use" &&
+        scope !== "pools:write" &&
         scope !== "hosts:execute" &&
         scope !== "hosts:files",
     ),

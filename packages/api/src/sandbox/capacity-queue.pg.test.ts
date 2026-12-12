@@ -44,9 +44,15 @@ import { getPoolCapacity } from "./capacity-view";
 import { leaseNow } from "./lease";
 import { setHostDraining } from "./services/hosts";
 import { deletePool } from "./services/pools";
-import { cancelOperation, createSandbox, killSandbox, stopSandbox } from "./services/sandboxes";
+import {
+  cancelOperation,
+  createSandbox,
+  killSandbox,
+  stopSandbox,
+  updateSandbox,
+} from "./services/sandboxes";
 import { createSdkKey, revokeSdkKey } from "./services/sdk-keys";
-import { poolFixture, poolKey } from "./testing/pool-fixtures";
+import { allOwnedPoolKey, poolFixture, poolKey } from "./testing/pool-fixtures";
 import { seedLaunchHost, seedTemplateRevision } from "./testing/resource-fixtures";
 
 const db = await pgTestDatabase();
@@ -271,6 +277,78 @@ describe("entry", () => {
 });
 
 describe("FIFO and the placer", () => {
+  it("enforces the selected pool for metadata updates before and after placement", async () => {
+    const f = await poolFixture(db);
+    const poolB = await db.inspect.sandboxPool.create({
+      data: { userId: f.id, slug: "pool-b", label: "Pool B" },
+    });
+    await db.inspect.sandboxPoolMember.create({
+      data: { userId: f.id, hostOwnerId: f.id, poolId: poolB.id, sandboxHostId: f.host.id },
+    });
+    const selectedKey = await createSdkKey(f.owner, {
+      name: "Pool A only",
+      resourceMode: "ALL_OWNED",
+      poolMode: "SELECTED",
+      poolIds: [f.pool.id],
+      scopes: ["sandboxes:manage"],
+    });
+    const selected = await authenticateSdkKeySecret(selectedKey.secret);
+    if (!selected) throw new Error("Fixture SDK key inactive");
+    const { principal: allPools } = await allOwnedPoolKey(f);
+
+    await fill(f);
+    const initial = { phase: "initial" };
+    const sandboxA = await createSandbox(f.owner, wait(f, { metadata: initial }));
+    const sandboxB = await createSandbox(f.owner, wait(f, { poolId: poolB.id, metadata: initial }));
+    const sandboxes = [
+      [sandboxA.id, f.pool.id],
+      [sandboxB.id, poolB.id],
+    ] as const;
+    for (const [id, poolId] of sandboxes) {
+      expect(await sandboxRow(id)).toMatchObject({
+        state: "WAITING_FOR_CAPACITY",
+        sandboxHostId: null,
+        currentPlacementId: null,
+        originPoolId: poolId,
+      });
+    }
+
+    const checkUpdates = async (phase: string, previous: Record<string, string>) => {
+      const selectedMetadata = { phase, key: "selected" };
+      await expect(
+        updateSandbox(selected, { id: sandboxB.id, metadata: selectedMetadata }),
+      ).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect((await sandboxRow(sandboxB.id)).metadata).toEqual(previous);
+      await expect(
+        updateSandbox(selected, { id: sandboxA.id, metadata: selectedMetadata }),
+      ).resolves.toMatchObject({ metadata: selectedMetadata });
+      expect((await sandboxRow(sandboxA.id)).metadata).toEqual(selectedMetadata);
+
+      const allPoolsMetadata = { phase, key: "all-pools" };
+      for (const [id] of sandboxes) {
+        await expect(
+          updateSandbox(allPools, { id, metadata: allPoolsMetadata }),
+        ).resolves.toMatchObject({ metadata: allPoolsMetadata });
+        expect((await sandboxRow(id)).metadata).toEqual(allPoolsMetadata);
+      }
+      return allPoolsMetadata;
+    };
+
+    const queuedMetadata = await checkUpdates("waiting", initial);
+    await fill(f, [f.host.id], 0);
+    await runCapacityQueuePass(leaseNow, () => false, { poolIds: [f.pool.id, poolB.id] });
+    for (const [id, poolId] of sandboxes) {
+      expect(await waitRow(id)).toMatchObject({ state: "PLACED" });
+      expect(await sandboxRow(id)).toMatchObject({
+        state: "REQUESTED",
+        sandboxHostId: f.host.id,
+        usagePoolId: poolId,
+        metadata: queuedMetadata,
+      });
+    }
+    await checkUpdates("placed", queuedMetadata);
+  });
+
   it("seq follows G acquisition order (a parked request enqueues last), and placements follow seq", async () => {
     const f = await poolFixture(db);
     await fill(f);
@@ -394,7 +472,7 @@ describe("timeout, cancel and webhook-visible exits", () => {
     expect(await expireCapacityWaits()).toBe(0);
   });
 
-  it("webhooks: a timed-out wait emits create_failed + destroyed from WAITING_FOR_CAPACITY; a cancelled wait emits only destroyed", async () => {
+  it("webhooks record creation before queue timeout or cancellation with transition facts", async () => {
     const f = await poolFixture(db);
     await seedEndpoint(db.inspect, f.id);
     await fill(f);
@@ -407,7 +485,19 @@ describe("timeout, cancel and webhook-visible exits", () => {
         })
       ).map((event) => ({ type: event.type, facts: event.facts }));
 
-    const timed = await createSandbox(f.owner, wait(f));
+    const metadata = { customer: "queue-customer" };
+    const createdFacts = (sandbox: Awaited<ReturnType<typeof createSandbox>>) => ({
+      from: null,
+      to: "WAITING_FOR_CAPACITY",
+      generation: 1,
+      errorCode: null,
+      cpuCount: sandbox.cpuCount,
+      memoryMiB: sandbox.memoryMiB,
+      diskGiB: sandbox.diskGiB,
+      templateRevisionId: f.revision.id,
+      metadata,
+    });
+    const timed = await createSandbox(f.owner, wait(f, { metadata }));
     expect((await sandboxRow(timed.id)).state).toBe("WAITING_FOR_CAPACITY");
     await db.inspect.sandboxCapacityWait.update({
       where: { sandboxId: timed.id },
@@ -415,22 +505,25 @@ describe("timeout, cancel and webhook-visible exits", () => {
     });
     expect(await expireCapacityWaits()).toBe(1);
     const facts = {
+      ...createdFacts(timed),
       from: "WAITING_FOR_CAPACITY",
       to: "DELETED",
       generation: 1,
       errorCode: "capacity_wait_timeout",
     };
     expect(await sandboxEvents(timed.id)).toEqual([
+      { type: "sandbox.created", facts: createdFacts(timed) },
       { type: "sandbox.create_failed", facts },
       { type: "sandbox.destroyed", facts },
     ]);
 
-    const killed = await createSandbox(f.owner, wait(f));
+    const killed = await createSandbox(f.owner, wait(f, { metadata }));
     await killSandbox(f.owner, { id: killed.id, idempotencyKey: randomUUID() });
     expect(await sandboxEvents(killed.id)).toEqual([
+      { type: "sandbox.created", facts: createdFacts(killed) },
       {
         type: "sandbox.destroyed",
-        facts: { from: "WAITING_FOR_CAPACITY", to: "DELETED", generation: 1, errorCode: null },
+        facts: { ...createdFacts(killed), from: "WAITING_FOR_CAPACITY", to: "DELETED" },
       },
     ]);
   });
@@ -719,6 +812,7 @@ describe("deferred authority (M3) and access loss", () => {
                   (scope) =>
                     scope !== "webhooks:write" &&
                     scope !== "credentials:use" &&
+                    scope !== "pools:write" &&
                     scope !== "hosts:execute" &&
                     scope !== "hosts:files",
                 ),

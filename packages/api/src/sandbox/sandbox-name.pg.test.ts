@@ -28,6 +28,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { authenticateSdkKeySecret, type ServicePrincipal } from "../lib/sdk-key-access";
 import { consumeSandboxWriteBudget } from "./budgets";
 import { runCapacityQueuePass } from "./capacity-queue";
+import { lockOwnerPlacement } from "./direct-placement";
 import { leaseNow } from "./lease";
 import { isSandboxNameViolation, sandboxNameRandom } from "./sandbox-names";
 import { createSandbox, updateSandbox } from "./services/sandboxes";
@@ -443,4 +444,95 @@ describe("9: a rename re-checks the SDK key inside its transaction", () => {
     expect((await revoke).error).toBeUndefined();
     expect(await storedName(victim.id)).toBe("renamed");
   });
+});
+
+describe("sandbox updates authorize the locked custody", () => {
+  it.each(["outside", "inside", "expired"] as const)(
+    "checks all update fields after a placement wait (%s grant)",
+    async (outcome) => {
+      const f = await poolFixture(db);
+      const allowedHosts = outcome === "outside" ? [f.host.id] : [f.host.id, f.other.id];
+      const minted = await mintPoolKey(f, [f.pool.id], allowedHosts);
+      const expiresAt = new Date(Date.now() + 60_000);
+      if (outcome === "expired")
+        await db.inspect.sdkKey.update({ where: { id: minted.key.id }, data: { expiresAt } });
+      const principal = await key(Promise.resolve(minted));
+      const before = {
+        name: "before-move",
+        metadata: { customer: "before" },
+        offloadMode: "ON_STOP",
+      };
+      const sandbox = await createSandbox(principal, {
+        template: f.input.template,
+        sandboxHostId: f.host.id,
+        idempotencyKey: f.input.idempotencyKey,
+        name: before.name,
+        metadata: before.metadata,
+        offload: { mode: "on_stop" },
+      });
+      const targetStorage = await db.inspect.sandboxHostStoragePool.findFirstOrThrow({
+        where: { sandboxHostId: f.other.id },
+      });
+
+      const gate = db.pauseAt("move", { after: LOCK_31 });
+      const move = db.run("move", () =>
+        db.prisma.$transaction(async (tx) => {
+          await lockOwnerPlacement(tx, f.id);
+          // Model the custody write performed by restore while holding placement 31.
+          await tx.sandbox.update({
+            where: { id: sandbox.id },
+            data: {
+              sandboxHostId: f.other.id,
+              currentPlacementId: null,
+              storagePoolId: targetStorage.id,
+              storagePoolName: targetStorage.name,
+              storageMarker: targetStorage.marker,
+            },
+          });
+        }),
+      );
+      try {
+        await gate.waitReached();
+        const update = settle(
+          db.run("update", () =>
+            updateSandbox(principal, {
+              id: sandbox.id,
+              name: "after-move",
+              offload: { mode: "on_pressure" },
+              metadata: { customer: "after" },
+            }),
+          ),
+        );
+        const observed = await Promise.race([
+          db.waitUntilBlocked("update", { by: "move", timeoutMs: 2_000 }),
+          update,
+        ]);
+        expect(observed).toMatchObject({
+          query: expect.stringContaining("hashtextextended($1, 31)"),
+        });
+        if (outcome === "expired") vi.setSystemTime(expiresAt.getTime() + 1);
+        gate.release();
+        await move;
+
+        const result = await update;
+        const updated = await db.inspect.sandbox.findUniqueOrThrow({ where: { id: sandbox.id } });
+        expect(updated.sandboxHostId).toBe(f.other.id);
+        if (outcome === "inside") {
+          expect(result.error).toBeUndefined();
+          expect(updated).toMatchObject({
+            name: "after-move",
+            metadata: { customer: "after" },
+            offloadMode: "ON_PRESSURE",
+          });
+        } else {
+          expect(result.error).toMatchObject({ code: "FORBIDDEN" });
+          expect(updated).toMatchObject(before);
+        }
+      } finally {
+        gate.release();
+        await move;
+        vi.useRealTimers();
+      }
+    },
+  );
 });

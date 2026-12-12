@@ -4,6 +4,14 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+- Service API keys have separate request budgets for output reads. Operators can set `RATE_LIMIT_SDK_KEY_MAX_POINTS` and `SDK_LONG_POLL_OWNER_MAX`.
+- Replace or clear sandbox metadata through the native API and dashboard API.
+- Set `maxLiveSandboxes` and `requestsPerMinute` when minting an API key.
+- API keys with `pools:read`, `pools:write`, and all usable pools can create, update, and delete owned pools.
+- Upgrade `@wssp/sdk` together with the server. Older SDKs reject the new `pools.write` capability and `pools:write` scope.
+- Webhook billing facts include `sandbox.created` and size, revision, and metadata captured at the transition.
+- Upgrade the server and worker together. An older worker skips `sandbox.created` and renders sandbox events without transition snapshots.
+
 - **Breaking (host relay):** Upgrade the server and host daemons together. An older daemon cannot register for workloads and receives instructions to update `wssp`.
 - Template builds size published revisions from the measured root where capture shrinking is available. `wssp template builds start` and `get` report the minimum and default disk sizes.
 - Settings shows a recovery-required badge on affected tool sign-in rows.

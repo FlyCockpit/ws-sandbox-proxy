@@ -73,7 +73,7 @@ export const templateListQuerySchema = pageQuerySchema.extend({
   status: templateListStatusSchema.optional(),
 });
 
-export { SDK_SCOPES, type SdkScope } from "./sdk-scopes";
+export { API_KEY_ONLY_SCOPES, SDK_SCOPES, type SdkScope } from "./sdk-scopes";
 
 export const HOST_STATUSES = ["DISCONNECTED", "CONNECTED", "STALE", "REVOKED"] as const;
 
@@ -1092,6 +1092,7 @@ export const SDK_FEATURES = [
   "hosts.execute",
   "hosts.files",
   "pools.read",
+  "pools.write",
   "templates.read",
   "sandboxes.read",
   "operations.read",
@@ -1469,6 +1470,7 @@ export const poolSchema = z
 export const poolDetailSchema = poolSchema
   .extend({ memberCount: z.number().int().min(0) })
   .strict();
+export const poolDeletedSchema = z.strictObject({ id: resourceIdSchema, deleted: z.literal(true) });
 const ownedPoolMemberSchema = z
   .object({
     id: resourceIdSchema,

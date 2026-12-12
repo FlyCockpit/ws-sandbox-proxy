@@ -66,7 +66,7 @@ function holdLock(actor: string, lock: (tx: typeof db.prisma) => Promise<unknown
 describe("webhook emission adds no lock-order edge (real PostgreSQL)", () => {
   it("an emitting transition commits while another transaction holds the owner row FOR UPDATE", async () => {
     const owner = await seedOwner(db.inspect);
-    await seedEndpoint(db.inspect, owner);
+    await seedEndpoint(db.inspect, owner, { events: ["sandbox.ready"] });
     const sandbox = await seedSandbox(db.inspect, owner, "PROVISIONING");
     // Account finalization holds exactly this lock for its whole transaction.
     const holder = holdLock(
@@ -92,7 +92,7 @@ describe("webhook emission adds no lock-order edge (real PostgreSQL)", () => {
 
   it("an emitting transition never waits on an endpoint row being edited", async () => {
     const owner = await seedOwner(db.inspect);
-    const endpoint = await seedEndpoint(db.inspect, owner);
+    const endpoint = await seedEndpoint(db.inspect, owner, { events: ["sandbox.ready"] });
     const sandbox = await seedSandbox(db.inspect, owner, "PROVISIONING");
     const holder = holdLock(
       "editor",
@@ -173,6 +173,7 @@ async function seedFanOutCase(count = 1) {
   const owner = await seedOwner(db.inspect);
   const endpoint = await seedEndpoint(db.inspect, owner, {
     createdAt: new Date(Date.now() - 60_000),
+    events: ["sandbox.destroyed"],
   });
   for (let i = 0; i < count; i++) {
     const sandbox = await seedSandbox(db.inspect, owner, "PROVISIONING");
@@ -312,7 +313,12 @@ describe("ordered multi-endpoint deletion, bounded contention, rotating cursor",
     const ids: string[] = [];
     for (let i = 0; i < endpoints; i++)
       ids.push(
-        (await seedEndpoint(db.inspect, owner, { createdAt: new Date(Date.now() - 60_000) })).id,
+        (
+          await seedEndpoint(db.inspect, owner, {
+            createdAt: new Date(Date.now() - 60_000),
+            events: ["sandbox.destroyed"],
+          })
+        ).id,
       );
     const sandbox = await seedSandbox(db.inspect, owner, "PROVISIONING");
     await db.inspect.sandbox.update({ where: { id: sandbox.id }, data: { state: "DELETED" } });

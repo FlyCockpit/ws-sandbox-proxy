@@ -58,6 +58,8 @@ vi.mock("@wssp/env/server", async () => {
       RATE_LIMIT_SDK_IP_POINTS: 1_000_000,
       RATE_LIMIT_SDK_KEY_POINTS: 1_000_000,
       RATE_LIMIT_SDK_OWNER_POINTS: 1_000_000,
+      RATE_LIMIT_SDK_KEY_MAX_POINTS: 3000,
+      SDK_LONG_POLL_OWNER_MAX: 16,
       RATE_LIMIT_RPC_POINTS: 1_000_000,
       RATE_LIMIT_RPC_WINDOW_SECONDS: 60,
       get TRANSFER_SPOOL_DIR() {
@@ -1665,6 +1667,7 @@ async function sharingFixture(mode: "shared" | "contributed" = "shared", termina
       (scope) =>
         scope !== "webhooks:write" &&
         scope !== "credentials:use" &&
+        scope !== "pools:write" &&
         scope !== "hosts:execute" &&
         scope !== "hosts:files",
     ),
@@ -1848,6 +1851,7 @@ describe("S3 A/B foreign-host lifecycle and owner oracle qualification (real Pos
         (scope) =>
           scope !== "webhooks:write" &&
           scope !== "credentials:use" &&
+          scope !== "pools:write" &&
           scope !== "hosts:execute" &&
           scope !== "hosts:files",
       ),
@@ -2178,6 +2182,7 @@ describe("S3 A/B foreign-host lifecycle and owner oracle qualification (real Pos
           (scope) =>
             scope !== "webhooks:write" &&
             scope !== "credentials:use" &&
+            scope !== "pools:write" &&
             scope !== "hosts:execute" &&
             scope !== "hosts:files",
         ),

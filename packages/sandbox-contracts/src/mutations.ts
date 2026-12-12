@@ -1,6 +1,6 @@
 import { DISPLAY_NAME_MAX, displayText, optionalDisplayText } from "@wssp/config/display-text";
 import { z } from "zod";
-import { capacityWaitRequestSchema } from "./capacity-wait";
+import { CAPACITY_WAIT_MAX_MS, capacityWaitRequestSchema } from "./capacity-wait";
 import { commandTimeoutZeroEnabled } from "./command-timeout-policy";
 import {
   isoDateTimeSchema,
@@ -14,7 +14,7 @@ import { commandPayloadBytes, defaultEnvSchema, envSchema } from "./env";
 import { SDK_ERROR_CODES } from "./errors";
 import { guestEntryPathSchema, guestFilePathSchema, guestPathSchema } from "./guest-path";
 import { validScrubPath } from "./image-wire";
-import { LEASE_FINITE_MAX_MS } from "./lease-limits";
+import { LEASE_FINITE_MAX_MS, LEASE_LIMIT_MIN_MS } from "./lease-limits";
 import { isSafeMapText } from "./map-primitives";
 import { metadataSchema } from "./metadata";
 import { withOpenApiExtensions } from "./openapi-extensions";
@@ -164,13 +164,53 @@ export const updateSandboxBodySchema = z
   .object({
     name: sandboxNameSchema.optional(),
     offload: sandboxOffloadPolicySchema.optional(),
+    metadata: metadataSchema.optional(),
   })
   .strict()
   .refine(
-    (input) => input.name !== undefined || input.offload !== undefined,
-    "Set name, offload or both.",
+    (input) =>
+      input.name !== undefined || input.offload !== undefined || input.metadata !== undefined,
+    "Set at least one of name, offload or metadata.",
   )
-  .meta({ anyOf: [{ required: ["name"] }, { required: ["offload"] }] });
+  .meta({ anyOf: [{ required: ["name"] }, { required: ["offload"] }, { required: ["metadata"] }] });
+export const createPoolBodySchema = z.strictObject({
+  slug: z
+    .string()
+    .trim()
+    .min(1)
+    .max(63)
+    .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+  label: displayText(DISPLAY_NAME_MAX.poolLabel),
+  maxLeaseMs: z
+    .number()
+    .int()
+    .min(LEASE_LIMIT_MIN_MS)
+    .max(LEASE_FINITE_MAX_MS)
+    .nullable()
+    .optional(),
+  unlimitedLeaseForShares: z
+    .unknown()
+    .optional()
+    .describe("Reserved for the dashboard. Any supplied value is forbidden."),
+});
+
+export const updatePoolBodySchema = createPoolBodySchema
+  .extend({
+    ownHostsOnly: z.boolean(),
+    preferOwnHosts: z.boolean(),
+    capacityWaitMaxMs: z.number().int().min(0).max(CAPACITY_WAIT_MAX_MS).nullable(),
+    capacityQueuePerKeyMax: z.number().int().min(0).max(100_000).nullable(),
+    capacityQueuePerOwnerMax: z.number().int().min(0).max(100_000).nullable(),
+    disconnectGraceSeconds: z.number().int().min(0).max(2_592_000),
+    memberImageCacheMaxGiB: z.number().int().min(0).max(1_048_576).nullable(),
+  })
+  .partial()
+  .refine(
+    (input) => Object.values(input).some((value) => value !== undefined),
+    "Set at least one pool field.",
+  )
+  .meta({ minProperties: 1 });
+
 export const reconnectBodySchema = z
   .object({
     mode: z.enum(["warm", "cold"]).optional(),

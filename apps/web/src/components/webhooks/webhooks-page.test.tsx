@@ -344,7 +344,7 @@ describe("WebhooksPage", () => {
     await waitFor(() => expect(server.creates).toHaveLength(1));
     expect(server.creates[0]).toEqual({
       url: "https://hooks.example.com/x",
-      events: ["sandbox.ready", "sandbox.create_failed", "sandbox.destroyed"],
+      events: ["sandbox.created", "sandbox.ready", "sandbox.create_failed", "sandbox.destroyed"],
     });
     const secretHeading = await screen.findByText(enWebhooks.create.secretLabel);
     expect(screen.getByText(enWebhooks.create.createdTitle)).toBeTruthy();

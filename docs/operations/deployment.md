@@ -36,12 +36,12 @@ endpoint and its OAuth provider off ([environment variables](./environment-varia
 
 **Other optional variables (`--env`).** The Compose forwards only the
 variables the generator knows a deployment needs. To tune anything else the
-server or worker reads (request budgets such as `RATE_LIMIT_SDK_KEY_POINTS`,
+server or worker reads (request budgets such as `RATE_LIMIT_SDK_IP_POINTS`,
 the S3 image store `IMAGE_S3_*`, disk offload `SANDBOX_OFFLOAD*`, …), name
 the keys once at generation:
 
 ```sh
-pnpm dokploy:config … --env RATE_LIMIT_RPC_POINTS,RATE_LIMIT_SDK_KEY_POINTS,IMAGE_S3_ENDPOINT,IMAGE_S3_BUCKET,IMAGE_S3_ACCESS_KEY_ID,IMAGE_S3_SECRET_ACCESS_KEY,IMAGE_S3_FORCE_PATH_STYLE
+pnpm dokploy:config … --env RATE_LIMIT_SDK_IP_POINTS,RATE_LIMIT_SDK_KEY_MAX_POINTS,SDK_LONG_POLL_OWNER_MAX
 ```
 
 Each key becomes `KEY: "${KEY:-}"` on the server, and also on the external
@@ -55,6 +55,15 @@ server or worker variable of `packages/env/src/vars`, one it sets itself
 `WSSP_INSTANCE_ID`, and `PORT`/`SERVER_PORT`, since the proxy targets port 3000), one it already forwards, and a repeated key. Keep the
 list with your deployment notes and pass it at every regeneration; no hand
 edit of the Compose is needed.
+
+A control plane sharing one egress IP must raise `RATE_LIMIT_SDK_IP_POINTS`
+(default 300 per 60 seconds) to cover its combined `/v1` traffic. Ordinary
+keys also share `RATE_LIMIT_SDK_OWNER_POINTS` (300), with
+`RATE_LIMIT_SDK_KEY_POINTS` (100) per key. `RATE_LIMIT_SDK_KEY_MAX_POINTS`
+(3000) caps the rate chosen at service-key mint and the owner-wide total for
+each of the two service-key budgets, operation output reads and other routes.
+`SDK_LONG_POLL_OWNER_MAX` sets concurrent held operation reads per owner
+(1–256, default 16). See the [native HTTP limits](../design/native-http-contract.md#resource-limits).
 
 `app` (default) runs one server
 with embedded jobs plus Postgres 18 and Valkey 9 (`noeviction`). `--topology

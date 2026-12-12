@@ -124,7 +124,7 @@ describe("verifyWebhook", () => {
     expect(crypto.compares).toBeGreaterThanOrEqual(2);
   });
 
-  it("returns a typed sandbox.offloaded event (STOPPED → OFFLOADED, no host)", () => {
+  it("returns an offload event after a failed restore", () => {
     const id = `evt_${"c".repeat(32)}`;
     const offloaded = JSON.stringify({
       id,
@@ -136,7 +136,7 @@ describe("verifyWebhook", () => {
           id: "sbx_1",
           name: "nightly",
           state: "OFFLOADED",
-          previousState: "STOPPED",
+          previousState: "PROVISIONING",
           generation: 3,
           hostId: null,
           templateId: "tpl_1",
@@ -154,7 +154,9 @@ describe("verifyWebhook", () => {
     });
     expect(event).toMatchObject({
       type: "sandbox.offloaded",
-      data: { sandbox: { state: "OFFLOADED", previousState: "STOPPED", hostId: null } },
+      data: {
+        sandbox: { state: "OFFLOADED", previousState: "PROVISIONING", hostId: null, generation: 3 },
+      },
     });
   });
 
