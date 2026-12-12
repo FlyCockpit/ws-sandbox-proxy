@@ -23798,7 +23798,7 @@
     "/v1/operations/{id}": {
       "get": {
         "operationId": "getOperation",
-        "summary": "Read one operation's status metadata. Output and results are never included. `waitMs` holds a pending read until the outcome changes (long-poll).",
+        "summary": "Read one operation's status metadata. RUN_COMMAND includes the host-confirmed start time (runningSince). Output and results are never included. `waitMs` holds a pending read until the outcome changes (long-poll).",
         "x-wssp-scopes": [
           "operations:read"
         ],
@@ -23825,7 +23825,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Read one operation's status metadata. Output and results are never included. `waitMs` holds a pending read until the outcome changes (long-poll).",
+            "description": "Read one operation's status metadata. RUN_COMMAND includes the host-confirmed start time (runningSince). Output and results are never included. `waitMs` holds a pending read until the outcome changes (long-poll).",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -27908,7 +27908,7 @@
     "/v1/sandboxes/{id}/commands": {
       "get": {
         "operationId": "listCommands",
-        "summary": "List accepted commands newest first, including finished commands. Readers with sandbox access can see the bounded literal argv prefix. History omits script bodies, environment and stdin.",
+        "summary": "List accepted commands newest first, including finished commands. Each item includes the host-confirmed start time (runningSince). Readers with sandbox access can see the bounded literal argv prefix. History omits script bodies, environment and stdin.",
         "x-wssp-scopes": [
           "commands:read"
         ],
@@ -27944,7 +27944,7 @@
         ],
         "responses": {
           "200": {
-            "description": "List accepted commands newest first, including finished commands. Readers with sandbox access can see the bounded literal argv prefix. History omits script bodies, environment and stdin.",
+            "description": "List accepted commands newest first, including finished commands. Each item includes the host-confirmed start time (runningSince). Readers with sandbox access can see the bounded literal argv prefix. History omits script bodies, environment and stdin.",
             "headers": {
               "X-Request-Id": {
                 "description": "Server-generated request ID, also echoed in error bodies.",
@@ -40257,6 +40257,19 @@
                   }
                 ]
               },
+              "runningSince": {
+                "description": "RUN_COMMAND only. The host-confirmed start time, or null before confirmation.",
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "completedAt": {
                 "anyOf": [
                   {
@@ -40870,7 +40883,7 @@
                 "argsTruncated": {
                   "type": "boolean"
                 },
-                "startedAt": {
+                "runningSince": {
                   "anyOf": [
                     {
                       "type": "string",
@@ -40880,7 +40893,8 @@
                     {
                       "type": "null"
                     }
-                  ]
+                  ],
+                  "description": "The host-confirmed start time, or null before confirmation."
                 },
                 "endedAt": {
                   "anyOf": [
@@ -40931,7 +40945,7 @@
                 "operationId",
                 "argv",
                 "argsTruncated",
-                "startedAt",
+                "runningSince",
                 "endedAt",
                 "state",
                 "exitCode",

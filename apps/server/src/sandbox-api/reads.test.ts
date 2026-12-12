@@ -821,6 +821,7 @@ describe("disclosure", () => {
         "kind",
         "leaseIntent",
         "outcome",
+        "runningSince",
         "sandboxId",
         "state",
         "updatedAt",

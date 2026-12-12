@@ -24,9 +24,14 @@ vi.mock("../../../../packages/api/src/lib/procedure-budget", () => ({
 }));
 
 import { randomBytes, randomUUID } from "node:crypto";
+import { digestSdkKeySecret, generateSdkKeySecret } from "@wssp/api/lib/sdk-key-access";
 import type { OperationState, SandboxOperationKind, SandboxState } from "@wssp/db";
+import { credentialLookupPrefix } from "@wssp/db/credential-security";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
+import { Hono } from "hono";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { type SandboxApiEnv, sdkAuthentication } from "../sandbox-api/auth.js";
+import { registerSdkReadRoutes } from "../sandbox-api/reads.js";
 import { bindRelayCaptures } from "../sandbox-transfers/captures.js";
 import { capacityFixture, helloFixture } from "./capacity-fixtures";
 
@@ -37,6 +42,7 @@ vi.mock("@wssp/env/server", () => ({
   env: {
     SANDBOX_REQUEST_HMAC_SECRET: "0123456789abcdef".repeat(4),
     BETTER_AUTH_URL: "http://localhost:3000",
+    BETTER_AUTH_SECRET: "operation-handlers-test",
   },
   ADMIN_EMAILS: new Set<string>(),
 }));
@@ -383,6 +389,28 @@ describe("successful adoption", () => {
     const s = await seed({ state: "RUNNING", resultVersion: 1 });
     expect(await s.adopt()).toBe(true);
     const op = await s.row();
+    const key = generateSdkKeySecret();
+    await db.inspect.sdkKey.create({
+      data: {
+        userId: s.sender.userId,
+        name: "Operation reader",
+        resourceMode: "ALL_OWNED",
+        scopes: ["operations:read"],
+        lookupPrefix: credentialLookupPrefix(key),
+        secretDigest: digestSdkKeySecret(key.raw),
+      },
+    });
+    const routes = new Hono<SandboxApiEnv>().use("*", sdkAuthentication);
+    registerSdkReadRoutes(routes, ["getOperation"]);
+    const app = new Hono().route("/v1", routes);
+    const read = async () => {
+      const response = await app.request(`/v1/operations/${op.id}`, {
+        headers: { authorization: `Bearer ${key.raw}` },
+      });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    expect(await read()).toMatchObject({ kind: "RUN_COMMAND", runningSince: null });
     const birth = {
       type: "process.started",
       operationId: op.id,
@@ -397,6 +425,7 @@ describe("successful adoption", () => {
       observedAt: new Date().toISOString(),
     };
     expect(await applyProcessStarted({ sender: s.sender, birth })).toEqual({ written: true });
+    expect(await read()).toMatchObject({ kind: "RUN_COMMAND", runningSince: birth.startedAt });
     expect((await s.row()).processPid).toBe(4242);
     // R2-1: the adopting daemon republishes the same evidence; the replay
     // binds nothing new, and a different incarnation never overwrites it.

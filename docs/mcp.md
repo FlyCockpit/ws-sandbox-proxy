@@ -244,10 +244,12 @@ lease; follow its `operationId` with `operation_get`, then `sandbox_wait_ready`.
 `process_list` with `all: true` returns the sandbox's command history instead
 of the live process list: one bounded page (`limit`, `cursor`), newest first,
 with operation ID, argv (script bodies, environment and stdin are never
-included; literal argv is), start and end time, state, exit code and whether it
+included; literal argv is), `runningSince`, `endedAt`, state, exit code and whether it
 was started detached. It needs `commands:read` and creates no operation.
 To advance, pass the returned `nextCursor` as `cursor` on another call with
-`all: true` for the same sandbox.
+`all: true` for the same sandbox. `operationId` and `idempotencyKey` apply
+only to live listings. `runningSince` is the host-confirmed start time, or
+`null` before confirmation. It stays set after the command ends.
 `command_start` starts a background command with no timer unless you supply a
 positive `timeoutMs`. It runs until it exits, is stopped with `command_cancel`,
 reaches its explicit timeout, or its sandbox stops (including lease expiry) or
@@ -336,6 +338,8 @@ answers at once. Only the owner's operations are visible; another user's
 operation and an id that does not exist give the same not-found error. As on
 `/v1`, a credential limited to its own sandboxes or to an allowlist gets
 `FORBIDDEN` for the owner's other operations.
+Only `RUN_COMMAND` operations carry `runningSince`, with the same value as
+in command history.
 
 A mutating tool whose receipt is `FAILED` (for example `template_create` with an
 image alias that is not on the host) also returns the receipt's public

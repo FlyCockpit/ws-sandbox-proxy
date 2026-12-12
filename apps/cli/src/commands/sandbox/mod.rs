@@ -50,6 +50,10 @@ pub enum SandboxCommand {
     /// Show one sandbox.
     Get(GetArgs),
     /// Inspect an accepted sandbox operation by its operation ID.
+    ///
+    /// Commands show the host-confirmed runningSince time. With that time set,
+    /// DISPATCHED and ACCEPTED commands display as RUNNING. --json preserves the recorded state.
+    /// The time stays available after the command ends.
     Operation(OperationArgs),
     /// Run a command in a sandbox and stream its output; exits with the command's exit code.
     #[command(
@@ -75,7 +79,10 @@ Examples
     /// List running commands or page through command history with --all.
     ///
     /// History includes literal command arguments. Anyone with commands:read
-    /// on the sandbox can see them. ENDED shows when the outcome was first recorded.
+    /// on the sandbox can see them. STARTED shows the host-confirmed start time.
+    /// With a start time, DISPATCHED and ACCEPTED commands display as RUNNING.
+    /// ENDED shows when the outcome was first recorded. --json uses runningSince
+    /// for the start time and preserves the recorded state.
     Ps(exec::PsArgs),
     /// Print a command's retained output by operation id.
     ///
@@ -828,6 +835,17 @@ fn operation_recovery(operation_id: &str, reattach: bool) -> String {
     output::remote_text(&hint)
 }
 
+fn command_display_state(operation: &Value) -> &str {
+    let state = str_field(operation, "state");
+    if operation["runningSince"].is_string()
+        && matches!(state, "DISPATCHED" | "ACCEPTED" | "RUNNING")
+    {
+        "RUNNING"
+    } else {
+        state
+    }
+}
+
 fn operation(args: &OperationArgs) -> Result<()> {
     let client = client(args.json)?.with_status_details();
     let path = format!("/v1/operations/{}", segment(&args.id)?);
@@ -835,10 +853,19 @@ fn operation(args: &OperationArgs) -> Result<()> {
     if args.json {
         return output::json(&operation);
     }
+    let command = operation["kind"] == "RUN_COMMAND";
     for key in ["id", "sandboxId", "kind", "state", "outcome", "errorCode"] {
-        output::line(format!(
-            "{key}: {}",
+        let value = if command && key == "state" {
+            output::remote_text(command_display_state(&operation))
+        } else {
             crate::commands::resolve::field(&operation, key)
+        };
+        output::line(format!("{key}: {value}"))?;
+    }
+    if command {
+        output::line(format!(
+            "runningSince: {}",
+            crate::commands::resolve::field(&operation, "runningSince")
         ))?;
     }
     if let Some(blocker) = operation.get("dispatchBlocker").and_then(Value::as_str) {

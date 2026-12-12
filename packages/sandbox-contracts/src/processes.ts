@@ -133,7 +133,9 @@ export const commandHistoryPageSchema = z
             operationId: resourceIdSchema,
             argv: z.array(processArgumentSchema).max(257),
             argsTruncated: z.boolean(),
-            startedAt: isoDateTimeSchema.nullable(),
+            runningSince: isoDateTimeSchema
+              .nullable()
+              .describe("The host-confirmed start time, or null before confirmation."),
             endedAt: isoDateTimeSchema.nullable(),
             state: z.enum(OPERATION_STATES),
             exitCode: z.number().int().nullable(),

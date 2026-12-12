@@ -223,6 +223,7 @@ export type OperationRow = {
   leaseAcknowledgedEpoch?: number | null;
   leaseFromReady?: boolean;
   dispatchedAt: Date | null;
+  processStartedAt?: Date | null;
   completedAt: Date | null;
   progressPhase?: string | null;
   progressBytesDone?: bigint | null;
@@ -303,6 +304,7 @@ export const operationPublicSelect = {
     select: { revisionId: true, errorDetail: true, symlinkedPaths: true, shrinkWarning: true },
   },
   dispatchedAt: true,
+  processStartedAt: true,
   completedAt: true,
   createdAt: true,
   updatedAt: true,
@@ -367,6 +369,10 @@ export function toOperationDto(row: OperationRow, includeScrubReport = false): O
     createdAt: iso(row.createdAt),
     updatedAt: iso(row.updatedAt),
     dispatchedAt: isoOrNull(row.dispatchedAt),
+    // Only the host's bound process birth confirms that a command started.
+    ...(row.kind === "RUN_COMMAND"
+      ? { runningSince: isoOrNull(row.processStartedAt ?? null) }
+      : {}),
     completedAt: isoOrNull(row.completedAt),
     ...(row.dispatchBlocker ? { dispatchBlocker: row.dispatchBlocker } : {}),
     ...(row.progressPhase && PROGRESS_PHASES.has(row.progressPhase) && row.progressAt

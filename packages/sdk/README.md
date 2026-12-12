@@ -919,6 +919,9 @@ if (capabilities.limits.commandTimeoutZero) {
   command history directly under `commands:read`. Use the returned `nextCursor`
   for the next page. Anyone with that scope and sandbox access can see the
   bounded literal argv prefix. Script bodies, environment and stdin are omitted.
+  `runningSince` is the host-confirmed start time or `null` before confirmation.
+  It stays set after the command ends. `operations.get` also returns this field
+  on `RUN_COMMAND` operation responses.
   `endedAt` is the first recorded outcome time for a confirmed terminal command.
   Controls
   require a full `ProcessRef` (sandbox, generation, process ID, attempt and PID),

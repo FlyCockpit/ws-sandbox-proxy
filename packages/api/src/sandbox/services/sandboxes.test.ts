@@ -287,7 +287,6 @@ describe("retained sandbox authorization and output boundary", () => {
         for (const privateField of [
           "processId",
           "processPid",
-          "processStartedAt",
           "processBootId",
           "processStartTicks",
           "processDescription",

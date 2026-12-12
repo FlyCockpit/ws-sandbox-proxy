@@ -328,6 +328,12 @@ reads are **status metadata only**: no result, output, error detail, payload or
 idempotency key. `errorCode` is a stable catalog value; unknown stored values
 read as `internal`.
 
+`RUN_COMMAND` status includes `runningSince`, the host-confirmed start time
+in RFC 3339, or `null` before confirmation. Other kinds omit the field.
+Command history (`GET /v1/sandboxes/{id}/commands`) uses the same field on each
+item. The time stays set after the command ends. A running indicator requires
+both a start time and a state of `DISPATCHED`, `ACCEPTED`, or `RUNNING`.
+
 Stop is admitted during `REQUESTED`, `SCHEDULED` and `PROVISIONING` boot,
 as well as `READY` and `RECOVERED`. It revokes create authority, waits for
 issued init/config/network effects to settle, and interrupts readiness.

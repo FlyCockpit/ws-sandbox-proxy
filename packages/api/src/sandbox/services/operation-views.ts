@@ -367,7 +367,7 @@ export const listCommands = serviceProcedure(
               operationId: row.id,
               argv: description ? [description.cmd, ...description.args] : [],
               argsTruncated: description?.argsTruncated ?? false,
-              startedAt: row.processStartedAt?.toISOString() ?? null,
+              runningSince: row.processStartedAt?.toISOString() ?? null,
               // After UNKNOWN, completedAt still reflects the first recorded outcome.
               endedAt:
                 row.state === "SUCCEEDED" || row.state === "FAILED" || row.state === "CANCELLED"

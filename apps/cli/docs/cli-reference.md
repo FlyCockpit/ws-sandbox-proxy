@@ -196,6 +196,8 @@ wssp sandbox get [OPTIONS] <ID>
 
 Inspect an accepted sandbox operation by its operation ID.
 
+Commands show the host-confirmed runningSince time. With that time set, DISPATCHED and ACCEPTED commands display as RUNNING. --json preserves the recorded state. The time stays available after the command ends.
+
 ```text
 wssp sandbox operation [OPTIONS] <ID>
 ```
@@ -272,7 +274,7 @@ wssp sandbox forward [OPTIONS] <SANDBOX> <PORTS>...
 
 List running commands or page through command history with --all.
 
-History includes literal command arguments. Anyone with commands:read on the sandbox can see them. ENDED shows when the outcome was first recorded.
+History includes literal command arguments. Anyone with commands:read on the sandbox can see them. STARTED shows the host-confirmed start time. With a start time, DISPATCHED and ACCEPTED commands display as RUNNING. ENDED shows when the outcome was first recorded. --json uses runningSince for the start time and preserves the recorded state.
 
 ```text
 wssp sandbox ps [OPTIONS] <ID>

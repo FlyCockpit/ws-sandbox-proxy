@@ -4,6 +4,9 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+- Command operation status includes `runningSince`, the host-confirmed start time. The CLI uses it to show when an accepted command is running.
+- **Breaking (command history):** `runningSince` replaces `startedAt` in `/v1`, the SDK, MCP, and `wssp sandbox ps --all --json`.
+
 ## 1.7.0 - 2026-12-12
 
 ### Upgrade notes

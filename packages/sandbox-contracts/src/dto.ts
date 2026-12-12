@@ -1006,6 +1006,10 @@ export const operationSchema = z
     createdAt: isoDateTimeSchema,
     updatedAt: isoDateTimeSchema,
     dispatchedAt: isoDateTimeSchema.nullable(),
+    runningSince: isoDateTimeSchema
+      .nullable()
+      .optional()
+      .describe("RUN_COMMAND only. The host-confirmed start time, or null before confirmation."),
     completedAt: isoDateTimeSchema.nullable(),
     /** Delivery blocker for an unacknowledged dispatch. Requires wssp-status-details. */
     dispatchBlocker: z.literal("delivery_unconfirmed").optional(),
@@ -1019,6 +1023,10 @@ export const operationSchema = z
     symlinkedPaths: z.array(z.string().max(1024)).max(80).optional(),
   })
   .strict()
+  .refine((operation) => operation.runningSince === undefined || operation.kind === "RUN_COMMAND", {
+    message: "Only commands carry a host-confirmed start time",
+    path: ["runningSince"],
+  })
   .refine(
     (operation) =>
       operation.reason === undefined || operation.errorCode === "unsupported_capability",

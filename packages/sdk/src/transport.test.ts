@@ -863,6 +863,33 @@ describe("timeouts and aborts", () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it.each(["timeout", "aborted"] as const)(
+    "reports an unsent mutation as %s when interrupted before the first fetch",
+    async (reason) => {
+      const caller = new AbortController();
+      const { transport, fetch } = transportWith(json(202, receipt));
+      const now = vi
+        .spyOn(performance, "now")
+        .mockImplementationOnce(() => {
+          if (reason === "aborted") caller.abort();
+          return 100;
+        })
+        .mockReturnValue(121);
+      try {
+        const pending = transport.request("stopSandbox", {
+          params: { id: "sbx_1" },
+          idempotencyKey: "stop-1",
+          signal: caller.signal,
+          timeoutMs: 20,
+        });
+        expect(await failure(pending)).toMatchObject({ kind: reason, reason });
+        expect(fetch).not.toHaveBeenCalled();
+      } finally {
+        now.mockRestore();
+      }
+    },
+  );
+
   it.each([200, 307])(
     "discards expired download headers (%s) before the timer fires",
     async (status) => {
@@ -928,6 +955,60 @@ describe("timeouts and aborts", () => {
 });
 
 describe("redirects", () => {
+  it.each(["aborted", "timeout"] as const)(
+    "starts no redirect hop after the exchange is %s",
+    async (reason) => {
+      const caller = new AbortController();
+      const now = vi.spyOn(performance, "now").mockReturnValue(100);
+      const response = redirect(307, "/next");
+      const getHeader = response.headers.get.bind(response.headers);
+      vi.spyOn(response.headers, "get").mockImplementation((name) => {
+        // Interrupt after the first response and just before the next hop.
+        if (name === "location") {
+          if (reason === "aborted") caller.abort();
+          else now.mockReturnValue(121);
+        }
+        return getHeader(name);
+      });
+      const { transport, calls } = transportWith(response, json(200, sandbox));
+      try {
+        const pending = transport.request("getSandbox", {
+          params: { id: "sbx_1" },
+          signal: caller.signal,
+          timeoutMs: 20,
+        });
+        const error = await failure(pending);
+        expect(calls).toHaveLength(1);
+        expect(error).toMatchObject({ reason });
+      } finally {
+        now.mockRestore();
+      }
+    },
+  );
+
+  it("starts no second fetch when the caller's abort listener was suppressed", async () => {
+    const caller = new AbortController();
+    caller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+    const { transport, calls } = transportWith(
+      async () => {
+        caller.abort();
+        return redirect(307, "/next");
+      },
+      json(202, receipt),
+    );
+    const pending = transport.request("stopSandbox", {
+      params: { id: "sbx_1" },
+      idempotencyKey: "stop-1",
+      signal: caller.signal,
+    });
+    expect(await failure(pending)).toMatchObject({
+      kind: "unknown",
+      reason: "aborted",
+      idempotencyKey: "stop-1",
+    });
+    expect(calls).toHaveLength(1);
+  });
+
   it("follows a same-origin 307 for a mutation, keeping method, body and key", async () => {
     const { transport, calls } = transportWith(
       redirect(307, "/prefix/v1/sandboxes/sbx_1/stop?moved=1"),

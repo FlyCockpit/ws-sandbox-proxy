@@ -633,7 +633,9 @@ to poll again.
   first with `commands:read`. It includes queued and finished commands, even in a
   stopped or offloaded sandbox. The bounded literal argv prefix is visible to
   anyone with that scope and sandbox access. Script bodies, environment and
-  stdin are omitted. `endedAt` reflects the first recorded outcome for a confirmed
+  stdin are omitted. `runningSince` is the host-confirmed start time or
+  `null` before confirmation. It stays set after the command ends and is also
+  available on its operation status. `endedAt` reflects the first recorded outcome for a confirmed
   terminal command, which can precede the actual end after an UNKNOWN outcome.
 - Cancel returns a receipt. A confirmed terminal command returns its recorded
   state with no further effect. Cancelling does not purge output.

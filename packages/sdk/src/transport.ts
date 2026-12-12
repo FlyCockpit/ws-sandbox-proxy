@@ -539,7 +539,7 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
       });
     const controller = new AbortController();
     const capture = args.routeId === "downloadFile";
-    const deadline = capture ? performance.now() + args.timeoutMs : Infinity;
+    const deadline = performance.now() + args.timeoutMs;
     let timedOut = false;
     const expire = () => {
       timedOut = true;
@@ -548,7 +548,7 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
     const timer = setTimeout(expire, args.timeoutMs);
     const onAbort = () => controller.abort();
     const headerInterrupted = () => {
-      if (!capture) return false;
+      if (args.signal?.aborted) onAbort();
       if (!controller.signal.aborted && performance.now() >= deadline) expire();
       return controller.signal.aborted;
     };
@@ -591,7 +591,13 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
       let target = args.url;
       let method = args.method;
       for (let hop = 0; ; hop++) {
-        if (headerInterrupted()) throw interrupted(undefined);
+        // Every hop needs a live exchange. Only an invoked fetch can leave a
+        // mutation outcome uncertain.
+        if (headerInterrupted()) {
+          if (hop > 0) throw interrupted(undefined);
+          const reason = timedOut ? "timeout" : "aborted";
+          throw fail(reason, `${reason} before the request was sent.`, { reason });
+        }
         let response: Response;
         try {
           response = await fetchImpl(target.href, {
@@ -610,7 +616,7 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
           throw interrupted(error);
         }
         const redirect = isRedirect(response);
-        if (headerInterrupted()) {
+        if ((capture || redirect) && headerInterrupted()) {
           discard(response);
           throw interrupted(undefined);
         }
@@ -650,12 +656,12 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
           controller.signal.addEventListener("abort", abortHeaders, { once: true });
         })
       : null;
-    if (capture && args.signal?.aborted) onAbort();
+    if (args.signal?.aborted) onAbort();
     try {
       const response = stopped
         ? await Promise.race([fetchHeaders(), stopped])
         : await fetchHeaders();
-      if (headerInterrupted()) {
+      if (capture && headerInterrupted()) {
         discard(response);
         throw interrupted(undefined);
       }

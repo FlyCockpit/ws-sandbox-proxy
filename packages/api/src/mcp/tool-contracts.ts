@@ -362,7 +362,7 @@ export const MCP_TOOLS = [
     ["operations.get", "operations.getReceipt"],
     z.object({ operationId: id, waitMs: wait }),
     false,
-    "Follow an operation returned by another tool (sandbox_create, sandbox_destroy, template_create, command_start, ...), like GET /v1/operations/{id}. Waits up to waitMs while it is pending, then returns its `state`, `outcome` (pending, succeeded, failed, ...), `sandboxId` and, on failure, `errorCode` with `errorMessage`. Only your own operations are visible.",
+    "Follow an operation returned by another tool (sandbox_create, sandbox_destroy, template_create, command_start, ...), like GET /v1/operations/{id}. Waits up to waitMs while it is pending, then returns its `state`, `outcome` (pending, succeeded, failed, ...), `sandboxId` and, on failure, `errorCode` with `errorMessage`. RUN_COMMAND includes `runningSince`, the host-confirmed start time, or null before confirmation. Only your own operations are visible.",
     {
       operationId: "The `operationId` from the tool call you want to follow.",
       waitMs:
@@ -448,12 +448,14 @@ export const MCP_TOOLS = [
     ["processes.list", "operations.listCommands", "operations.get", "operations.getCommandResult"],
     processListInput,
     true,
-    "List the commands running in a sandbox, as in `wssp sandbox ps`. Each item includes its process reference for process_signal, operationId for command_output, command line, cwd and start time. With operations:read the call can wait up to waitMs for the page. Otherwise it returns the operation receipt. To continue a pending listing, repeat the call for the same sandbox with its operationId. Set all:true for accepted command history (including finished commands), newest first. History returns items and nextCursor immediately. Anyone with commands:read and sandbox access can see the bounded literal argv prefix. History omits script text, environment and stdin. endedAt is the first recorded outcome time for a confirmed terminal command.",
+    "List the commands running in a sandbox, as in `wssp sandbox ps`. Each item includes its process reference for process_signal, operationId for command_output, command line, cwd and start time. With operations:read the call can wait up to waitMs for the page. Otherwise it returns the operation receipt. To continue a pending live listing, repeat the call for the same sandbox with its operationId. Set all:true for accepted command history (including finished commands), newest first. History returns items and nextCursor immediately. History's runningSince is the host-confirmed start time, or null before confirmation. Anyone with commands:read and sandbox access can see the bounded literal argv prefix. History omits script text, environment and stdin. endedAt is the first recorded outcome time for a confirmed terminal command.",
     {
       all: "Return retained command history instead of the live process census.",
       limit: "Most processes or history entries per page.",
       cursor: "`nextCursor` from the previous page of this listing; omit for the first page.",
-      operationId: "Continue an earlier listing instead of starting a new one.",
+      operationId: "Live listing only. Continue a pending listing. For all:true, page with cursor.",
+      idempotencyKey:
+        "Live listing only. Reuse this key to retry the same request. For all:true, page with cursor.",
     },
   ),
   tool(

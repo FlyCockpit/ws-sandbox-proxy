@@ -1850,11 +1850,11 @@ fn ps_all_pages_history_by_exact_name_and_preserves_json() {
     let tmp = tempfile::tempdir().unwrap();
     let first = json!({"items":[
         {"operationId":"op-1","state":"SUCCEEDED","argv":["echo","a\n\u{202e}b"],"argsTruncated":true,
-         "startedAt":"2026-11-18T00:00:00.000Z","endedAt":"2026-11-18T00:00:01.000Z","exitCode":3,"detached":true}
+         "runningSince":"2026-11-18T00:00:00.000Z","endedAt":"2026-11-18T00:00:01.000Z","exitCode":3,"detached":true}
     ],"nextCursor":"next-page"});
     let second = json!({"items":[
         {"operationId":"op-2","state":"QUEUED","argv":[],"argsTruncated":false,
-         "startedAt":null,"endedAt":null,"exitCode":null,"detached":null}
+         "runningSince":null,"endedAt":null,"exitCode":null,"detached":null}
     ],"nextCursor":null});
     let expected = second.clone();
     let server = Server::new(move |_, request| {
@@ -2457,7 +2457,10 @@ fn failed_exec_wait_prints_inspect_and_reattach_commands() {
                 }
                 return reply(
                     200,
-                    json!({"id":"op-1","state":"RUNNING","outcome":"pending"}),
+                    json!({
+                        "id":"op-1","kind":"RUN_COMMAND","state":"ACCEPTED","outcome":"pending",
+                        "runningSince":"2026-11-18T00:00:00.000Z"
+                    }),
                 );
             }
             assert!(request.is("GET", "/v1/operations/op-1/output"));
@@ -2487,6 +2490,15 @@ fn failed_exec_wait_prints_inspect_and_reattach_commands() {
         let inspect = wssp(tmp.path(), &["sandbox", "operation", "--", "op-1"]);
         assert!(inspect.status.success(), "{}", text(&inspect.stderr));
         assert!(text(&inspect.stdout).contains("state: RUNNING"));
+        assert!(text(&inspect.stdout).contains("runningSince: 2026-11-18T00:00:00.000Z"));
+        let inspect = wssp(
+            tmp.path(),
+            &["sandbox", "operation", "--json", "--", "op-1"],
+        );
+        assert!(inspect.status.success(), "{}", text(&inspect.stderr));
+        let operation: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+        assert_eq!(operation["state"], "ACCEPTED");
+        assert_eq!(operation["runningSince"], "2026-11-18T00:00:00.000Z");
         let attach = wssp(tmp.path(), &["sandbox", "logs", "--follow", "--", "op-1"]);
         assert!(attach.status.success(), "{}", text(&attach.stderr));
         assert_eq!(attach.stdout, b"recovered");

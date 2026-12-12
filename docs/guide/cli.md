@@ -332,6 +332,10 @@ command succeeds with its recorded state. `sandbox ps --all` pages through
 accepted command history, including finished commands. Anyone with
 `commands:read` on the sandbox can see the bounded literal argv prefix.
 Script bodies, environment and stdin are omitted.
+`sandbox ps --all` and `sandbox operation` display recorded `RUNNING`
+states as `RUNNING`. With a host-confirmed start time, `DISPATCHED` and
+`ACCEPTED` commands also display as `RUNNING`. JSON keeps the recorded
+state and reports the host-confirmed start as `runningSince`.
 
 If the server rejects command input and supplies validation details, the CLI
 prints the affected field or argument index and the reason. For example,

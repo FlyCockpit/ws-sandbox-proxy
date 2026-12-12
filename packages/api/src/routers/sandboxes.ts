@@ -136,7 +136,11 @@ export const sandboxesRouter = {
   getOperation: liveOwnerSessionProcedure
     .input(operationIdInput)
     .handler(async ({ input, context }) => {
-      return getOperation(sessionPrincipal(context.session.user.id), input);
+      const { processStartedAt: _processStartedAt, ...status } = await getOperation(
+        sessionPrincipal(context.session.user.id),
+        input,
+      );
+      return status;
     }),
 
   /** Incremental durable command output: one ≤ 64 KiB page per call (C26). */

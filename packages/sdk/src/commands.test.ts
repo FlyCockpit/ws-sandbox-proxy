@@ -671,6 +671,56 @@ describe("run output", () => {
     expect(result.truncated).toBe(true);
   });
 
+  it("replays output exactly once when an abort precedes queued page application", async () => {
+    const caller = new AbortController();
+    const onOutput = vi.fn<(event: OutputEvent) => void>();
+    const onStdout = vi.fn();
+    const output = completePage({
+      chunks: [chunk("stdout", 0, "x"), chunk("stdout", 1, "y")],
+      nextCursor: "0_2",
+      receivedBytes: 2,
+      totalBytes: 2,
+      retainedBytes: 2,
+    });
+    const { fetch } = harness(
+      json(202, receipt()),
+      json(200, output),
+      json(202, receipt("rcpt_1", "SUCCEEDED")),
+      json(200, output),
+      json(200, operation("SUCCEEDED")),
+    );
+    const transport = createWsspTransport({ baseUrl: BASE, apiKey: KEY, fetch });
+    const request: WsspTransport["request"] = async (route, input) => {
+      const value = await transport.request(route, input);
+      if (route === "getCommandOutput" && !caller.signal.aborted) {
+        Object.defineProperty(value, "complete", {
+          get() {
+            // Queue the abort after drain checks the attempt and before the
+            // page starts applying after its serialization await.
+            queueMicrotask(() => caller.abort());
+            return true;
+          },
+        });
+      }
+      return value;
+    };
+    const commands = createCommandsApi({ ...transport, request }, undefined);
+    const result = await ok(
+      commands.script("sbx_1", "true", {
+        onAbort: "cancel",
+        signal: caller.signal,
+        onOutput,
+        onStdout,
+      }),
+    );
+    expect(result.stdout).toBe("xy");
+    expect(onOutput.mock.calls.flat()).toEqual([
+      { kind: "data", stream: "stdout", offset: 0, text: "x" },
+      { kind: "data", stream: "stdout", offset: 1, text: "y" },
+    ]);
+    expect(onStdout).not.toHaveBeenCalled();
+  });
+
   it("never repeats a range when abort interrupts a blocked output callback", async () => {
     const events: OutputEvent[] = [];
     let releaseCallback!: () => void;
@@ -821,43 +871,52 @@ describe("run output", () => {
     expect(events).toEqual([{ kind: "data", stream: "stdout", offset: 0, text: "x" }]);
   });
 
-  it("fences the page task when the run deadline expires inside a callback", async () => {
-    const events: OutputEvent[] = [];
-    let releaseCallback!: () => void;
-    const { client } = harness(
-      json(202, receipt()),
-      json(
-        200,
-        completePage({
-          chunks: [chunk("stdout", 0, "x"), chunk("stdout", 1, "y")],
-          nextCursor: "0_2",
-          receivedBytes: 2,
-          totalBytes: 2,
-          retainedBytes: 2,
-        }),
-      ),
-    );
-    const promise = client.commands.script("sbx_1", "true", {
-      // A one-second wait deadline expiring while the first callback blocks.
-      timeoutMs: 1_000,
-      onOutput: (event) => {
-        events.push(event);
-        if (events.length === 1) {
-          return new Promise<void>((resolve) => {
-            releaseCallback = resolve;
-          });
-        }
-      },
-    });
-    const error = await fails(promise);
-    expect(error.kind).toBe("timeout");
-    // An SDK wait deadline, not a guest-side timeout: no operation error code.
-    expect(error.operationErrorCode).toBeNull();
-    releaseCallback(); // the abandoned page task commits its range, then stops
-    for (let i = 0; i < 100; i++) await vi.advanceTimersByTimeAsync(10);
-    // The second range was never delivered after run() rejected.
-    expect(events).toEqual([{ kind: "data", stream: "stdout", offset: 0, text: "x" }]);
-  });
+  it.each(["stdout", "stderr"] as const)(
+    "fences %s callbacks after an observer timeout",
+    async (stream) => {
+      const events: OutputEvent[] = [];
+      const onStdout = vi.fn();
+      const onStderr = vi.fn();
+      let releaseCallback!: () => void;
+      const { client } = harness(
+        json(202, receipt()),
+        json(
+          200,
+          completePage({
+            chunks: [chunk(stream, 0, "x"), chunk(stream, 1, "y")],
+            nextCursor: "0_2",
+            receivedBytes: 2,
+            totalBytes: 2,
+            retainedBytes: 2,
+          }),
+        ),
+      );
+      const promise = client.commands.script("sbx_1", "true", {
+        // A one-second wait deadline expiring while the first callback blocks.
+        waitTimeoutMs: 1_000,
+        onStdout,
+        onStderr,
+        onOutput: (event) => {
+          events.push(event);
+          if (events.length === 1) {
+            return new Promise<void>((resolve) => {
+              releaseCallback = resolve;
+            });
+          }
+        },
+      });
+      const error = await fails(promise);
+      expect(error.kind).toBe("timeout");
+      // An SDK wait deadline, not a guest-side timeout: no operation error code.
+      expect(error.operationErrorCode).toBeNull();
+      releaseCallback(); // the abandoned page task commits its range, then stops
+      for (let i = 0; i < 100; i++) await vi.advanceTimersByTimeAsync(10);
+      // The second range was never delivered after run() rejected.
+      expect(events).toEqual([{ kind: "data", stream, offset: 0, text: "x" }]);
+      expect(onStdout).not.toHaveBeenCalled();
+      expect(onStderr).not.toHaveBeenCalled();
+    },
+  );
 
   it("delivers only the uncommitted suffix of a server-merged replay page", async () => {
     const events: OutputEvent[] = [];
@@ -1335,11 +1394,22 @@ describe("run submission and budget", () => {
   });
 
   it("lists history with a direct cursor read and no mutation key", async () => {
+    const item = {
+      operationId: "op_1",
+      argv: ["true"],
+      argsTruncated: false,
+      runningSince: NOW,
+      endedAt: null,
+      state: "ACCEPTED",
+      exitCode: null,
+      detached: true,
+    };
     const { client, calls } = harness(
-      json(200, { items: [], nextCursor: "next" }),
+      json(200, { items: [item], nextCursor: "next" }),
       json(200, { items: [], nextCursor: null }),
     );
     const first = await ok(client.commands.list("sbx_1", { all: true, limit: 2 }));
+    expect(first.items).toEqual([item]);
     expect(first.nextCursor).toBe("next");
     await ok(client.commands.list("sbx_1", { all: true, cursor: first.nextCursor! }));
     expect(calls.map(({ url }) => new URL(url).pathname)).toEqual([

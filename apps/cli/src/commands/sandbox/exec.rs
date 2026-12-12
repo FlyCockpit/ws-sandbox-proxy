@@ -1070,9 +1070,9 @@ fn history_line(item: &Value) -> String {
     format!(
         "{:<26} {:<25} {:<25} {:<17} {:<4} {:<8} {}",
         output::remote_text(str_field(item, "operationId")),
-        output::remote_text(str_field(item, "startedAt")),
+        output::remote_text(str_field(item, "runningSince")),
         output::remote_text(str_field(item, "endedAt")),
-        output::remote_text(str_field(item, "state")),
+        output::remote_text(super::command_display_state(item)),
         item["exitCode"]
             .as_i64()
             .map_or_else(|| "-".to_owned(), |code| code.to_string()),
@@ -1108,6 +1108,28 @@ fn process_line(item: &Value) -> String {
 #[cfg(test)]
 mod render_tests {
     use super::*;
+
+    #[test]
+    fn history_uses_host_start_for_the_running_display() {
+        let time = "2026-10-27T00:00:00.000Z";
+        for (state, running_since, displayed) in [
+            ("ACCEPTED", Some(time), "RUNNING"),
+            ("ACCEPTED", None, "ACCEPTED"),
+            ("SUCCEEDED", Some(time), "SUCCEEDED"),
+        ] {
+            let item = serde_json::json!({
+                "operationId": "op",
+                "state": state,
+                "runningSince": running_since,
+            });
+            let line = history_line(&item);
+            let mut columns = line.split_whitespace();
+            assert_eq!(columns.next(), Some("op"));
+            assert_eq!(columns.next(), Some(running_since.unwrap_or("-")));
+            assert_eq!(columns.next(), Some("-"));
+            assert_eq!(columns.next(), Some(displayed));
+        }
+    }
 
     #[test]
     fn process_and_status_fields_are_one_line() {

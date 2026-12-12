@@ -405,6 +405,9 @@ describe("CLI sandbox parity tools", () => {
     expect(tool("sandbox_start").description).toMatch(/operation_get/);
     expect(tool("sandbox_tunnel_expose").description).toMatch(/sandbox_tunnel_get/);
     expect(tool("process_list").description).toMatch(/process_signal/);
+    for (const param of ["operationId", "idempotencyKey"]) {
+      expect(mcpParamDescription(tool("process_list"), param)).toMatch(/Live listing only.*cursor/);
+    }
     expect(tool("process_signal").description).toMatch(/process_list/);
     expect(tool("sandbox_tunnel_close").description).toMatch(/again returns the closed tunnel/);
     expect(tool("sandbox_tunnel_expose").description).toMatch(/same ports again returns/);

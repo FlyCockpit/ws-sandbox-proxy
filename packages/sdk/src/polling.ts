@@ -74,6 +74,8 @@ export type PollResult<T> = { done: true; value: T } | { done: false; waited?: b
 export type PollAttempt = {
   /** Milliseconds left before the wait deadline when the attempt started. */
   remainingMs: number;
+  /** Absolute wait deadline on the Date.now() clock. */
+  deadline: number;
 };
 
 function boundedInt(name: string, value: number, min: number, max: number): number {
@@ -339,8 +341,8 @@ export async function poll<T>(
     submission && (inFlight || uncertain)
       ? submissionOutcomeError("timeout", context)
       : waitTimeoutError(context);
-  const started = Date.now();
-  const remainingMs = () => polling.timeoutMs - (Date.now() - started);
+  const deadline = Date.now() + polling.timeoutMs;
+  const remainingMs = () => deadline - Date.now();
   let interval = polling.intervalMs;
   // Catalog 429s and `capacityAtDeadline` transfer submissions (E-18): when the deadline ends
   // while capacity is still full, throw the server's own refusal — a
@@ -405,7 +407,10 @@ export async function poll<T>(
       // The attempt RACES its own interruption: the wait settles at the
       // deadline (or abort) even if the callback ignores cancellation and
       // never settles.
-      result = await Promise.race([fn(attempt.signal, { remainingMs: remaining }), interrupted]);
+      result = await Promise.race([
+        fn(attempt.signal, { remainingMs: remaining, deadline }),
+        interrupted,
+      ]);
     } catch (error) {
       // A caller abort or an expired deadline surfaces as a wait error with the
       // context (operation ID, idempotency key), never as a bare transport error.
@@ -440,8 +445,9 @@ export async function poll<T>(
       signal?.removeEventListener("abort", onAbort);
     }
     // ...and checked before a success is accepted: a terminal answer that
-    // arrived past the deadline is not this wait's success.
-    if (remainingMs() < 0) throw expiredError(true);
+    // arrived at or past the deadline is not this wait's success.
+    const left = remainingMs();
+    if (left < 0 || (result.done && left === 0)) throw expiredError(true);
     if (result.done) return result.value;
     if (result.waited) {
       // The server already waited for us: ask again at once, fresh backoff.

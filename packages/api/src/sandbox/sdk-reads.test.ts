@@ -255,6 +255,18 @@ it("keeps every new identity/content/negotiation field out of generic DTOs", asy
   expect(projected.failure).toEqual({ resource: "filesystem", effect: "none" });
   expect(operationSchema.parse(projected)).toEqual(projected);
   for (const key of Object.keys(privateFields)) expect(projected).not.toHaveProperty(key);
+  expect(projected).not.toHaveProperty("runningSince");
+  expect(operationSchema.safeParse({ ...projected, runningSince: null }).success).toBe(false);
+
+  const command = { ...row, kind: "RUN_COMMAND" as const, state: "ACCEPTED" as const };
+  expect(
+    operationSchema.parse(toOperationDto({ ...command, processStartedAt: null })),
+  ).toMatchObject({
+    runningSince: null,
+  });
+  expect(operationSchema.parse(toOperationDto(command))).toMatchObject({
+    runningSince: T.toISOString(),
+  });
 });
 
 it("projects a failed capture's code-shaped storage detail, as builds show it (post-landing #6)", async () => {

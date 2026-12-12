@@ -1455,7 +1455,7 @@ export const JSON_ROUTES = {
     method: "get",
     path: "/v1/operations/{id}",
     summary:
-      "Read one operation's status metadata. Output and results are never included. `waitMs` holds a pending read until the outcome changes (long-poll).",
+      "Read one operation's status metadata. RUN_COMMAND includes the host-confirmed start time (runningSince). Output and results are never included. `waitMs` holds a pending read until the outcome changes (long-poll).",
     feature: "operations.read",
     scopes: ["operations:read"],
     params: resourceIdParamsSchema,
@@ -1661,7 +1661,7 @@ export const JSON_ROUTES = {
     feature: "processes.list",
     scopes: ["commands:read"],
     summary:
-      "List accepted commands newest first, including finished commands. Readers with sandbox access can see the bounded literal argv prefix. History omits script bodies, environment and stdin.",
+      "List accepted commands newest first, including finished commands. Each item includes the host-confirmed start time (runningSince). Readers with sandbox access can see the bounded literal argv prefix. History omits script bodies, environment and stdin.",
     params: resourceIdParamsSchema,
     query: pageQuerySchema,
     response: { name: "CommandHistoryPage", schema: commandHistoryPageSchema },

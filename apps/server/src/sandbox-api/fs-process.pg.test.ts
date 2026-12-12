@@ -405,6 +405,7 @@ it("kind scope precedes content and expiry; legacy unsupported differs from vers
       "createdAt",
       "updatedAt",
       "dispatchedAt",
+      "runningSince",
       "completedAt",
     ].sort(),
   );

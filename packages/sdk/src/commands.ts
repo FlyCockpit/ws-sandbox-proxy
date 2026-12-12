@@ -54,6 +54,7 @@ import {
   resolvePolling,
   type WaitOptions,
   waitTimeout,
+  waitTimeoutError,
   withWaitTimeout,
 } from "./polling";
 import { generateKey, type MutationOptions, submitMutation } from "./sandboxes";
@@ -442,13 +443,13 @@ export function createCommandsApi(
    * Deliver one page through the pump's serialization chain: only one page is
    * applied (and only one callback runs) at a time, and a fenced session
    * stops delivering without losing the progress it already committed.
-   * Returns false when the session was fenced before the page completed.
+   * Returns false when ownership ended before the page completed.
    */
   async function applyPage(
     pump: Pump,
     page: CommandOutputPageDto,
     finalize: boolean,
-    session: number,
+    ownsPump: () => boolean,
     context: PollContext,
     onOutput: OutputCallback | undefined,
   ): Promise<boolean> {
@@ -462,7 +463,7 @@ export function createCommandsApi(
     );
     await prior;
     try {
-      return await applyPageInner(pump, page, finalize, session, context, onOutput);
+      return await applyPageInner(pump, page, finalize, ownsPump, context, onOutput);
     } finally {
       release();
     }
@@ -472,11 +473,12 @@ export function createCommandsApi(
     pump: Pump,
     page: CommandOutputPageDto,
     finalize: boolean,
-    session: number,
+    ownsPump: () => boolean,
     context: PollContext,
     onOutput: OutputCallback | undefined,
   ): Promise<boolean> {
-    if (session !== pump.session) return false; // fenced before starting
+    // Check ownership in the chain before consuming any replayable output.
+    if (!ownsPump()) return false;
     // A callback failure is sticky: nothing further is delivered, and any
     // later drain (abort settlement) re-throws it instead of resolving.
     if (pump.callbackError) throw pump.callbackError;
@@ -502,7 +504,7 @@ export function createCommandsApi(
           if (error instanceof WsspError) pump.callbackError ??= error;
           throw error;
         }
-        if (session !== pump.session) return false;
+        if (!ownsPump()) return false;
       }
       if (page.offset !== 0) {
         throw protocolError(context, "a reset output page does not start at offset 0.");
@@ -532,6 +534,7 @@ export function createCommandsApi(
       // uncommitted suffix — the streaming decoder has consumed exactly the
       // committed prefix, so decoding continues seamlessly.
       if (end <= pump.delivered) continue;
+      if (!ownsPump()) return false;
       const from = Math.max(start, pump.delivered);
       try {
         if (event.kind === "gap") {
@@ -562,10 +565,8 @@ export function createCommandsApi(
       // The range is fully delivered (buffered and the callback awaited):
       // commit it even when the session was fenced underneath us.
       pump.delivered = end;
-      if (session !== pump.session) return false; // fenced mid-page; progress kept
+      if (!ownsPump()) return false; // fenced mid-page; progress kept
     }
-    pump.cursor = page.nextCursor;
-    pump.lastPage = page;
     if (finalize) {
       // Completion watermark: flush both decoders so a trailing partial UTF-8
       // sequence is delivered (as U+FFFD) instead of vanishing. The events
@@ -576,7 +577,7 @@ export function createCommandsApi(
         // check before each flush and after each awaited callback, so a
         // blocked stdout flush resuming after a deadline never lets the
         // stderr flush fire post-rejection.
-        if (session !== pump.session) return false;
+        if (!ownsPump()) return false;
         const text = pump.decoders.flush(stream);
         if (text === "") continue;
         (stream === "stdout" ? pump.stdout : pump.stderr).push(text);
@@ -587,11 +588,13 @@ export function createCommandsApi(
             if (error instanceof WsspError) pump.callbackError ??= error;
             throw error;
           }
-          if (session !== pump.session) return false;
+          if (!ownsPump()) return false;
         }
       }
     }
-    return session === pump.session;
+    pump.cursor = page.nextCursor;
+    pump.lastPage = page;
+    return true;
   }
 
   async function emit(cb: OutputCallback, event: OutputEvent, context: PollContext): Promise<void> {
@@ -624,11 +627,10 @@ export function createCommandsApi(
     pump: Pump,
     attempt: AbortSignal,
     context: PollContext,
-    onOutput: OutputCallback | undefined,
+    options: Pick<RunOptions, "signal" | "onOutput" | "onStdout" | "onStderr">,
     polling: ResolvedPolling,
     info: PollAttempt,
   ): Promise<{ complete: boolean; waited: boolean }> {
-    const started = Date.now();
     for (;;) {
       attempt.throwIfAborted();
       // Capture the session BEFORE requesting the page: a
@@ -648,7 +650,7 @@ export function createCommandsApi(
         held,
         elapsedMs,
       } = await longPollRead(
-        longPollWaitMs(polling, info.remainingMs - (Date.now() - started)),
+        longPollWaitMs(polling, info.deadline - Date.now()),
         (hold, timeoutMs) =>
           transport.request("getCommandOutput", {
             params: { id: operationId },
@@ -664,11 +666,31 @@ export function createCommandsApi(
       if (page.operationId !== operationId)
         throw protocolError(context, "the output page belongs to a different operation.");
       const previous = pump.cursor;
+      const ownsPump = () =>
+        session === pump.session &&
+        !attempt.aborted &&
+        !options.signal?.aborted &&
+        Date.now() < info.deadline;
+      const onOutput: OutputCallback | undefined =
+        options.onOutput || options.onStdout || options.onStderr
+          ? async (event) => {
+              if (options.onOutput) {
+                await options.onOutput(event);
+                // The event was delivered. The stream hook needs its own
+                // ownership check after the generic callback yields.
+                if (!ownsPump()) return;
+              }
+              if (event.kind === "data")
+                await (event.stream === "stdout" ? options.onStdout : options.onStderr)?.(
+                  event.text,
+                );
+            }
+          : undefined;
       const applied = await applyPage(
         pump,
         page,
         page.complete && !page.hasMore,
-        session,
+        ownsPump,
         context,
         onOutput,
       );
@@ -676,6 +698,7 @@ export function createCommandsApi(
       // than resolving over output the caller never saw.
       if (pump.callbackError) throw pump.callbackError;
       if (!applied || session !== pump.session) {
+        if (Date.now() >= info.deadline) throw waitTimeoutError(context);
         // A newer follow session owns the pump now (abort settlement); this
         // rejection is swallowed by the poll race that already interrupted us.
         throw new WsspError({
@@ -941,7 +964,7 @@ export function createCommandsApi(
             pump,
             attempt,
             context,
-            options.onOutput,
+            options,
             ackPolling,
             info,
           );
@@ -1029,14 +1052,6 @@ export function createCommandsApi(
       pump.delivered = attachment.offset;
       pump.startOffset = attachment.offset;
     }
-    const onOutput: OutputCallback | undefined =
-      options.onOutput || options.onStdout || options.onStderr
-        ? async (event) => {
-            await options.onOutput?.(event);
-            if (event.kind === "data" && !options.signal?.aborted)
-              await (event.stream === "stdout" ? options.onStdout : options.onStderr)?.(event.text);
-          }
-        : undefined;
     async function observe(): Promise<RunResult> {
       if (stdinBase64 !== undefined) {
         const dispatched =
@@ -1080,7 +1095,7 @@ export function createCommandsApi(
             pump,
             attempt,
             context,
-            onOutput,
+            options,
             followPolling,
             info,
           );
@@ -1128,7 +1143,7 @@ export function createCommandsApi(
         return await settleAborted(
           receipt,
           key,
-          { ...options, signal: undefined, onOutput },
+          { ...options, signal: undefined, onStdout: undefined, onStderr: undefined },
           pump,
           context,
         );
@@ -2065,7 +2080,7 @@ export function createCommandsApi(
           pump,
           attempt,
           context,
-          undefined,
+          { signal: options.signal },
           tailPolling,
           info,
         );

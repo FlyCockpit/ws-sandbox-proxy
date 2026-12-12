@@ -289,8 +289,10 @@ describe("GET /v1/operations/{id}/output", () => {
 
   it("pages retained command history with commands:read through a timestamp tie", async () => {
     const seed = await seedOwner("history");
-    const finished = await db.inspect.sandboxOperation.findUniqueOrThrow({
+    const runningSince = new Date("2026-10-27T00:00:00.000Z");
+    const finished = await db.inspect.sandboxOperation.update({
       where: { id: seed.commands[0] },
+      data: { processStartedAt: runningSince },
     });
     const queued = await seedAcceptedOperation(db.inspect, {
       data: {
@@ -349,6 +351,7 @@ describe("GET /v1/operations/{id}/output", () => {
           argsTruncated: true,
           state: "SUCCEEDED",
           detached: null,
+          runningSince: runningSince.toISOString(),
           endedAt: finished.completedAt?.toISOString(),
           exitCode: 0,
         }),
@@ -357,12 +360,14 @@ describe("GET /v1/operations/{id}/output", () => {
           argv: ["printf", "visible"],
           argsTruncated: false,
           detached: true,
-          startedAt: null,
+          state: "QUEUED",
+          runningSince: null,
           endedAt: null,
           exitCode: null,
         }),
       ]),
     );
+    for (const item of items) expect(item).not.toHaveProperty("startedAt");
     expect(JSON.stringify(items)).not.toContain("private-");
     expect((await get(route, await mint(b, ["commands:read"]))).status).toBe(404);
     expect((await get(route, await mint(seed, ["operations:read"]))).status).toBe(403);
