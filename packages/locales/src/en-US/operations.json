@@ -282,7 +282,7 @@
     "expired": "This output was deleted 24 hours after the command finished. Its status and exit code are still shown.",
     "notFound": "This command output is no longer available. It may have expired or been cleared.",
     "expiresAt": "Kept until {{when}}",
-    "truncated": "Only part of the output is kept: the first {{head}} and the last {{tail}}. Marked ranges were not kept.",
+    "truncated": "Some output was lost or exceeded retention limits. Known missing ranges are marked in the log.",
     "gap": "… {{size}} not kept (bytes {{start}}–{{end}}) …",
     "restarted": "The host ran this command again, so its output started over.",
     "stalled": "The server is not answering. Retrying; the output shown so far stays.",

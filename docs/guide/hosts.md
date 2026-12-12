@@ -2423,6 +2423,18 @@ The node and server negotiate 64 KiB command-output chunks. The server stores
 output in 8 KiB rows, preserving retention caps, gap detection and paging.
 Back-to-back chunks of one attempt can be admitted in a batch of at most
 16 chunks or 1 MiB, with credential and fence checks in one transaction.
-Frames never reorder and each chunk receives its own acknowledgement. If a
-batch cannot commit, chunks are checked individually. These transport bounds
-do not alter SDK output or its retention contract.
+Frames keep their order, and each chunk receives an acknowledgement after it
+commits. A transient write failure makes the daemon reconnect and resume from
+the committed cursor. Invalid frames retain their protocol verdict.
+
+Each command attempt keeps up to 1 MiB of unacknowledged output in daemon
+memory. If the relay drops, the daemon resumes from the server's committed
+cursor. Overflow evicts the oldest unacknowledged bytes, which the daemon
+reports as gaps. The server acknowledges bytes and gaps through the final
+offset before the daemon sends the final receipt.
+
+A daemon restart discards the in-memory window. A surviving final byte count
+lets the daemon report a bounded gap. If the count was lost, the output page
+reports a truncated, complete stream with `totalBytes: null`. The unknown
+suffix starts at `receivedBytes`. The daemon never reissues the command to
+recover its output.

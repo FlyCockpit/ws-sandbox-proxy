@@ -259,7 +259,7 @@
     "expired": "Esta salida se eliminó 24 horas después de que terminó el comando. Su estado y su código de salida se siguen mostrando.",
     "notFound": "Esta salida del comando ya no está disponible. Es posible que haya expirado o se haya borrado.",
     "expiresAt": "Se conserva hasta el {{when}}",
-    "truncated": "Solo se conserva parte de la salida: los primeros {{head}} y los últimos {{tail}}. Los rangos marcados no se conservaron.",
+    "truncated": "Parte de la salida se perdió o superó los límites de retención. Los rangos faltantes conocidos se marcan en el registro.",
     "gap": "… {{size}} no conservados (bytes {{start}}–{{end}}) …",
     "restarted": "El host volvió a ejecutar este comando, así que su salida empezó de nuevo.",
     "stalled": "El servidor no responde. Reintentando; la salida mostrada hasta ahora se conserva.",

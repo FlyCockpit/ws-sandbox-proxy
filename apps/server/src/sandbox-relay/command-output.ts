@@ -1,3 +1,4 @@
+import { ORPCError } from "@orpc/server";
 import {
   type CommandOutputChunk,
   OUTPUT_CHUNK_MAX_BYTES,
@@ -5,7 +6,9 @@ import {
 } from "@wssp/api/sandbox/command-output";
 import { sweepOperationResults } from "@wssp/api/sandbox/operation-results";
 import { pruneDeletedSandboxOutbox } from "@wssp/api/sandbox/outbox-retention";
+import { hostDatabaseNow } from "@wssp/api/sandbox/relay-fence";
 import { safeErrorLog } from "@wssp/api/sandbox/sensitive-errors";
+import prisma from "@wssp/db";
 import type { StreamBinaryMetadata } from "./protocol.js";
 
 /**
@@ -32,7 +35,7 @@ export function commandOutputChunk(
   if (
     m.streamId !== m.operationId ||
     offset === undefined ||
-    body.length === 0 ||
+    (body.length === 0 && (m.gapStart === undefined || m.gapStart >= offset)) ||
     body.length > Math.min(maxBytes, OUTPUT_CHUNK_MAX_BYTES) ||
     !Number.isSafeInteger(offset + body.length) ||
     m.type !== "stream.chunk" ||
@@ -42,7 +45,7 @@ export function commandOutputChunk(
     flags?.fileUpload ||
     flags?.stdin
   ) {
-    throw new Error("Invalid command output metadata.");
+    throw new ORPCError("BAD_REQUEST", { message: "Invalid command output metadata." });
   }
   return {
     operationId: m.operationId,
@@ -86,7 +89,7 @@ async function sweepExpiredCommandOutput(
 export function startCommandOutputRetention(
   signal: AbortSignal,
   intervalMs = OUTPUT_RETENTION_SWEEP_MS,
-  clock: () => Date = () => new Date(),
+  clock: () => Date | Promise<Date> = () => hostDatabaseNow(prisma),
   budgetMs = OUTPUT_SWEEP_BUDGET_MS,
 ): () => Promise<void> {
   let running: Promise<unknown> = Promise.resolve();
@@ -97,7 +100,7 @@ export function startCommandOutputRetention(
     if (active || signal.aborted) return;
     active = true;
     running = (async () => {
-      await sweepExpiredCommandOutput(clock(), signal, budgetMs);
+      await sweepExpiredCommandOutput(await clock(), signal, budgetMs);
       if (!signal.aborted)
         resultOwnerCursor = await sweepOperationResults(resultOwnerCursor, 10, signal);
       if (!signal.aborted)

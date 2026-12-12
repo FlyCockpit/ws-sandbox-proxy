@@ -54,7 +54,6 @@ use std::time::{Duration, Instant};
 const QUEUE_CAP: usize = 16;
 /// A completion held for its output drain publishes this long before the
 /// sandbox lease deadline, so lease expiry never fences a finished result.
-const LEASE_MARGIN: Duration = Duration::from_secs(2);
 /// Ordinary file/process work (4b.3): a fixed pool, one active job per
 /// sandbox, per-sandbox FIFO admission of at most four queued jobs within the
 /// host-wide sixteen. One sandbox's flood can never fill every slot.
@@ -2550,11 +2549,29 @@ impl RelaySupervisor {
         requeued.append(&mut pending);
         *pending = requeued;
     }
-    /// Completions ready to publish. A finished command's result seals its
-    /// output on the server, so it is held while its retained output drains:
-    /// for as long as ACKs keep advancing (see [`OutputWindow::drain_settled`]),
-    /// never past [`super::output::DRAIN_MAX`] nor the sandbox's lease
-    /// deadline. Then whatever is still retained becomes a gap.
+    pub(super) fn with_output<T>(
+        &self,
+        id: &str,
+        generation: u64,
+        attempt: u64,
+        read: impl FnOnce(Option<&mut OutputWindow>) -> T,
+    ) -> T {
+        read(
+            self.outputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&(id.into(), generation, attempt)),
+        )
+    }
+
+    pub(super) fn close_output(&self, id: &str, generation: u64, attempt: u64) {
+        self.outputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(id.into(), generation, attempt));
+    }
+
+    /// Ready completions and stalled/stale producers that need receipt recovery.
     pub fn poll_finished(&self) -> Vec<FinishedOp> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut outputs = self.outputs.lock().unwrap_or_else(|e| e.into_inner());
@@ -2591,12 +2608,15 @@ impl RelaySupervisor {
                 }
                 continue;
             }
-            let settled = outputs.get(&key).is_none_or(|window| {
-                window.drain_settled(*since, *since + super::output::DRAIN_MAX, now)
-                    || self.lease_ends_soon(&done.sandbox_id)
-            });
-            if settled {
+            if outputs.get(&key).is_none_or(OutputWindow::ready) {
                 outputs.remove(&key);
+                ready.push(pending.remove(i).0);
+            } else if outputs[&key].stalled(*since, now)
+                || self
+                    .authority
+                    .accept_completion(&key.0, key.1, key.2)
+                    .is_err()
+            {
                 ready.push(pending.remove(i).0);
             } else {
                 i += 1;
@@ -2620,12 +2640,6 @@ impl RelaySupervisor {
             }
         }
         self.poll_finished()
-    }
-    /// The sandbox's journaled lease ends within [`LEASE_MARGIN`] (or already
-    /// expired) by the lease clock expiry uses: a held completion publishes
-    /// before expiry can fence it. An unreadable clock publishes at once.
-    fn lease_ends_soon(&self, sandbox_id: &str) -> bool {
-        self.journal.lease_ends_within(sandbox_id, LEASE_MARGIN)
     }
     fn shutdown_workers(&mut self) {
         self.authority.shutdown();
@@ -6489,8 +6503,7 @@ exit 1
         }
     }
 
-    /// D3a: a command's final retained output (here the full 1 MiB head and
-    /// tail of a 4 MiB stream) reaches a server that ACKs slower than the old
+    /// D3a: a command's final retained output (here the full 1 MiB tail of a 4 MiB stream) reaches a server that ACKs slower than the old
     /// fixed 1 s grace allowed, and the result publishes only after it.
     #[test]
     fn slow_acking_server_receives_the_complete_tail_before_the_result() {
@@ -6505,6 +6518,7 @@ exit 1
             chunk[..8].copy_from_slice(&(n as u64).to_be_bytes());
             output.push(sandbox_runtime::CommandStream::Stdout, &chunk);
         }
+        output.close();
         let retained = output.retained();
         assert_eq!(retained, 1024 * 1024);
         relay
@@ -6523,6 +6537,10 @@ exit 1
         let result = loop {
             assert!(started.elapsed() < Duration::from_secs(20), "drain hung");
             for frame in relay.poll_output().expect("encode") {
+                if frame.metadata.sequence == 0 {
+                    assert_eq!(frame.metadata.gap_start, Some(0));
+                    assert_eq!(frame.metadata.offset, Some((total - retained) as u64));
+                }
                 if !stored.contains_key(&frame.metadata.sequence)
                     && !unacked
                         .iter()
@@ -6562,214 +6580,40 @@ exit 1
         assert!(!relay.output_open("cmd", 1, 1));
     }
 
-    /// D3a: with no ACK progress the completion still publishes, after
-    /// `DRAIN_IDLE`, with the unsent output left as a gap.
     #[test]
-    fn stalled_drain_publishes_after_the_idle_bound() {
-        let (_dir, _journal, _authority, relay) = drain_fixture();
-        let output = sandbox_runtime::CommandOutput::default();
-        output.push(sandbox_runtime::CommandStream::Stdout, b"never acked");
-        relay
-            .outputs
-            .lock()
-            .unwrap()
-            .insert(("cmd".into(), 1, 1), OutputWindow::new(output));
-        relay
-            .finished_sender()
-            .send(finished_command("cmd"))
-            .expect("finish");
-        let started = Instant::now();
-        loop {
-            if let Some(done) = relay.poll_finished().pop() {
-                assert_eq!(done.operation_id, "cmd");
-                break;
-            }
-            assert!(started.elapsed() < super::super::output::DRAIN_IDLE + Duration::from_secs(5));
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(started.elapsed() >= super::super::output::DRAIN_IDLE);
-        assert!(!relay.output_open("cmd", 1, 1));
-    }
-
-    /// D3a: a completion held for its output never outlives the sandbox
-    /// lease: within `LEASE_MARGIN` of the journaled deadline it publishes.
-    #[test]
-    fn held_completion_publishes_before_the_lease_deadline() {
-        let (_dir, journal, authority, relay) = drain_fixture();
-        let now_ms = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis(),
-        )
-        .unwrap();
-        let create: OperationDispatch = serde_json::from_value(json!({"sandboxOwnerId":"owner", "operationId":"create", "sandboxId":"sbx", "generation":1, "attempt":1, "kind":"sandbox.create", "allocation": crate::sandbox_relay::test_support::allocation(), "idempotencyKey":"create","bodyHash":"a".repeat(64), "lease":{"revision":1,"deadlineUnixMs":now_ms + 6_000,"action":"destroy","expiryPolicy":"retry-force-60s"}})).expect("dispatch");
-        let binding = TransportBindingV11 {
-            server: "wss://example".into(),
-            host_owner_id: "owner".into(),
-            host_id: "host".into(),
-        };
-        journal
-            .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &create))
-            .expect("intent");
-        journal.accept_fixture_lease(&create).expect("lease");
-        assert!(journal.lease("sbx").is_some());
+    fn stalled_drain_keeps_the_window_for_reconnect() {
+        let (_dir, _journal, authority, relay) = drain_fixture();
         authority
             .accept_dispatch("cmd", "sbx", "command.run", 1, 1)
-            .expect("admit");
+            .unwrap();
         let output = sandbox_runtime::CommandOutput::default();
         output.push(sandbox_runtime::CommandStream::Stdout, b"never acked");
+        output.close();
         relay
             .outputs
             .lock()
             .unwrap()
             .insert(("cmd".into(), 1, 1), OutputWindow::new(output));
-        relay
-            .finished_sender()
-            .send(finished_command("cmd"))
-            .expect("finish");
-        let started = Instant::now();
-        // Released 2 s (`LEASE_MARGIN`) before the deadline by wall clock:
-        // later than the old 1 s grace, before `DRAIN_IDLE`. Measured on the
-        // wall clock so slow fixture setup cannot skew it.
-        let wall_ms = || {
-            u64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis(),
-            )
-            .unwrap()
-        };
-        let deadline_ms = now_ms + 6_000;
-        loop {
-            if relay.poll_finished().pop().is_some() {
-                break;
-            }
-            assert!(wall_ms() < deadline_ms, "held past the lease");
-            thread::sleep(Duration::from_millis(20));
-        }
-        let released = wall_ms();
-        assert!(
-            released + 50 >= deadline_ms - 2_000 && released < deadline_ms,
-            "released {} ms before the deadline",
-            deadline_ms.saturating_sub(released)
-        );
-        assert!(started.elapsed() < super::super::output::DRAIN_IDLE);
-    }
-
-    /// A lease clock source whose wall clock can roll back and whose reads
-    /// can fail; monotonic milliseconds advance only when the test says so.
-    #[derive(Debug, Default)]
-    struct RollbackClock {
-        wall: std::sync::atomic::AtomicU64,
-        mono: std::sync::atomic::AtomicU64,
-        fail: std::sync::atomic::AtomicBool,
-    }
-    impl crate::sandbox_relay::clock::ClockSource for RollbackClock {
-        fn sample(&self) -> anyhow::Result<(u64, u64)> {
-            use std::sync::atomic::Ordering::SeqCst;
-            if self.fail.load(SeqCst) {
-                anyhow::bail!("clock unavailable");
-            }
-            Ok((self.wall.load(SeqCst), self.mono.load(SeqCst)))
-        }
-    }
-
-    /// A command of `sbx` finished with output that is never ACKed, under a
-    /// destroy lease ending at `deadline_ms` (by the journal's lease clock).
-    fn hold_completion_under_lease(
-        journal: &HostJournal,
-        authority: &HostAuthority,
-        relay: &RelaySupervisor,
-        deadline_ms: u64,
-    ) {
-        let create: OperationDispatch = serde_json::from_value(json!({"sandboxOwnerId":"owner", "operationId":"create", "sandboxId":"sbx", "generation":1, "attempt":1, "kind":"sandbox.create", "allocation": crate::sandbox_relay::test_support::allocation(), "idempotencyKey":"create","bodyHash":"a".repeat(64), "lease":{"revision":1,"deadlineUnixMs":deadline_ms,"action":"destroy","expiryPolicy":"retry-force-60s"}})).expect("dispatch");
-        let binding = TransportBindingV11 {
-            server: "wss://example".into(),
-            host_owner_id: "owner".into(),
-            host_id: "host".into(),
-        };
-        journal
-            .record_fixture_intent(&intent_from_dispatch(journal, &binding, &create))
-            .expect("intent");
-        journal.accept_fixture_lease(&create).expect("lease");
-        authority
-            .accept_dispatch("cmd", "sbx", "command.run", 1, 1)
-            .expect("admit");
-        let output = sandbox_runtime::CommandOutput::default();
-        output.push(sandbox_runtime::CommandStream::Stdout, b"never acked");
-        relay
-            .outputs
-            .lock()
-            .unwrap()
-            .insert(("cmd".into(), 1, 1), OutputWindow::new(output));
-        relay
-            .finished_sender()
-            .send(finished_command("cmd"))
-            .expect("finish");
-    }
-
-    /// D3a: the lease margin is measured on the rollback-resistant lease
-    /// clock that expiry uses. The system wall clock here is a day behind the
-    /// lease clock (a backward adjustment): the completion still publishes
-    /// 2 s (`LEASE_MARGIN`) before the deadline by the lease clock, not when
-    /// the rolled-back wall clock would reach it.
-    #[test]
-    fn held_completion_publishes_by_the_lease_clock_after_a_wall_clock_rollback() {
-        use std::sync::atomic::Ordering::SeqCst;
-        let real_ms = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis(),
-        )
-        .unwrap();
-        let lease_now = real_ms + 86_400_000;
-        let clock = Arc::new(RollbackClock::default());
-        clock.wall.store(lease_now, SeqCst);
-        let (_dir, journal, authority, relay) = drain_fixture_with_clock(Some(clock.clone()));
-        let deadline_ms = lease_now + 6_000;
-        hold_completion_under_lease(&journal, &authority, &relay, deadline_ms);
-        // The wall clock rolls back a day; 3 s pass on the monotonic clock.
-        clock.wall.store(real_ms, SeqCst);
-        clock.mono.store(3_000, SeqCst);
-        assert!(relay.poll_finished().is_empty(), "3 s before the deadline");
-        // 1 999 ms before the deadline by the lease clock: inside the margin.
-        clock.mono.store(4_001, SeqCst);
-        let ready = relay.poll_finished();
-        assert_eq!(ready.len(), 1, "held inside the lease margin");
-        assert_eq!(ready[0].operation_id, "cmd");
-        assert!(!relay.output_open("cmd", 1, 1));
-    }
-
-    /// D3a: when the lease clock cannot be read, a held completion publishes
-    /// at once rather than waiting for its output drain.
-    #[test]
-    fn held_completion_publishes_at_once_when_the_lease_clock_fails() {
-        use std::sync::atomic::Ordering::SeqCst;
-        let lease_now = 4_000_000_000_000;
-        let clock = Arc::new(RollbackClock::default());
-        clock.wall.store(lease_now, SeqCst);
-        let (_dir, journal, authority, relay) = drain_fixture_with_clock(Some(clock.clone()));
-        hold_completion_under_lease(&journal, &authority, &relay, lease_now + 600_000);
-        assert!(
-            relay.poll_finished().is_empty(),
-            "held while the lease is far off"
-        );
-        clock.fail.store(true, SeqCst);
-        let ready = relay.poll_finished();
-        assert_eq!(ready.len(), 1, "held with an unreadable lease clock");
-        assert_eq!(ready[0].operation_id, "cmd");
+        relay.pending.lock().unwrap().push((
+            finished_command("cmd"),
+            Instant::now() - super::super::output::DRAIN_IDLE,
+        ));
+        let retry = relay.poll_finished().pop().expect("stalled completion");
+        assert_eq!(retry.operation_id, "cmd");
+        assert!(relay.output_open("cmd", 1, 1));
+        assert!(!relay.with_output("cmd", 1, 1, |window| window.unwrap().ready()));
     }
 
     /// D3a: completions held for their output drain do not close the
     /// completion queue to unrelated work.
     #[test]
     fn draining_completions_do_not_block_unrelated_completions() {
-        let (_dir, _journal, _authority, relay) = drain_fixture();
+        let (_dir, _journal, authority, relay) = drain_fixture();
         for n in 0..QUEUE_CAP {
             let id = format!("cmd{n}");
+            authority
+                .accept_dispatch(&id, "sbx", "command.run", 1, 1)
+                .unwrap();
             let output = sandbox_runtime::CommandOutput::default();
             output.push(sandbox_runtime::CommandStream::Stdout, b"unacked");
             relay
@@ -9453,6 +9297,11 @@ pub fn persist_finished(journal: &HostJournal, mut finished: FinishedOp) -> Fini
             }
             finished.state = receipt.state;
             finished.payload = receipt.result;
+            if finished.interim
+                && let Some(fields) = finished.payload.as_mut().and_then(|r| r.as_object_mut())
+            {
+                fields.remove("outputBytes");
+            }
         }
         Err(_) => {
             finished.state = OperationState::UnknownOutcome;

@@ -167,12 +167,30 @@ fn serve_acking(
     let mut captures: std::collections::HashMap<String, u32> = Default::default();
     loop {
         let frame = wire.read().expect("frame");
+        if let Message::Binary(bytes) = frame {
+            wire.send(crate::sandbox_relay::test_support::command_output_ack(
+                &bytes,
+            ))
+            .expect("output ack");
+            continue;
+        }
         let Ok(text) = frame.to_text() else { continue };
         let message = parse_daemon_control(text).expect("control");
         match &message {
             DaemonControlMessage::SandboxInventory { page, entries, .. } => send(
                 wire,
                 json!({"type":"inventory.ack","page":page,"entryResults": entries.iter().map(|entry| json!({"sandboxId":entry.sandbox_id,"outcome":"converged"})).collect::<Vec<_>>()}),
+            ),
+            DaemonControlMessage::OperationReceipt {
+                operation_id,
+                generation,
+                attempt,
+                output_cursor: Some(true),
+                ..
+            } => send(
+                wire,
+                json!({"type":"receipt.ack","operationId":operation_id,
+                "outputCursor":[generation,attempt,[0,0]]}),
             ),
             DaemonControlMessage::OperationReceipt { operation_id, .. }
             | DaemonControlMessage::OperationReceiptPruned { operation_id, .. } => send(
@@ -452,12 +470,17 @@ fn command_output(wire: &mut Wire, id: &str) -> String {
                 {
                     out.extend_from_slice(&body);
                 }
+                wire.send(crate::sandbox_relay::test_support::command_output_ack(
+                    &bytes,
+                ))
+                .expect("output ack");
             }
             Message::Text(text) => match parse_daemon_control(&text).expect("control") {
-                DaemonControlMessage::OperationResult {
+                DaemonControlMessage::OperationReceipt {
                     operation_id,
                     state,
                     error,
+                    output_cursor: None,
                     ..
                 } if operation_id == id => {
                     assert_eq!(state, OperationState::Succeeded, "{error:?}");

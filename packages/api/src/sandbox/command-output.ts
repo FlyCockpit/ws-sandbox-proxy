@@ -11,7 +11,12 @@ import {
 } from "@wssp/sandbox-contracts";
 import { requestInputRefusal } from "../lib/request-input";
 import { operationNotFound, sandboxStateConflict } from "./errors";
-import { requireRelayFence } from "./relay-fence";
+import {
+  hostDatabaseNow,
+  requireObserved,
+  requireRelayFence,
+  requireResultCompatible,
+} from "./relay-fence";
 
 /**
  * Durable command output (C26). One `SandboxCommandOutput` row per RUN_COMMAND
@@ -299,7 +304,7 @@ async function storeRegion(
 function validChunk(chunk: CommandOutputChunk): boolean {
   const { offset, body } = chunk;
   return !(
-    body.length === 0 ||
+    (body.length === 0 && (chunk.gapStart === undefined || chunk.gapStart >= offset)) ||
     body.length > OUTPUT_CHUNK_MAX_BYTES ||
     !Number.isSafeInteger(offset) ||
     offset < 0 ||
@@ -342,7 +347,7 @@ export async function appendCommandOutputBatch(
         chunk.attempt !== first.attempt,
     )
   )
-    throw new Error("Invalid command output metadata.");
+    throw new ORPCError("BAD_REQUEST", { message: "Invalid command output metadata." });
   const state = await headerForAttempt(tx, first.operationId, first.attempt);
   // The completion watermark is final: nothing reopens committed output.
   requireRelayFence(state.totalBytes === null);
@@ -352,7 +357,8 @@ export async function appendCommandOutputBatch(
     const hash = fingerprint(chunk);
     const replay = state.recent.find((entry) => entry.sequence === chunk.sequence);
     if (replay) {
-      if (replay.hash !== hash) throw new Error("Conflicting output replay.");
+      if (replay.hash !== hash)
+        throw new ORPCError("BAD_REQUEST", { message: "Conflicting output replay." });
       continue;
     }
     const end = state.receivedEnd;
@@ -361,7 +367,7 @@ export async function appendCommandOutputBatch(
       offset < end ||
       (offset > end ? chunk.gapStart !== end : chunk.gapStart !== undefined)
     )
-      throw new Error("Invalid output cursor.");
+      throw new ORPCError("BAD_REQUEST", { message: "Invalid output cursor." });
     const headLength = Math.max(0, Math.min(body.length, OUTPUT_HEAD_BYTES - offset));
     if (headLength > 0)
       await storeRegion(tx, state, false, offset, body.subarray(0, headLength), chunk.stderr);
@@ -387,9 +393,8 @@ export async function appendCommandOutputBatch(
 
 /**
  * Commit the output completion watermark with the host's final result. The
- * host sends every output frame for an attempt before that attempt's final
- * result on the same ordered socket, so bytes missing now were dropped: they
- * become a trailing gap. Idempotent for the same total. Caller holds O.
+ * host obtains a committed cursor covering every byte or explicit gap before
+ * its final receipt. Idempotent for the same total. Caller holds O.
  */
 export async function sealCommandOutput(
   tx: Tx,
@@ -397,11 +402,12 @@ export async function sealCommandOutput(
 ) {
   requireRelayFence(Number.isSafeInteger(input.totalBytes) && input.totalBytes >= 0);
   const state = await headerForAttempt(tx, input.operationId, input.attempt);
-  requireRelayFence(state.receivedEnd <= input.totalBytes);
   if (state.totalBytes !== null) {
-    requireRelayFence(state.totalBytes === input.totalBytes);
+    requireResultCompatible(state.totalBytes === input.totalBytes);
     return;
   }
+  requireResultCompatible(state.receivedEnd <= input.totalBytes);
+  requireObserved(state.receivedEnd === input.totalBytes);
   state.totalBytes = input.totalBytes;
   await saveHeader(tx, state);
 }
@@ -469,6 +475,8 @@ export type OutputPageOperation = {
   state: OperationState;
   completedAt: Date | null;
   result: unknown;
+  dispatchAttempt?: number;
+  outputLostAttempt?: number | null;
 };
 export type OutputPageHeader = {
   attempt: number;
@@ -510,12 +518,17 @@ export function buildCommandOutputPage(input: {
   const { operation, header } = input;
   if (isCommandOutputExpired(operation.completedAt, input.now)) throw outputExpired();
   const maxBytes = Math.min(input.maxBytes ?? OUTPUT_PAGE_MAX_BYTES, OUTPUT_PAGE_MAX_BYTES);
+  const lostAttempt =
+    header?.totalBytes == null && operation.outputLostAttempt === operation.dispatchAttempt
+      ? (operation.outputLostAttempt ?? null)
+      : null;
+  const lost = lostAttempt !== null;
   const received = Number(header?.receivedEnd ?? 0n);
   const total = header?.totalBytes == null ? null : Number(header.totalBytes);
   const complete =
-    total !== null || FINAL_OUTPUT_STATES.has(operation.state) || input.superseded === true;
+    lost || total !== null || FINAL_OUTPUT_STATES.has(operation.state) || input.superseded === true;
   const bound = Math.max(received, total ?? 0);
-  const attempt = header?.attempt ?? 0;
+  const attempt = lostAttempt ?? header?.attempt ?? 0;
   let start = 0;
   let reset = false;
   if (input.cursor !== undefined) {
@@ -594,7 +607,7 @@ export function buildCommandOutputPage(input: {
     receivedBytes: received,
     totalBytes: total,
     retainedBytes: retained,
-    truncated: retained < bound,
+    truncated: lost || retained < bound,
     complete,
     expiresAt: expiresAt ? expiresAt.toISOString() : null,
   };
@@ -609,7 +622,7 @@ export async function readCommandOutputPage(input: {
   operationId: string;
   cursor?: string;
   maxBytes?: number;
-  now: Date;
+  now?: Date;
 }): Promise<CommandOutputPageDto> {
   return prisma.$transaction(
     async (tx) => {
@@ -625,6 +638,8 @@ export async function readCommandOutputPage(input: {
           state: true,
           completedAt: true,
           result: true,
+          dispatchAttempt: true,
+          outputLostAttempt: true,
           generation: true,
           // Same REPEATABLE READ snapshot: a newer sandbox generation permanently
           // fences this operation's output, which then reports completion.
@@ -634,8 +649,9 @@ export async function readCommandOutputPage(input: {
       if (!operation) throw operationNotFound();
       if (operation.kind !== "RUN_COMMAND")
         throw sandboxStateConflict("Operation is not a command.");
-      if (isCommandOutputExpired(operation.completedAt, input.now)) throw outputExpired();
-      const header = await tx.sandboxCommandOutput.findUnique({
+      const now = input.now ?? (operation.completedAt ? await hostDatabaseNow(tx) : new Date(0));
+      if (isCommandOutputExpired(operation.completedAt, now)) throw outputExpired();
+      const stored = await tx.sandboxCommandOutput.findUnique({
         where: { id: operation.id },
         select: {
           attempt: true,
@@ -645,6 +661,12 @@ export async function readCommandOutputPage(input: {
           tailBytes: true,
         },
       });
+      const header =
+        operation.outputLostAttempt != null &&
+        operation.outputLostAttempt === operation.dispatchAttempt &&
+        stored?.attempt !== operation.dispatchAttempt
+          ? null
+          : stored;
       const cursor = input.cursor === undefined ? undefined : decodeOutputCursor(input.cursor);
       const from = cursor && header && cursor.attempt === header.attempt ? cursor.offset : 0;
       const segments = header
@@ -661,7 +683,7 @@ export async function readCommandOutputPage(input: {
         segments,
         cursor: input.cursor,
         maxBytes: input.maxBytes,
-        now: input.now,
+        now,
         superseded: operation.Sandbox.generation > operation.generation,
       });
     },

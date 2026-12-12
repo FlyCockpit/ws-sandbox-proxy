@@ -1036,6 +1036,8 @@ model SandboxOperation {
   /// EOF is durable stream acceptance, independent of target completion.
   stdinClosed                 Boolean                   @default(false)
   dispatchAttempt             Int                       @default(0)
+  /// Attempt whose output ended at an unknown offset after a daemon restart.
+  outputLostAttempt           Int?
   acceptedAttempt             Int?
   authorizingKeyId            String?
   dispatchedHostId            String?

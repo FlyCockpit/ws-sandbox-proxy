@@ -1,4 +1,3 @@
-import { OUTPUT_HEAD_BYTES, OUTPUT_TAIL_BYTES } from "@wssp/api/sandbox/contracts";
 import { Button } from "@wssp/ui/components/button";
 import { useCopyToClipboard } from "@wssp/ui/hooks/use-copy-to-clipboard";
 import { cn } from "@wssp/ui/lib/utils";
@@ -196,10 +195,7 @@ function AuthorizedCommandOutputView({
       ) : null}
       {snapshot?.truncated ? (
         <p data-output-truncated="" className="text-sm text-muted-foreground">
-          {t("operations:output.truncated", {
-            head: formatBytes(OUTPUT_HEAD_BYTES, locale),
-            tail: formatBytes(OUTPUT_TAIL_BYTES, locale),
-          })}
+          {t("operations:output.truncated")}
         </p>
       ) : null}
       {showLogArea ? (

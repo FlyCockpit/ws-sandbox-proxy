@@ -1089,6 +1089,7 @@ const coreDaemonControlMessageSchema = z.discriminatedUnion("type", [
         .refine((value) => Buffer.byteLength(JSON.stringify(value)) <= RECEIPT_LIMITS.resultBytes)
         .nullable(),
       error: protocolErrorDetailSchema.nullable(),
+      outputCursor: z.literal(true).optional(),
       /** the launch mode the host journaled (launches only). */
       launchMode: launchModeSchema.optional(),
     })
@@ -1307,7 +1308,11 @@ export type ServerControlMessage =
       idempotencyKey: string;
       kind: string;
     }
-  | { type: "receipt.ack"; operationId: string }
+  | {
+      type: "receipt.ack";
+      operationId: string;
+      outputCursor?: [number, number, [number, number] | null];
+    }
   | {
       type: "dispatch.audit.page";
       page: number;
@@ -2066,6 +2071,7 @@ export const commandResultMetadataSchema = z
     exitCode: z.number().int().min(-2147483648).max(2147483647).nullable().optional(),
     pid: z.number().int().min(1).max(4294967295).nullable().optional(),
     outputBytes: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    outputLost: z.literal(true).optional(),
   })
   .strict();
 

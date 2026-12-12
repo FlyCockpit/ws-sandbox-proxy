@@ -605,21 +605,17 @@ always look at the answer, not the elapsed time. The SDK does this for you.
   appropriate. Output retention is unchanged: no timer does not mean unlimited
   output or surviving host restart. Recover uncertain acceptance with the
   original idempotency key, never a replacement command.
-- Output streams while the command runs. The host and server keep the first
-  256 KiB and the last 768 KiB of output per command; anything between is an
-  explicit gap, never silently dropped. Output is read in pages from
-  `GET /v1/operations/{id}/output` (add `waitMs` to wait for the next bytes
-  instead of polling) and expires 24 hours after the command completes
-  (`OUTPUT_EXPIRED`; the operation status stays readable).
-- A command's result is published after its retained output reaches the
-  server, so the final bytes (usually the error message) arrive before the
-  result. The host keeps sending while the server keeps acknowledging. It
-  stops waiting after 5 s without progress, after 30 s in total, or 2 s before
-  the sandbox lease ends (measured on the same rollback-resistant clock that
-  lease expiry uses; if that clock cannot be read it stops at once); anything
-  still unsent then becomes a gap. Unanswered
-  output is resent after 250 ms, backing off to every 2 s while the server
-  makes no progress.
+- Output streams while the command runs. The server keeps the first 256 KiB
+  and the rolling last 768 KiB. While the daemon stays running, it replays
+  up to 1 MiB of unacknowledged output after relay interruptions. Missing
+  ranges appear as gaps. Read pages from `GET /v1/operations/{id}/output`
+  and use `waitMs` to wait for new bytes. Output expires 24 hours after
+  completion (`OUTPUT_EXPIRED`); the operation status stays readable.
+- The server acknowledges output through the final offset before the daemon
+  publishes the result. If a daemon restart loses the end offset, the page
+  reports `complete: true`, `truncated: true`, and `totalBytes: null`.
+  The unknown-length gap starts at the server's last committed offset
+  (`receivedBytes`).
 - stdin is written in chunks of at most 32 KiB once the command has been
   dispatched. An accepted chunk was delivered to the dispatch attempt, not
   necessarily read by the program.

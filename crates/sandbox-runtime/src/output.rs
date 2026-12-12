@@ -1,16 +1,13 @@
 //! Pipe producers never wait for a network consumer. One aggregate byte cursor
-//! covers both streams; retained bytes are the first 256 KiB and last 768 KiB.
+//! covers both streams; the oldest unacknowledged bytes are evicted first.
 use crate::CommandStream;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-pub const OUTPUT_HEAD: usize = 256 * 1024;
-pub const OUTPUT_TAIL: usize = 768 * 1024;
+const OUTPUT_CAPACITY: usize = 1024 * 1024;
 pub const OUTPUT_CHUNK: usize = 8192;
 #[derive(Debug, Default)]
 struct Bytes {
-    head: Lane,
-    tail: Lane,
-    head_offset: u64,
+    lane: Lane,
     total: u64,
     closed: bool,
 }
@@ -27,9 +24,6 @@ struct Lane {
 impl Lane {
     fn len(&self) -> usize {
         self.bytes.len()
-    }
-    fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
     }
     fn push(&mut self, stream: CommandStream, bytes: &[u8]) {
         if bytes.is_empty() {
@@ -58,17 +52,16 @@ impl Lane {
             self.runs.pop_front();
         }
     }
-    /// Take up to `max` bytes of the front run (one stream).
-    fn pop(&mut self, max: usize) -> Option<(CommandStream, Vec<u8>)> {
-        let &(stream, run) = self.runs.front()?;
-        let take = run.min(max).min(self.bytes.len());
-        let mut out = Vec::with_capacity(take);
-        let (a, b) = self.bytes.as_slices();
-        let from_a = take.min(a.len());
-        out.extend_from_slice(&a[..from_a]);
-        out.extend_from_slice(&b[..take - from_a]);
-        self.evict(take);
-        Some((stream, out))
+    fn read(&self, mut skip: usize, max: usize) -> Option<(CommandStream, Vec<u8>)> {
+        let start = skip;
+        for &(stream, len) in &self.runs {
+            if skip < len {
+                let bytes = self.bytes.iter().skip(start).take((len - skip).min(max));
+                return Some((stream, bytes.copied().collect()));
+            }
+            skip -= len;
+        }
+        None
     }
 }
 #[derive(Debug, Clone, Default)]
@@ -165,14 +158,9 @@ impl CommandOutput {
             if state.closed {
                 return;
             }
-            // Absolute bytes [0, OUTPUT_HEAD) are head; the rest is tail.
-            let head_room = (OUTPUT_HEAD as u64).saturating_sub(state.total);
-            let split = usize::try_from(head_room).map_or(part.len(), |room| room.min(part.len()));
-            let (to_head, to_tail) = part.split_at(split);
-            state.head.push(stream, to_head);
-            state.tail.push(stream, to_tail);
-            let excess = state.tail.len().saturating_sub(OUTPUT_TAIL);
-            state.tail.evict(excess);
+            let excess = (state.lane.len() + part.len()).saturating_sub(OUTPUT_CAPACITY);
+            state.lane.evict(excess);
+            state.lane.push(stream, part);
             state.total += part.len() as u64;
         }
     }
@@ -187,29 +175,59 @@ impl CommandOutput {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).total
     }
     pub fn retained(&self) -> usize {
-        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        s.head.len() + s.tail.len()
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).lane.len()
     }
-    /// Next chunk of at most [`OUTPUT_CHUNK`] bytes.
+
+    pub fn closed_total(&self) -> Option<u64> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed.then_some(state.total)
+    }
+
+    pub fn lost(total: u64) -> Self {
+        Self(
+            Arc::new(Mutex::new(Bytes {
+                total,
+                closed: true,
+                ..Bytes::default()
+            })),
+            Arc::default(),
+        )
+    }
+
+    /// Read at or after the requested offset. An empty chunk represents a lost suffix.
+    pub fn read_at(&self, offset: u64, max: usize) -> Option<OutputChunk> {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let base = state.total - state.lane.len() as u64;
+        let start = offset.max(base);
+        let skip = usize::try_from(start - base).ok()?;
+        let (stream, bytes) = match state.lane.read(skip, max.max(1)) {
+            Some(chunk) => chunk,
+            None if state.closed && offset < state.total => (CommandStream::Stdout, Vec::new()),
+            None => return None,
+        };
+        Some(OutputChunk {
+            stream,
+            offset: start,
+            bytes,
+        })
+    }
+
+    pub fn discard_through(&self, offset: u64) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let base = state.total - state.lane.len() as u64;
+        let discard = offset.min(state.total).saturating_sub(base) as usize;
+        state.lane.evict(discard);
+    }
+
     pub fn pop(&self) -> Option<OutputChunk> {
         self.pop_max(OUTPUT_CHUNK)
     }
-    /// Next chunk of at most `max` bytes (at least one): one stream, from the
-    /// head while it holds bytes, else from the tail (D3b negotiated size).
+
     pub fn pop_max(&self, max: usize) -> Option<OutputChunk> {
-        let max = max.max(1);
-        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let head = !s.head.is_empty();
-        let offset = if head {
-            s.head_offset
-        } else {
-            s.total - s.tail.len() as u64
-        };
-        let queue = if head { &mut s.head } else { &mut s.tail };
-        let (stream, bytes) = queue.pop(max)?;
-        if head {
-            s.head_offset += bytes.len() as u64;
-        }
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let offset = state.total - state.lane.len() as u64;
+        let (stream, bytes) = state.lane.read(0, max.max(1))?;
+        state.lane.evict(bytes.len());
         Some(OutputChunk {
             stream,
             offset,
@@ -253,73 +271,29 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [start]);
     }
     #[test]
-    fn pop_max_takes_negotiated_chunks_of_one_stream_across_the_head_boundary() {
+    fn overflow_evicts_oldest_and_read_keeps_bytes_until_discard() {
         let out = CommandOutput::default();
-        out.push(CommandStream::Stdout, &vec![1; OUTPUT_HEAD + 10_000]);
-        out.push(CommandStream::Stderr, &[2; 100]);
-        let mut offset = 0;
-        let mut sizes = Vec::new();
-        while let Some(chunk) = out.pop_max(64 * 1024) {
-            assert_eq!(chunk.offset, offset);
-            offset += chunk.bytes.len() as u64;
-            sizes.push((chunk.stream, chunk.bytes.len()));
-        }
-        // Four full head chunks, the tail's stdout, then the stderr run.
-        assert_eq!(
-            sizes,
-            [
-                (CommandStream::Stdout, 65_536),
-                (CommandStream::Stdout, 65_536),
-                (CommandStream::Stdout, 65_536),
-                (CommandStream::Stdout, 65_536),
-                (CommandStream::Stdout, 10_000),
-                (CommandStream::Stderr, 100),
-            ]
-        );
-        assert_eq!(offset, out.total());
-        // `pop` keeps the historical 8 KiB.
-        out.push(CommandStream::Stdout, &[3; 20_000]);
-        assert_eq!(out.pop().unwrap().bytes.len(), OUTPUT_CHUNK);
-    }
-    #[test]
-    fn stalled_output_retains_exact_head_tail_and_interleaved_byte_offsets() {
-        let out = CommandOutput::default();
-        out.push(CommandStream::Stdout, &[0xe2, 0x82]);
-        out.push(CommandStream::Stderr, b"err");
-        out.push(CommandStream::Stdout, &[0xac]);
-        assert_eq!(out.pop().unwrap().bytes, [0xe2, 0x82]);
-        assert_eq!(out.pop().unwrap().offset, 2);
-        assert_eq!(out.pop().unwrap().bytes, [0xac]);
-        for _ in 0..512 {
-            out.push(CommandStream::Stderr, &[b'x'; OUTPUT_CHUNK]);
-        }
-        assert_eq!(out.retained(), OUTPUT_HEAD + OUTPUT_TAIL - 6);
-        assert_eq!(out.total(), 512 * OUTPUT_CHUNK as u64 + 6);
-        let mut cursor = 6;
-        let mut gaps = Vec::new();
-        while let Some(chunk) = out.pop() {
-            if chunk.offset != cursor {
-                gaps.push((cursor, chunk.offset));
-            }
-            cursor = chunk.offset + chunk.bytes.len() as u64;
-        }
-        assert_eq!(
-            gaps,
-            vec![(OUTPUT_HEAD as u64, out.total() - OUTPUT_TAIL as u64)]
-        );
-        assert_eq!(cursor, out.total());
-        assert_eq!(out.retained(), 0);
-        let total = out.close();
+        out.push(CommandStream::Stdout, &vec![1; OUTPUT_CAPACITY]);
+        out.push(CommandStream::Stderr, &[2; 12]);
+        let first = out.read_at(0, 64).unwrap();
+        assert_eq!(first.offset, 12);
+        assert_eq!(first.bytes, vec![1; 64]);
+        assert_eq!(out.read_at(0, 64), Some(first));
+        out.discard_through(76);
+        assert_eq!(out.retained(), OUTPUT_CAPACITY + 12 - 76);
+        out.close();
         out.push(CommandStream::Stdout, b"late");
-        assert_eq!(out.total(), total);
+        assert_eq!(out.closed_total(), Some(OUTPUT_CAPACITY as u64 + 12));
+        assert_eq!(
+            out.read_at(OUTPUT_CAPACITY as u64, 64).unwrap().bytes,
+            vec![2; 12]
+        );
     }
 
-    /// The pre-R1 per-byte implementation, kept verbatim as a test oracle.
+    /// A per-byte FIFO oracle independent of the run-length representation.
     #[derive(Debug, Default)]
     struct OldBytes {
-        head: VecDeque<(CommandStream, u8)>,
-        tail: VecDeque<(CommandStream, u8)>,
-        head_offset: u64,
+        fifo: VecDeque<(CommandStream, u8)>,
         total: u64,
         closed: bool,
     }
@@ -333,14 +307,10 @@ mod tests {
                     return;
                 }
                 for &byte in part {
-                    if state.total < OUTPUT_HEAD as u64 {
-                        state.head.push_back((stream, byte));
-                    } else {
-                        if state.tail.len() == OUTPUT_TAIL {
-                            state.tail.pop_front();
-                        }
-                        state.tail.push_back((stream, byte));
+                    if state.fifo.len() == OUTPUT_CAPACITY {
+                        state.fifo.pop_front();
                     }
+                    state.fifo.push_back((stream, byte));
                     state.total += 1;
                 }
             }
@@ -355,26 +325,18 @@ mod tests {
         }
         fn retained(&self) -> usize {
             let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            s.head.len() + s.tail.len()
+            s.fifo.len()
         }
         fn pop(&self) -> Option<OutputChunk> {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let head = !s.head.is_empty();
-            let offset = if head {
-                s.head_offset
-            } else {
-                s.total - s.tail.len() as u64
-            };
-            let queue = if head { &mut s.head } else { &mut s.tail };
+            let offset = s.total - s.fifo.len() as u64;
+            let queue = &mut s.fifo;
             let stream = queue.front()?.0;
             let mut bytes = Vec::new();
             while bytes.len() < OUTPUT_CHUNK && queue.front().is_some_and(|v| v.0 == stream) {
                 if let Some((_, byte)) = queue.pop_front() {
                     bytes.push(byte);
                 }
-            }
-            if head {
-                s.head_offset += bytes.len() as u64;
             }
             Some(OutputChunk {
                 stream,
@@ -404,7 +366,7 @@ mod tests {
             1..=4 => rng.below(64),
             5..=7 => rng.below(3 * OUTPUT_CHUNK as u64),
             8 => OUTPUT_CHUNK as u64 + rng.below(3) - 1,
-            _ => rng.below(OUTPUT_HEAD as u64 + OUTPUT_TAIL as u64 / 2),
+            _ => rng.below(OUTPUT_CAPACITY as u64 / 2),
         };
         usize::try_from(len).unwrap()
     }
@@ -416,8 +378,8 @@ mod tests {
             let new = CommandOutput::default();
             let old = OldOutput::default();
             let mut counter = 0u8;
-            // Every seed pushes well past head + tail (> 1 MiB).
-            let target = (OUTPUT_HEAD + OUTPUT_TAIL) as u64 + rng.below(2 * 1024 * 1024);
+            // Every seed pushes well past the 1 MiB limit.
+            let target = OUTPUT_CAPACITY as u64 + rng.below(2 * 1024 * 1024);
             let mut pushed = 0u64;
             let mut closed = false;
             while pushed < target {
@@ -465,30 +427,6 @@ mod tests {
             }
             assert_eq!(new.retained(), 0);
         }
-    }
-
-    #[test]
-    fn chunk_never_crosses_head_into_tail_and_same_stream_pushes_merge() {
-        let out = CommandOutput::default();
-        out.push(CommandStream::Stdout, &vec![1; OUTPUT_HEAD - 3]);
-        // One push straddling the head boundary, same stream.
-        out.push(CommandStream::Stdout, &[2; 10]);
-        let mut chunks = Vec::new();
-        while let Some(chunk) = out.pop() {
-            chunks.push(chunk);
-        }
-        let last_head = &chunks[chunks.len() - 2];
-        assert_eq!(
-            last_head.offset + last_head.bytes.len() as u64,
-            OUTPUT_HEAD as u64
-        );
-        let tail = &chunks[chunks.len() - 1];
-        assert_eq!(tail.offset, OUTPUT_HEAD as u64);
-        assert_eq!(tail.bytes, vec![2; 7]);
-        // Separate small same-stream pushes merge into one chunk.
-        out.push(CommandStream::Stderr, b"ab");
-        out.push(CommandStream::Stderr, b"cd");
-        assert_eq!(out.pop().unwrap().bytes, b"abcd");
     }
 
     /// Micro benchmark: `cargo nextest run -p sandbox-runtime --run-ignored

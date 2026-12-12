@@ -445,20 +445,7 @@ export class FakeNodeDaemon {
       const acked = new Promise<void>((resolve) =>
         this.pendingReceiptAcks.set(entry.operationId, resolve),
       );
-      const receipt = {
-        type: "operation.receipt",
-        sandboxOwnerId: resolved.sandboxOwnerId,
-        operationId: resolved.operationId,
-        sandboxId: resolved.sandboxId,
-        generation: resolved.generation,
-        attempt: resolved.attempt,
-        bodyHash: resolved.bodyHash,
-        idempotencyKey: resolved.idempotencyKey,
-        kind: resolved.kind,
-        state: resolved.state!,
-        result: resolved.result ?? null,
-        error: resolved.error ?? null,
-      };
+      const receipt = this.receipt(resolved);
       this.receipts.push(receipt);
       await this.text(receipt);
       await acked;
@@ -1192,6 +1179,20 @@ export class FakeNodeDaemon {
         code: "host_effect_not_issued",
         message: "allocation interrupted before issue",
       });
+    if (entry.kind === "command.run" && entry.phase === "intent")
+      return settle("failed", null, {
+        code: "host_effect_not_issued",
+        message: "command interrupted before issue",
+      });
+    if (entry.kind === "command.run")
+      return settle(
+        "unknown_outcome",
+        { outputLost: true },
+        {
+          code: "unknown_outcome",
+          message: "host query does not prove the expected end state",
+        },
+      );
     if (allocation && !entry.lease)
       return settle("unknown_outcome", null, {
         code: "unknown_outcome",
@@ -1306,7 +1307,28 @@ export class FakeNodeDaemon {
 
   // ── host → server ──────────────────────────────────────────────────
 
+  private receipt(entry: JournalEntry): Json {
+    return {
+      type: "operation.receipt",
+      sandboxOwnerId: entry.sandboxOwnerId,
+      operationId: entry.operationId,
+      sandboxId: entry.sandboxId,
+      generation: entry.generation,
+      attempt: entry.attempt,
+      bodyHash: entry.bodyHash,
+      idempotencyKey: entry.idempotencyKey,
+      kind: entry.kind,
+      state: entry.state,
+      result: entry.result ?? null,
+      error: entry.error ?? null,
+    };
+  }
+
   private async result(socket: DaemonSocket, entry: JournalEntry) {
+    if (entry.kind === "command.run" && typeof entry.result?.outputBytes === "number") {
+      await this.text(this.receipt(entry), socket);
+      return;
+    }
     await this.text(
       {
         type: "operation.result",

@@ -142,6 +142,8 @@ struct Reconciled {
     adopted: Vec<(String, sandbox_protocol::AdoptPhase, Option<u64>)>,
     /// Receipts seen, with their state.
     receipts: Vec<(String, OperationState)>,
+    /// Ranges received before reconciliation completed.
+    output: std::collections::BTreeMap<String, Vec<(u64, usize)>>,
     /// Dispatch-audit verdicts received.
     audit: Vec<sandbox_protocol::DispatchAuditVerdict>,
     /// `host.egress-state` frames: `(adoption frames seen before it, epoch)`.
@@ -165,8 +167,21 @@ fn reconcile_auditing(
     let mut census = false;
     let mut complete = false;
     loop {
-        let Message::Text(text) = wire.read().expect("reconciliation frame") else {
-            continue;
+        let text = match wire.read().expect("reconciliation frame") {
+            Message::Text(text) => text,
+            Message::Binary(bytes) => {
+                let (metadata, body) = sandbox_protocol::parse_binary_frame(&bytes).unwrap();
+                seen.output
+                    .entry(metadata.operation_id)
+                    .or_default()
+                    .push((metadata.offset.unwrap(), body.len()));
+                wire.send(crate::sandbox_relay::test_support::command_output_ack(
+                    &bytes,
+                ))
+                .unwrap();
+                continue;
+            }
+            _ => continue,
         };
         match parse_daemon_control(&text).expect("control") {
             DaemonControlMessage::OperationAdopt {
@@ -186,6 +201,21 @@ fn reconcile_auditing(
                 );
                 seen.adopted
                     .push((operation_id, phase, stdin_next_sequence));
+            }
+            DaemonControlMessage::OperationReceipt {
+                operation_id,
+                generation,
+                attempt,
+                output_cursor: Some(true),
+                state,
+                ..
+            } => {
+                assert_eq!(state, OperationState::UnknownOutcome);
+                send(
+                    wire,
+                    json!({"type":"receipt.ack","operationId":operation_id,
+                    "outputCursor":[generation, attempt, [0, 0]]}),
+                );
             }
             DaemonControlMessage::OperationReceipt {
                 operation_id,
@@ -246,14 +276,116 @@ fn command(id: &str) -> serde_json::Value {
         "generation":1, "attempt":1, "idempotencyKey":id, "bodyHash":"a".repeat(64), "argv":["true"]})
 }
 
+#[test]
+fn restart_with_a_known_total_sends_a_gap_and_waits_for_its_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fake = sandbox_runtime::FakeRuntime::new();
+    seed(&listener, dir.path(), &fake);
+    let options = options(&listener, dir.path(), Duration::from_secs(5));
+    let shutdown = options.shutdown.clone();
+    let binding = TransportBindingV11 {
+        server: format!("{}/ws/sandbox-host", options.server_url),
+        host_owner_id: "owner-1".into(),
+        host_id: "host".into(),
+    };
+    let journal = crate::sandbox_relay::test_support::open_journal(dir.path(), &binding).unwrap();
+    let mut body = command("orphan");
+    body.as_object_mut().unwrap().remove("type");
+    let dispatch = serde_json::from_value(body).unwrap();
+    journal
+        .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+        .unwrap();
+    journal.record_effect("orphan").unwrap();
+    journal
+        .record_result(
+            "orphan",
+            OperationState::UnknownOutcome,
+            Some(json!({"outputBytes":6})),
+            Some(SandboxErrorCode::UnknownOutcome),
+            None,
+        )
+        .unwrap();
+    drop(journal);
+    let daemon = spawn_daemon(options, fake, None);
+
+    for epoch in [1, 2] {
+        let mut wire = accept(&listener);
+        register(&mut wire, epoch);
+        loop {
+            match wire.read().unwrap() {
+                Message::Text(text) => match parse_daemon_control(&text).unwrap() {
+                    DaemonControlMessage::OperationReceipt {
+                        operation_id,
+                        output_cursor,
+                        ..
+                    } => {
+                        if operation_id == "orphan" {
+                            assert_eq!(output_cursor, Some(true));
+                            break;
+                        }
+                        send(
+                            &mut wire,
+                            json!({"type":"receipt.ack","operationId":operation_id}),
+                        );
+                    }
+                    DaemonControlMessage::Heartbeat { id, .. } => pong(&mut wire, &id),
+                    _ => {}
+                },
+                frame => panic!("unexpected frame before cursor query: {frame:?}"),
+            }
+        }
+        if epoch == 1 {
+            wire.close(Some(tungstenite::protocol::CloseFrame {
+                code: tungstenite::protocol::frame::coding::CloseCode::Error,
+                reason: "internal_error".into(),
+            }))
+            .unwrap();
+            continue;
+        }
+        send(
+            &mut wire,
+            json!({"type":"receipt.ack","operationId":"orphan","outputCursor":[1,1,[1,3]]}),
+        );
+        let Message::Binary(bytes) = wire.read().unwrap() else {
+            panic!("expected gap before receipt")
+        };
+        let (metadata, body) = sandbox_protocol::parse_binary_frame(&bytes).unwrap();
+        assert_eq!(
+            (metadata.sequence, metadata.gap_start, metadata.offset),
+            (1, Some(3), Some(6))
+        );
+        assert!(body.is_empty());
+        wire.send(crate::sandbox_relay::test_support::command_output_ack(
+            &bytes,
+        ))
+        .unwrap();
+        let seen = reconcile(&mut wire, |_| panic!("orphan adopted"));
+        assert!(
+            seen.receipts
+                .contains(&("orphan".into(), OperationState::UnknownOutcome))
+        );
+        finish(daemon, shutdown);
+        return;
+    }
+}
+
 /// Reads until the predicate accepts a control frame (answering heartbeats).
 fn until(
     wire: &mut Wire,
     mut stop: impl FnMut(&DaemonControlMessage) -> bool,
 ) -> DaemonControlMessage {
     loop {
-        let Message::Text(text) = wire.read().expect("frame") else {
-            continue;
+        let text = match wire.read().expect("frame") {
+            Message::Text(text) => text,
+            Message::Binary(bytes) => {
+                wire.send(crate::sandbox_relay::test_support::command_output_ack(
+                    &bytes,
+                ))
+                .unwrap();
+                continue;
+            }
+            _ => continue,
         };
         let message = parse_daemon_control(&text).expect("control");
         if let DaemonControlMessage::Heartbeat { id, .. } = &message {
@@ -270,6 +402,12 @@ fn result_of(message: &DaemonControlMessage, id: &str) -> Option<OperationState>
         DaemonControlMessage::OperationResult {
             operation_id,
             state,
+            ..
+        }
+        | DaemonControlMessage::OperationReceipt {
+            operation_id,
+            state,
+            output_cursor: None,
             ..
         } if operation_id == id => Some(*state),
         _ => None,
@@ -318,7 +456,23 @@ fn spawn_daemon(
 fn carried_command_survives_a_reset_and_is_adopted_before_the_census() {
     let dir = tempfile::tempdir().expect("dir");
     let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
-    let fake = sandbox_runtime::FakeRuntime::with_command_delay(Duration::from_millis(1500));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fake = sandbox_runtime::FakeRuntime::new().with_lifecycle_hook({
+        let release = release.clone();
+        move |stage| {
+            if stage == "command-output" {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !release.load(std::sync::atomic::Ordering::Acquire) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "adoption did not release command"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Ok(())
+        }
+    });
     seed(&listener, dir.path(), &fake);
     let options = options(&listener, dir.path(), Duration::from_secs(5));
     let shutdown = options.shutdown.clone();
@@ -327,8 +481,35 @@ fn carried_command_survives_a_reset_and_is_adopted_before_the_census() {
     let mut wire = accept(&listener);
     register(&mut wire, 1);
     crate::sandbox_relay::test_support::ack_registration(&mut wire);
-    send(&mut wire, command("cmd"));
+    let mut dispatch = command("cmd");
+    dispatch["argv"] = json!(["echo", "carried bytes"]);
+    send(&mut wire, dispatch);
     until(&mut wire, |m| accepted(m, "cmd"));
+    let committed = loop {
+        match wire.read().unwrap() {
+            Message::Binary(bytes) => {
+                let (metadata, body) = sandbox_protocol::parse_binary_frame(&bytes).unwrap();
+                assert_eq!(metadata.operation_id, "cmd");
+                assert!(!body.is_empty());
+                wire.send(crate::sandbox_relay::test_support::command_output_ack(
+                    &bytes,
+                ))
+                .unwrap();
+                break (
+                    metadata.sequence + 1,
+                    metadata.offset.unwrap() + body.len() as u64,
+                );
+            }
+            Message::Text(text) => {
+                if let DaemonControlMessage::Heartbeat { id, .. } =
+                    parse_daemon_control(&text).unwrap()
+                {
+                    pong(&mut wire, &id);
+                }
+            }
+            _ => {}
+        }
+    };
     send(
         &mut wire,
         json!({"sandboxOwnerId":"owner", "type":"operation.dispatch", "operationId":"put",
@@ -342,16 +523,59 @@ fn carried_command_survives_a_reset_and_is_adopted_before_the_census() {
 
     let mut wire = accept(&listener);
     register(&mut wire, 2);
-    let seen = reconcile(&mut wire, |_| true);
-    assert_eq!(seen.adopted.len(), 1, "{seen:?}");
-    let (id, phase, stdin) = &seen.adopted[0];
-    assert_eq!(id, "cmd");
-    assert_eq!(*phase, sandbox_protocol::AdoptPhase::Effect);
-    // A command with open stdin is carried (B1), reporting its next sequence.
+    let adopted = until(&mut wire, |message| {
+        matches!(message, DaemonControlMessage::OperationAdopt { .. })
+    });
+    let DaemonControlMessage::OperationAdopt {
+        operation_id,
+        phase,
+        stdin_next_sequence,
+        ..
+    } = adopted
+    else {
+        unreachable!()
+    };
+    assert_eq!(operation_id, "cmd");
+    assert_eq!(phase, sandbox_protocol::AdoptPhase::Effect);
     #[cfg(target_os = "linux")]
-    assert_eq!(*stdin, Some(0));
+    assert_eq!(stdin_next_sequence, Some(0));
     #[cfg(not(target_os = "linux"))]
-    let _ = stdin;
+    let _ = stdin_next_sequence;
+
+    release.store(true, std::sync::atomic::Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while journal_receipt(dir.path(), "cmd")
+        .and_then(|receipt| receipt["result"]["outputBytes"].as_u64())
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "worker did not finish before the adoption reply"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    send(
+        &mut wire,
+        json!({"type":"operation.adopt.result","operationId":"cmd","generation":1,"attempt":1,"adopted":true}),
+    );
+    let cursor = until(
+        &mut wire,
+        |message| matches!(message, DaemonControlMessage::OperationReceipt { operation_id, output_cursor: Some(true), .. } if operation_id == "cmd"),
+    );
+    assert!(matches!(
+        cursor,
+        DaemonControlMessage::OperationReceipt {
+            state: OperationState::UnknownOutcome,
+            result: None,
+            error: None,
+            ..
+        }
+    ));
+    send(
+        &mut wire,
+        json!({"type":"receipt.ack","operationId":"cmd","outputCursor":[1,1,committed]}),
+    );
+    let seen = reconcile(&mut wire, |_| panic!("command adopted twice"));
     assert!(
         seen.receipts
             .iter()
@@ -407,9 +631,8 @@ fn queued_behind_a_drop(
     (dir, wire, seen, daemon, shutdown)
 }
 
-/// Test 2 (P10): a queued (Intent) command never starts while detached,
-/// even with a free slot, and runs after adoption; the finished Effect
-/// command's output still drains through adoption.
+/// A finished command replays by receipt while the queued command still
+/// consumes exactly one adoption slot and runs after registration.
 #[test]
 fn queued_intent_work_waits_while_detached_and_runs_after_adoption() {
     let (_dir, mut wire, seen, daemon, shutdown) = queued_behind_a_drop(
@@ -418,35 +641,22 @@ fn queued_intent_work_waits_while_detached_and_runs_after_adoption() {
         Duration::from_millis(1200),
         Duration::from_millis(2500),
     );
-    let phases: Vec<_> = seen
-        .adopted
-        .iter()
-        .map(|(id, phase, _)| (id.as_str(), *phase))
-        .collect();
-    assert_eq!(
-        phases,
-        [
-            ("cmd1", sandbox_protocol::AdoptPhase::Effect),
-            ("cmd2", sandbox_protocol::AdoptPhase::Intent)
-        ],
+    assert_eq!(seen.adopted.len(), 1, "{seen:?}");
+    assert_eq!(seen.adopted[0].0, "cmd2");
+    assert_eq!(seen.adopted[0].1, sandbox_protocol::AdoptPhase::Intent);
+    assert!(
+        seen.receipts
+            .contains(&("cmd1".into(), OperationState::Succeeded)),
         "{seen:?}"
     );
-    let mut pending = vec!["cmd1", "cmd2"];
-    while !pending.is_empty() {
-        let message = until(&mut wire, |m| {
-            pending.iter().any(|id| result_of(m, id).is_some())
-        });
-        let DaemonControlMessage::OperationResult {
-            operation_id,
-            state,
-            ..
-        } = message
-        else {
-            unreachable!()
-        };
-        assert_eq!(state, OperationState::Succeeded, "{operation_id}");
-        pending.retain(|id| *id != operation_id);
-    }
+    let message = until(&mut wire, |m| {
+        assert!(
+            result_of(m, "cmd1").is_none(),
+            "inventory already published cmd1"
+        );
+        result_of(m, "cmd2").is_some()
+    });
+    assert_eq!(result_of(&message, "cmd2"), Some(OperationState::Succeeded));
     finish(daemon, shutdown);
     drop(wire);
 }
@@ -461,7 +671,7 @@ fn refused_adoption_is_revoked_and_settled_by_a_receipt_in_the_same_session() {
         Duration::from_millis(1200),
         Duration::from_millis(2500),
     );
-    assert_eq!(seen.adopted.len(), 2, "{seen:?}");
+    assert_eq!(seen.adopted.len(), 1, "{seen:?}");
     let settled = seen
         .receipts
         .iter()
@@ -526,7 +736,12 @@ fn protocol_error_revokes_in_flight_work_without_adoption() {
 fn server_close_keeps_carried_work(code: Option<u16>, reason: &str) -> Duration {
     let dir = tempfile::tempdir().expect("dir");
     let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
-    let fake = sandbox_runtime::FakeRuntime::with_command_delay(Duration::from_millis(1500));
+    let delay = if code == Some(1013) {
+        Duration::from_secs(7)
+    } else {
+        Duration::from_millis(1500)
+    };
+    let fake = sandbox_runtime::FakeRuntime::with_command_delay(delay);
     seed(&listener, dir.path(), &fake);
     let options = options(&listener, dir.path(), Duration::from_secs(5));
     let shutdown = options.shutdown.clone();
@@ -741,7 +956,7 @@ fn p0_1_abnormal_close_reconnects_and_adopts() {
 fn p0_1_socket_limit_refusal_keeps_carried_work_and_backs_off() {
     let dir = tempfile::tempdir().expect("dir");
     let listener = TcpListener::bind("127.0.0.1:0").expect("listen");
-    let fake = sandbox_runtime::FakeRuntime::with_command_delay(Duration::from_millis(1500));
+    let fake = sandbox_runtime::FakeRuntime::with_command_delay(Duration::from_secs(7));
     seed(&listener, dir.path(), &fake);
     let options = options(&listener, dir.path(), Duration::from_secs(5));
     let shutdown = options.shutdown.clone();
@@ -891,21 +1106,20 @@ fn window_expiry_during_an_outstanding_adoption_still_settles_by_receipt() {
     // and settles by receipt.
     let adopted: Vec<_> = seen.adopted.iter().map(|(id, ..)| id.as_str()).collect();
     assert_eq!(adopted.first(), Some(&"cmd1"), "{seen:?}");
-    let mut cmd1 = None;
+    let mut cmd1 = seen
+        .receipts
+        .iter()
+        .find_map(|(id, state)| (id == "cmd1").then_some(*state));
     let mut cmd2 = seen
         .receipts
         .iter()
-        .find(|(id, _)| id == "cmd2")
-        .map(|(_, state)| *state);
-    while cmd1.is_none() || cmd2.is_none() {
-        match until(&mut wire, |m| {
-            result_of(m, "cmd1").is_some()
-                || matches!(m, DaemonControlMessage::OperationReceipt { operation_id, .. }
-                    if operation_id == "cmd2")
-        }) {
-            DaemonControlMessage::OperationReceipt { state, .. } => cmd2 = Some(state),
-            message => cmd1 = result_of(&message, "cmd1"),
-        }
+        .find_map(|(id, state)| (id == "cmd2").then_some(*state));
+    if cmd1.is_none() || cmd2.is_none() {
+        until(&mut wire, |message| {
+            cmd1 = result_of(message, "cmd1").or(cmd1);
+            cmd2 = result_of(message, "cmd2").or(cmd2);
+            cmd1.is_some() && cmd2.is_some()
+        });
     }
     assert_eq!(cmd1, Some(OperationState::Succeeded));
     assert_eq!(cmd2, Some(OperationState::Failed), "never issued");
@@ -1410,9 +1624,8 @@ fn a_failed_acceptance_send_still_carries_the_received_work() {
 }
 
 /// A command completes immediately before the drop while its
-/// output is still unacknowledged. It is adopted (not settled by a bare
-/// receipt), and after reconnect its output is delivered in full with the
-/// result.
+/// output is still unacknowledged. Receipt-only recovery delivers the bytes
+/// before the exact result and consumes no adoption slot.
 #[test]
 fn completion_just_before_a_drop_still_delivers_all_output_after_reconnect() {
     let dir = tempfile::tempdir().expect("dir");
@@ -1434,63 +1647,33 @@ fn completion_just_before_a_drop_still_delivers_all_output_after_reconnect() {
         }
     }
     drop(wire);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let total = loop {
+        if let Some(total) = journal_receipt(dir.path(), "cmd")
+            .and_then(|receipt| receipt["result"]["outputBytes"].as_u64())
+        {
+            break total;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "finished command was not journaled"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
     let mut wire = accept(&listener);
     register(&mut wire, 2);
-    let seen = reconcile(&mut wire, |_| true);
-    assert_eq!(
-        seen.adopted
-            .iter()
-            .map(|(id, phase, _)| (id.as_str(), *phase))
-            .collect::<Vec<_>>(),
-        [("cmd", sandbox_protocol::AdoptPhase::Effect)],
+    let seen = reconcile(&mut wire, |_| {
+        panic!("finished work must not consume an adoption slot")
+    });
+    assert!(
+        seen.receipts
+            .contains(&("cmd".into(), OperationState::Succeeded)),
         "{seen:?}"
     );
-    assert!(!seen.receipts.iter().any(|(id, _)| id == "cmd"), "{seen:?}");
-    let mut bytes = std::collections::BTreeMap::new();
-    let result = loop {
-        match wire.read().expect("frame") {
-            Message::Binary(data) => {
-                let (metadata, body) = sandbox_protocol::parse_binary_frame(&data).unwrap();
-                if metadata.operation_id == "cmd" {
-                    bytes.insert(metadata.offset.unwrap_or(0), body.len() as u64);
-                    send(
-                        &mut wire,
-                        json!({"type":"command.output.ack","operationId":"cmd","generation":1,
-                            "attempt":1,"sequence":metadata.sequence,
-                            "offset":metadata.offset.unwrap_or(0) + body.len() as u64}),
-                    );
-                }
-            }
-            Message::Text(text) => {
-                let message = parse_daemon_control(&text).unwrap();
-                if let DaemonControlMessage::Heartbeat { id, .. } = &message {
-                    pong(&mut wire, id);
-                }
-                if let DaemonControlMessage::OperationResult {
-                    operation_id,
-                    state,
-                    result,
-                    ..
-                } = message
-                    && operation_id == "cmd"
-                {
-                    break (state, result);
-                }
-            }
-            _ => {}
-        }
-    };
-    assert_eq!(result.0, OperationState::Succeeded);
-    let total = result
-        .1
-        .as_ref()
-        .and_then(|r| r["outputBytes"].as_u64())
-        .unwrap();
-    assert!(total > 0);
     let mut covered = 0;
-    for (offset, len) in &bytes {
-        assert!(*offset <= covered, "no gap at {offset}");
-        covered = covered.max(offset + len);
+    for (offset, len) in &seen.output["cmd"] {
+        assert_eq!(*offset, covered, "replayed ranges must be contiguous");
+        covered += *len as u64;
     }
     assert_eq!(covered, total, "every output byte reached the new session");
     finish(daemon, shutdown);
@@ -2767,8 +2950,16 @@ mod carry {
         let mut census = false;
         let mut complete = false;
         loop {
-            let Message::Text(text) = wire.read().expect("frame") else {
-                continue;
+            let text = match wire.read().expect("frame") {
+                Message::Text(text) => text,
+                Message::Binary(bytes) => {
+                    wire.send(crate::sandbox_relay::test_support::command_output_ack(
+                        &bytes,
+                    ))
+                    .unwrap();
+                    continue;
+                }
+                _ => continue,
             };
             match parse_daemon_control(&text).expect("control") {
                 DaemonControlMessage::OperationAdopt {
@@ -2784,6 +2975,17 @@ mod carry {
                         "generation":generation,"attempt":attempt,"adopted":true}),
                     );
                 }
+                DaemonControlMessage::OperationReceipt {
+                    operation_id,
+                    generation,
+                    attempt,
+                    output_cursor: Some(true),
+                    ..
+                } => send(
+                    wire,
+                    json!({"type":"receipt.ack","operationId":operation_id,
+                    "outputCursor":[generation,attempt,[0,0]]}),
+                ),
                 DaemonControlMessage::OperationReceipt {
                     operation_id,
                     state,
@@ -2832,8 +3034,16 @@ mod carry {
     /// the transport at the first census page (before registration completes).
     fn adopt_then_drop_at_census(mut wire: Wire) {
         loop {
-            let Message::Text(text) = wire.read().expect("frame") else {
-                continue;
+            let text = match wire.read().expect("frame") {
+                Message::Text(text) => text,
+                Message::Binary(bytes) => {
+                    wire.send(crate::sandbox_relay::test_support::command_output_ack(
+                        &bytes,
+                    ))
+                    .unwrap();
+                    continue;
+                }
+                _ => continue,
             };
             match parse_daemon_control(&text).expect("control") {
                 DaemonControlMessage::OperationAdopt {
@@ -2845,6 +3055,17 @@ mod carry {
                     &mut wire,
                     json!({"type":"operation.adopt.result","operationId":operation_id,
                     "generation":generation,"attempt":attempt,"adopted":true}),
+                ),
+                DaemonControlMessage::OperationReceipt {
+                    operation_id,
+                    generation,
+                    attempt,
+                    output_cursor: Some(true),
+                    ..
+                } => send(
+                    &mut wire,
+                    json!({"type":"receipt.ack","operationId":operation_id,
+                    "outputCursor":[generation,attempt,[0,0]]}),
                 ),
                 DaemonControlMessage::OperationReceipt { operation_id, .. } => send(
                     &mut wire,
@@ -3074,22 +3295,13 @@ mod carry {
         let mut redispatch = command("cmd2");
         redispatch["attempt"] = json!(2);
         send(&mut wire, redispatch);
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let (attempt, state) = loop {
-            assert!(Instant::now() < deadline, "no result for attempt 2");
-            let Message::Text(text) = wire.read().expect("frame") else {
-                continue;
-            };
-            match parse_daemon_control(&text).expect("control") {
-                DaemonControlMessage::Heartbeat { id, .. } => pong(&mut wire, &id),
-                DaemonControlMessage::OperationResult {
-                    operation_id,
-                    attempt,
-                    state,
-                    ..
-                } if operation_id == "cmd2" => break (attempt, state),
-                _ => {}
-            }
+        let settled = until(&mut wire, |message| {
+            matches!(message, DaemonControlMessage::OperationReceipt {
+                operation_id, output_cursor: None, ..
+            } if operation_id == "cmd2")
+        });
+        let DaemonControlMessage::OperationReceipt { attempt, state, .. } = settled else {
+            unreachable!();
         };
         assert_eq!(
             (attempt, state),
@@ -3558,7 +3770,7 @@ fn a_command_finishing_during_the_quiesce_drain_delivers_its_output_and_result_f
     // 250 ms polls): the completion waits behind its output drain.
     let ack_after = dispatched + Duration::from_millis(2200);
     let mut bytes = std::collections::BTreeMap::new();
-    let (state, result) = loop {
+    let message = loop {
         let frame = wire
             .read()
             .expect("the daemon stays until the result is published");
@@ -3577,23 +3789,41 @@ fn a_command_finishing_during_the_quiesce_drain_delivers_its_output_and_result_f
                     }
                 }
             }
-            Message::Text(text) => match parse_daemon_control(&text).unwrap() {
-                DaemonControlMessage::Heartbeat { id, .. } => pong(&mut wire, &id),
-                DaemonControlMessage::HostQuiesce(quiesce) => send(
-                    &mut wire,
-                    json!({"type":"host.quiesce.ack","sequence":quiesce.sequence}),
-                ),
-                DaemonControlMessage::OperationResult {
-                    operation_id,
-                    state,
-                    result,
-                    ..
-                } if operation_id == "cmd" => break (state, result),
-                _ => {}
-            },
+            Message::Text(text) => {
+                let message = parse_daemon_control(&text).unwrap();
+                match &message {
+                    DaemonControlMessage::Heartbeat { id, .. } => pong(&mut wire, id),
+                    DaemonControlMessage::HostQuiesce(quiesce) => send(
+                        &mut wire,
+                        json!({"type":"host.quiesce.ack","sequence":quiesce.sequence}),
+                    ),
+                    DaemonControlMessage::OperationReceipt {
+                        operation_id,
+                        output_cursor: None,
+                        ..
+                    } if operation_id == "cmd" => break message,
+                    _ => {}
+                }
+            }
             Message::Close(_) => panic!("the daemon closed before publishing the result"),
             _ => {}
         }
+    };
+    let DaemonControlMessage::OperationReceipt {
+        sandbox_owner_id,
+        operation_id,
+        sandbox_id,
+        generation,
+        attempt,
+        body_hash,
+        idempotency_key,
+        kind,
+        state,
+        result,
+        ..
+    } = message
+    else {
+        unreachable!()
     };
     assert_eq!(state, OperationState::Succeeded);
     let total = result
@@ -3607,23 +3837,6 @@ fn a_command_finishing_during_the_quiesce_drain_delivers_its_output_and_result_f
         covered = covered.max(offset + len);
     }
     assert_eq!(covered, total, "every output byte was delivered");
-    let DaemonControlMessage::OperationReceipt {
-        sandbox_owner_id,
-        operation_id,
-        sandbox_id,
-        generation,
-        attempt,
-        body_hash,
-        idempotency_key,
-        kind,
-        ..
-    } = until(
-        &mut wire,
-        |m| matches!(m, DaemonControlMessage::OperationReceipt { operation_id, .. } if operation_id == "cmd"),
-    )
-    else {
-        unreachable!()
-    };
     // Published but unconfirmed: the daemon keeps the session (well past a
     // settle and a poll) until the server confirms the result.
     let held = Instant::now() + Duration::from_millis(1500);
@@ -3731,7 +3944,8 @@ fn finished_before_shutdown() -> (
             }
             Ok(Message::Text(text)) => match parse_daemon_control(&text).unwrap() {
                 DaemonControlMessage::Heartbeat { id, .. } => pong(&mut wire, &id),
-                DaemonControlMessage::OperationResult { operation_id, .. } => {
+                DaemonControlMessage::OperationReceipt { operation_id, .. }
+                | DaemonControlMessage::OperationResult { operation_id, .. } => {
                     panic!("{operation_id} published behind unacknowledged output")
                 }
                 _ => {}
@@ -3792,12 +4006,6 @@ fn a_command_finished_just_before_shutdown_delivers_its_output_and_result_first(
             }
             Ok(Message::Text(text)) => match parse_daemon_control(&text).unwrap() {
                 DaemonControlMessage::Heartbeat { id, .. } => pong(&mut wire, &id),
-                DaemonControlMessage::OperationResult {
-                    operation_id,
-                    state,
-                    result: payload,
-                    ..
-                } if operation_id == "cmd" => result = Some((state, payload)),
                 DaemonControlMessage::OperationReceipt {
                     sandbox_owner_id,
                     operation_id,
@@ -3807,9 +4015,12 @@ fn a_command_finished_just_before_shutdown_delivers_its_output_and_result_first(
                     body_hash,
                     idempotency_key,
                     kind,
+                    state,
+                    result: payload,
+                    output_cursor: None,
                     ..
                 } if operation_id == "cmd" => {
-                    assert!(result.is_some(), "the result precedes its receipt");
+                    result = Some((state, payload));
                     send(
                         &mut wire,
                         json!({"sandboxOwnerId":sandbox_owner_id, "type":"receipt.confirmed",
@@ -5149,7 +5360,11 @@ fn full_control_queue_refuses_one_command_and_keeps_session_and_other_commands_a
                 assert_eq!(bytes.as_ref(), b"alive");
                 got_pong = true;
             }
-            Message::Binary(_) => {}
+            Message::Binary(bytes) => wire
+                .send(crate::sandbox_relay::test_support::command_output_ack(
+                    &bytes,
+                ))
+                .unwrap(),
             Message::Text(text) => match parse_daemon_control(&text).unwrap() {
                 DaemonControlMessage::Heartbeat { id, .. } => pong(&mut wire, &id),
                 DaemonControlMessage::OperationResult {
@@ -5176,27 +5391,17 @@ fn full_control_queue_refuses_one_command_and_keeps_session_and_other_commands_a
     release_tx.send(()).unwrap();
     let mut healthy_done = false;
     let mut blocker_done = false;
-    while !healthy_done || !blocker_done {
-        let frame = wire.read().expect("completion on same session");
-        let Message::Text(text) = frame else { continue };
-        match parse_daemon_control(&text).unwrap() {
-            DaemonControlMessage::Heartbeat { id, .. } => pong(&mut wire, &id),
-            DaemonControlMessage::OperationResult {
-                operation_id,
-                state,
-                ..
-            } => {
-                if operation_id == "cmd-healthy" {
-                    assert_eq!(state, OperationState::Succeeded);
-                    healthy_done = true;
-                } else if operation_id == "cmd-blocker" {
-                    assert_eq!(state, OperationState::Succeeded);
-                    blocker_done = true;
-                }
-            }
-            _ => {}
+    until(&mut wire, |message| {
+        if let Some(state) = result_of(message, "cmd-healthy") {
+            assert_eq!(state, OperationState::Succeeded);
+            healthy_done = true;
         }
-    }
+        if let Some(state) = result_of(message, "cmd-blocker") {
+            assert_eq!(state, OperationState::Succeeded);
+            blocker_done = true;
+        }
+        healthy_done && blocker_done
+    });
 
     // No reconnect happened on the listener.
     listener.set_nonblocking(true).unwrap();

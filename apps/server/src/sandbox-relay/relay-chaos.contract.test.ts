@@ -136,7 +136,11 @@ import {
   type RelayChaosSubset,
   relayChaosCells,
 } from "./relay-chaos-matrix.js";
-import { RelayFaultProxy, type RelayFrameMatch } from "./relay-fault-proxy-harness.js";
+import {
+  RelayFaultProxy,
+  type RelayFrameMatch,
+  type RelayProxyFrame,
+} from "./relay-fault-proxy-harness.js";
 import { SandboxRelaySessionManager, type SandboxRelaySocket } from "./session-manager.js";
 
 const db = vi.mocked(prisma, true);
@@ -832,10 +836,18 @@ cell("C6", async (c) => {
   ]);
 });
 
+function commandReceipt(operationId: string) {
+  return (frame: RelayProxyFrame) =>
+    frame.dir === "n2s" &&
+    frame.type === "operation.receipt" &&
+    frame.json?.operationId === operationId &&
+    frame.json?.outputCursor !== true;
+}
+
 cell("C7", async (c) => {
   await setup();
   await armed("op-1");
-  const lost = proxy!.holdThenReset({ dir: "n2s", type: "operation.result", operationId: "op-1" });
+  const lost = proxy!.holdThenReset(commandReceipt("op-1"));
   const before = epoch();
   await release("op-1");
   const result = await within(lost, "the live result was held", STEP_TIMEOUT_MS);
@@ -858,7 +870,7 @@ cell("C7", async (c) => {
  * replays the receipt again on the next one; it never loops within one.
  */
 function expectReplaysOncePerSession(operationId: string, fromSeq: number, least: number) {
-  const replays = framesOf({ dir: "n2s", type: "operation.receipt", operationId }, fromSeq);
+  const replays = framesOf(commandReceipt(operationId), fromSeq + 1);
   expect(replays.length).toBeGreaterThanOrEqual(least);
   expect(new Set(replays.map((frame) => frame.linkId)).size).toBe(replays.length);
 }
@@ -873,10 +885,7 @@ const confirmationOf =
 cell("C8", async (c) => {
   await setup();
   await armed("op-1");
-  const lost = proxy!.dropReplyThenReset(
-    { dir: "n2s", type: "operation.result", operationId: "op-1" },
-    confirmationOf("op-1"),
-  );
+  const lost = proxy!.dropReplyThenReset(commandReceipt("op-1"), confirmationOf("op-1"));
   const before = epoch();
   await release("op-1");
   const { dropped } = await within(lost, "the result's confirmation was dropped", STEP_TIMEOUT_MS);
@@ -922,15 +931,15 @@ cell("C10", async (c) => {
   await setup();
   expect(op("op-1").resultVersion).toBe(1);
   await armed("op-1");
-  // (1) The live result is lost: the attempt is settled by its receipt.
-  const lostResult = proxy!.holdThenReset({
-    dir: "n2s",
-    type: "operation.result",
-    operationId: "op-1",
-  });
-  // (2) The replayed receipt's confirmation is lost too.
+  // (1) The live receipt is lost before the server can settle the attempt.
+  const liveLink = proxy!.accepted;
+  const isFinalReceipt = commandReceipt("op-1");
+  const lostResult = proxy!.holdThenReset(
+    (frame) => frame.linkId === liveLink && isFinalReceipt(frame),
+  );
+  // (2) The next link's replay commits, but its confirmation is lost.
   const lostConfirmation = proxy!.dropReplyThenReset(
-    { dir: "n2s", type: "operation.receipt", operationId: "op-1" },
+    (frame) => frame.linkId !== liveLink && isFinalReceipt(frame),
     confirmationOf("op-1"),
   );
   let before = epoch();

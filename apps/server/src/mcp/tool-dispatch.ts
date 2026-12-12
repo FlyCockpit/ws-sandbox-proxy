@@ -291,7 +291,7 @@ export async function dispatchMcpTool(
         pages.push(page);
         bytes += Buffer.byteLength(JSON.stringify(page));
         cursor = page.nextCursor ?? undefined;
-        if (page.complete) {
+        if (page.complete && !page.hasMore) {
           const result = await getOperationResult(p, { operationId: receipt.operationId });
           return { ...receipt, output: pages, result, complete: true };
         }

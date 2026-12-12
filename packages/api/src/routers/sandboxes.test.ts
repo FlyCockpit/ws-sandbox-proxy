@@ -982,6 +982,7 @@ describe("sandboxesRouter", () => {
   });
 
   it("getCommandOutput reads one owner-scoped snapshot page and validates its input", async () => {
+    db.$queryRaw.mockResolvedValue([{ now: new Date() }]);
     db.$transaction.mockImplementation(async (fn: (tx: typeof db) => Promise<unknown>) => fn(db));
     db.sandboxOperation.findFirst.mockResolvedValue(null);
     await expect(client("user-b").getCommandOutput({ operationId: "op-1" })).rejects.toSatisfy(

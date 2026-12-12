@@ -5,12 +5,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use tungstenite::Bytes;
 pub const WINDOW: usize = sandbox_protocol::SANDBOX_STREAM_WINDOW_CHUNKS;
-/// A finished command's completion seals its output on the server, so it
-/// waits while retained output is still draining. It gives up only after this
-/// long without ACK progress (several capped resends: see [`ResendTimer`]).
 pub const DRAIN_IDLE: Duration = Duration::from_secs(5);
-/// Absolute bound on holding a completion for its output. Retained output is
-/// at most `OUTPUT_HEAD + OUTPUT_TAIL` (1 MiB): this admits ~35 KiB/s.
 pub const DRAIN_MAX: Duration = Duration::from_secs(30);
 
 /// Window retransmission timer. A whole-window resend after silence starts at
@@ -75,6 +70,8 @@ pub struct OutputWindow {
     frames: VecDeque<Frame>,
     sequence: u64,
     offset: u64,
+    committed: u64,
+    refused: bool,
     last_send: Option<Instant>,
     resend: ResendTimer,
     /// Last ACK that retired frames.
@@ -90,6 +87,8 @@ impl OutputWindow {
             frames: VecDeque::new(),
             sequence: 0,
             offset: 0,
+            committed: 0,
+            refused: false,
             last_send: None,
             resend: ResendTimer::default(),
             progressed: None,
@@ -100,7 +99,7 @@ impl OutputWindow {
     pub fn set_chunk_bytes(&mut self, bytes: usize) {
         self.chunk_bytes = bytes;
     }
-    pub fn ack(&mut self, sequence: u64, offset: u64, now: Instant) {
+    pub fn ack(&mut self, sequence: u64, offset: u64, now: Instant) -> bool {
         if let Some(index) = self.frames.iter().position(|f| {
             f.metadata.sequence == sequence
                 && f.metadata
@@ -108,20 +107,45 @@ impl OutputWindow {
                     .is_some_and(|start| start.checked_add(f.body_len as u64) == Some(offset))
         }) {
             self.frames.drain(..=index);
+            self.committed = offset;
+            self.output.discard_through(offset);
             self.resend.progressed();
             self.progressed = Some(now);
+            return true;
         }
+        false
     }
-    pub fn drained(&self) -> bool {
-        self.frames.is_empty() && self.output.retained() == 0
+    pub(super) fn resume(&mut self, cursor: Option<(u64, u64)>) -> anyhow::Result<()> {
+        self.frames.clear();
+        self.last_send = None;
+        self.resend.progressed();
+        self.progressed = None;
+        self.refused = cursor.is_none();
+        if let Some((sequence, offset)) = cursor {
+            anyhow::ensure!(
+                offset <= self.output.total(),
+                "invalid committed output cursor"
+            );
+            self.sequence = sequence;
+            self.offset = offset;
+            self.committed = offset;
+            self.output.discard_through(offset);
+        }
+        Ok(())
     }
-    /// Whether the completion observed `since` (held at most `until`) may
-    /// publish `now`: the output drained, ACKs stopped advancing for
-    /// [`DRAIN_IDLE`], or the absolute bound passed. Anything still retained
-    /// then becomes a gap, exactly as an unacknowledged drain always did.
-    pub fn drain_settled(&self, since: Instant, until: Instant, now: Instant) -> bool {
+
+    pub(super) fn sent(&self) -> bool {
+        self.sequence > 0
+    }
+
+    pub(super) fn ready(&self) -> bool {
+        self.refused || self.output.closed_total() == Some(self.committed)
+    }
+
+    pub(super) fn stalled(&self, since: Instant, now: Instant) -> bool {
         let progress = self.progressed.map_or(since, |at| at.max(since));
-        self.drained() || now >= until || now.saturating_duration_since(progress) >= DRAIN_IDLE
+        now.saturating_duration_since(since) >= DRAIN_MAX
+            || now.saturating_duration_since(progress) >= DRAIN_IDLE
     }
     pub fn poll(
         &mut self,
@@ -130,6 +154,9 @@ impl OutputWindow {
         attempt: u64,
         now: Instant,
     ) -> anyhow::Result<Vec<Frame>> {
+        if self.refused {
+            return Ok(Vec::new());
+        }
         if !self.frames.is_empty()
             && self
                 .last_send
@@ -141,7 +168,7 @@ impl OutputWindow {
         }
         let mut ready = Vec::new();
         while self.frames.len() < WINDOW {
-            let Some(chunk) = self.output.pop_max(self.chunk_bytes) else {
+            let Some(chunk) = self.output.read_at(self.offset, self.chunk_bytes) else {
                 break;
             };
             let metadata = StreamBinaryMetadata {
@@ -162,9 +189,6 @@ impl OutputWindow {
                 }),
                 final_chunk: None,
             };
-            // Encode before advancing the cursor so a failure leaves the
-            // sequence/offset state consistent. The popped chunk is lost only
-            // together with the session: the caller treats this error as fatal.
             let frame = Frame::encode(metadata, &chunk.bytes)?;
             self.offset = chunk.offset + chunk.bytes.len() as u64;
             self.sequence += 1;
@@ -185,7 +209,7 @@ mod tests {
         let output = CommandOutput::default();
         let mut window = OutputWindow::new(output.clone());
         assert!(window.poll("op", 1, 1, Instant::now()).unwrap().is_empty());
-        assert!(window.drained());
+        assert_eq!(window.committed, 0);
         output.push(CommandStream::Stdout, &[0xe2, 0x82]);
         output.push(CommandStream::Stderr, b"err");
         output.push(CommandStream::Stdout, &[0xac]);
@@ -201,8 +225,10 @@ mod tests {
             frames[1].metadata.flags.as_ref().unwrap().stderr,
             Some(true)
         );
+        window.output.close();
+        assert!(!window.ready());
         window.ack(2, 6, Instant::now());
-        assert!(window.drained());
+        assert!(window.ready());
     }
     #[test]
     fn lost_duplicate_future_and_out_of_order_acks_never_expand_window() {
@@ -310,34 +336,30 @@ mod tests {
     }
 
     #[test]
-    fn drain_settles_on_drain_ack_idleness_or_the_absolute_bound() {
+    fn resume_reads_appended_bytes_and_restart_sends_gap_only() {
         let output = CommandOutput::default();
-        output.push(CommandStream::Stdout, &[b'x'; 100_000]);
-        let mut window = OutputWindow::new(output);
-        let since = Instant::now();
-        let until = since + DRAIN_MAX;
-        window.poll("op", 1, 1, since).unwrap();
-        let s = Duration::from_secs;
-        // The old fixed 1 s grace no longer releases an advancing drain.
-        assert!(!window.drain_settled(since, until, since + s(1)));
-        // Silence for DRAIN_IDLE since the completion settles it.
-        assert!(window.drain_settled(since, until, since + DRAIN_IDLE));
-        // Each ACK that retires frames restarts the idle clock.
-        let mut now = since;
-        for _ in 0..WINDOW {
-            now += s(4);
-            let frame = window.frames.front().unwrap().metadata.clone();
-            window.ack(frame.sequence, frame.offset.unwrap() + 8192, now);
-            assert!(!window.drain_settled(since, until, now + s(4)));
-        }
-        assert!(window.drain_settled(since, until, now + DRAIN_IDLE));
-        // A steady drain still ends at the absolute bound.
+        output.push(CommandStream::Stdout, b"first");
+        let mut window = OutputWindow::new(output.clone());
+        let now = Instant::now();
         window.poll("op", 1, 1, now).unwrap();
-        window.ack(WINDOW as u64, (WINDOW as u64 + 1) * 8192, until - s(1));
-        assert!(!window.drain_settled(since, until, until - s(1)));
-        assert!(window.drain_settled(since, until, until));
-        // A drained window settles at once.
-        let empty = OutputWindow::new(CommandOutput::default());
-        assert!(empty.drain_settled(since, until, since));
+        window.resume(Some((1, 5))).unwrap();
+        output.push(CommandStream::Stderr, b"next");
+        output.close();
+        let frame = window.poll("op", 1, 1, now).unwrap().remove(0);
+        assert_eq!(frame.body(), b"next");
+        assert!(window.stalled(now, now + DRAIN_MAX));
+        assert!(!window.ready());
+        window.ack(1, 9, now);
+        assert!(window.ready());
+
+        let mut lost = OutputWindow::new(CommandOutput::lost(9));
+        lost.resume(Some((1, 5))).unwrap();
+        let gap = lost.poll("op", 1, 1, now).unwrap().remove(0);
+        assert_eq!(gap.metadata.gap_start, Some(5));
+        assert_eq!(gap.metadata.offset, Some(9));
+        assert_eq!(gap.body_len(), 0);
+        assert!(!lost.ready());
+        lost.ack(1, 9, now);
+        assert!(lost.ready());
     }
 }

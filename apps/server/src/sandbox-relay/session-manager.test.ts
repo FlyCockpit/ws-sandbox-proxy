@@ -3749,6 +3749,115 @@ describe("D3b command-output throughput", () => {
     store.operations.get("op-1")!.kind = "RUN_COMMAND";
   });
 
+  const cursorQuery = JSON.stringify({
+    type: "operation.receipt",
+    operationId: "op-1",
+    sandboxOwnerId: "user-1",
+    sandboxId: "sbx-1",
+    generation: 1,
+    attempt: 1,
+    bodyHash: "a".repeat(64),
+    idempotencyKey: "key",
+    kind: "command.run",
+    state: "unknown_outcome",
+    result: null,
+    error: null,
+    outputCursor: true,
+  });
+
+  it("rejects a stale cursor ticket without acknowledging or issuing a protocol verdict", async () => {
+    const host = await registered();
+    host.sends = [];
+    const held = holdFirstTransaction();
+    manager.handleTextFrame(host, cursorQuery);
+    await held.entered;
+    await withAuthorityChange({ ownerId: "user-1", credentialId: "token-1" }, async () => {});
+    held.resume();
+    await manager.drain(host);
+    expect(host.closes).toEqual([{ code: 1011, reason: "internal_error" }]);
+    expect(host.sends.map((text) => JSON.parse(text).type)).not.toContain("receipt.ack");
+    expect(host.sends.map((text) => JSON.parse(text).type)).not.toContain("protocol.error");
+  });
+
+  it("detaches for a transient output commit failure without a protocol verdict", async () => {
+    const host = await registered();
+    host.sends = [];
+    db.$transaction.mockRejectedValueOnce(new Error("connection reset"));
+    manager.handleBinaryFrame(host, output(0, 0, new Uint8Array([1])));
+    await manager.drain(host);
+    expect(host.closes).toEqual([{ code: 1011, reason: "internal_error" }]);
+    expect(host.sends.map((text) => JSON.parse(text).type)).not.toContain("protocol.error");
+    expect(acks(host)).toEqual([]);
+  });
+
+  async function authorizingSocket() {
+    const host = socket();
+    manager.handleTextFrame(host, helloFrame("host-1"));
+    await manager.drain(host);
+    const key = host.sends
+      .map((frame) => JSON.parse(frame))
+      .find((frame) => frame.type === "journal.key.install");
+    manager.handleTextFrame(
+      host,
+      JSON.stringify({
+        type: "journal.key.ack",
+        keyId: key.keyId,
+        keyVersion: key.keyVersion,
+        connectionEpoch: key.connectionEpoch,
+      }),
+    );
+    await manager.drain(host);
+    Object.assign(store.operations.get("op-1")!, {
+      idempotencyKey: "key",
+      requestBodyHash: "a".repeat(64),
+      dispatchedConnectionEpoch: store.hosts.get("host-1")!.connectionEpoch,
+    });
+    host.sends = [];
+    return host;
+  }
+
+  it("cannot append through an old replay grant after the socket revalidates", async () => {
+    const host = await authorizingSocket();
+    manager.handleTextFrame(host, cursorQuery);
+    await manager.drain(host);
+    expect(host.sends.map((text) => JSON.parse(text))).toContainEqual({
+      type: "receipt.ack",
+      operationId: "op-1",
+      outputCursor: [1, 1, [0, 0]],
+    });
+    await withAuthorityChange({ ownerId: "user-1", credentialId: "token-1" }, async () => {});
+    manager.handleBinaryFrame(host, output(0, 0, new Uint8Array([1])));
+    manager.handleBinaryFrame(host, output(1, 1, new Uint8Array([2])));
+    await manager.drain(host);
+    expect(host.closes).toEqual([{ code: 1011, reason: "internal_error" }]);
+    expect(acks(host)).toEqual([]);
+    expect(store.outputs.has("op-1")).toBe(false);
+  });
+
+  it("detaches when adoption persistence fails without issuing a refusal", async () => {
+    const host = await authorizingSocket();
+    db.$transaction.mockRejectedValueOnce(new Error("connection reset"));
+    manager.handleTextFrame(
+      host,
+      JSON.stringify({
+        type: "operation.adopt",
+        operationId: "op-1",
+        sandboxOwnerId: "user-1",
+        sandboxId: "sbx-1",
+        generation: 1,
+        attempt: 1,
+        bodyHash: "a".repeat(64),
+        idempotencyKey: "key",
+        kind: "command.run",
+        phase: "effect",
+        stdinNextSequence: null,
+      }),
+    );
+    await manager.drain(host);
+    expect(host.closes).toEqual([{ code: 1011, reason: "internal_error" }]);
+    expect(host.sends).toEqual([]);
+  });
+
   it("admits queued chunks in one fenced transaction after one revalidation and ACKs each", async () => {
     const host = await registered();
     host.sends = [];
@@ -5630,7 +5739,7 @@ describe("frame persistence containment", () => {
           }),
         );
         await manager.drain(host);
-        expect(host.closes).toEqual([{ code: 1002, reason: "protocol_error" }]);
+        expect(host.closes).toEqual([{ code: 1011, reason: "internal_error" }]);
         expect(manager.isHostConnected("host-1")).toBe(false);
         expect(store.operations.get("op-1")!.state).toBe("RUNNING");
         expect(
@@ -5643,7 +5752,7 @@ describe("frame persistence containment", () => {
       }
     }
 
-    // 2. Reconciliation operation.receipt persistence failure fails closed without
+    // 2. Reconciliation operation.receipt persistence failure detaches without
     // sending receipt.ack so finishHostReconciliation cannot prematurely settle UNKNOWN.
     {
       const epoch = store.hosts.get("host-1")!.connectionEpoch;
@@ -5682,7 +5791,7 @@ describe("frame persistence containment", () => {
           }),
         );
         await manager.drain(reconnecting);
-        expect(reconnecting.closes).toEqual([{ code: 1002, reason: "protocol_error" }]);
+        expect(reconnecting.closes).toEqual([{ code: 1011, reason: "internal_error" }]);
         expect(
           reconnecting.sends
             .map((s) => JSON.parse(s))

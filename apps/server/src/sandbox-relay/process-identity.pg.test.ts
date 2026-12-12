@@ -269,7 +269,12 @@ it("result is unacknowledgeable before DB commit and a failed commit leaves no i
   let ack = false;
   const writing = db
     .run("result", () =>
-      applyOperationResult({ ...f.input, state: "succeeded", result: command(f) }),
+      applyOperationResult({
+        ...f.input,
+        state: "succeeded",
+        result: command(f),
+        receipt: exact(f, "command.run"),
+      }),
     )
     .then((v) => {
       ack = v.written;

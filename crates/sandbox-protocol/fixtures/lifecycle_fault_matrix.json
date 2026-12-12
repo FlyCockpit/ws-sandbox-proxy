@@ -78,10 +78,10 @@
         },
         "command.run": {
           "receipt": {
-            "state": "unknown_outcome",
-            "errorCode": "unknown_outcome"
+            "state": "failed",
+            "errorCode": "host_effect_not_issued"
           },
-          "operation": "unknown_outcome",
+          "operation": "failed",
           "effects": 0
         }
       }

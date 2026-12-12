@@ -778,6 +778,10 @@ fn run_exec(client: &Client, id: &str, args: &ExecArgs) -> Result<()> {
         &interrupted,
         true,
     )?;
+    if end.truncated && !args.json {
+        output::diagnostic("wssp: some command output was lost or exceeded retention limits")
+            .map_err(super::output_closed)?;
+    }
     // The guest's exit code counts only for a command that ran to its end:
     // a FAILED, CANCELLED or unknown operation is wssp-side (125), whatever
     // exit code the page carries.
@@ -798,12 +802,6 @@ fn run_exec(client: &Client, id: &str, args: &ExecArgs) -> Result<()> {
         );
     };
     let truncated = end.truncated || collected.truncated();
-    if end.truncated && !args.json {
-        output::diagnostic(
-            "wssp: the output was truncated: the server keeps the first 256 KiB and the last 768 KiB",
-        )
-        .map_err(super::output_closed)?;
-    }
     if args.json {
         output::json(&ExecResult {
             operation_id: receipt.operation_id.clone(),
@@ -864,9 +862,7 @@ pub fn logs(args: &LogsArgs) -> Result<()> {
         .map_err(super::output_closed);
     }
     if end.truncated {
-        output::diagnostic(
-            "wssp: the output was truncated: the server keeps the first 256 KiB and the last 768 KiB",
-        )?;
+        output::diagnostic("wssp: some command output was lost or exceeded retention limits")?;
     }
     output::diagnostic(logs_status_line(&end))
 }

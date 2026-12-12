@@ -14,7 +14,6 @@ import {
   withoutCredentialReceipts,
 } from "@wssp/api/credentials/relay";
 import {
-  appendCommandOutput,
   appendCommandOutputBatch,
   isCommandOutputExpired,
   sealCommandOutput,
@@ -296,6 +295,7 @@ async function acquireInboundFence(
       idempotencyKey: true,
       dispatchedConnectionEpoch: true,
       completedAt: true,
+      outputLostAttempt: true,
       errorCode: true,
       leaseRevisionAccepted: true,
       leaseExpiresAtAccepted: true,
@@ -348,6 +348,15 @@ async function prelockOperationOutbox(
     ORDER BY id FOR UPDATE`;
 }
 
+/** Serialize with output expiry after the operation and outbox locks. */
+async function outputOpen(
+  tx: Prisma.TransactionClient,
+  op: { id: string; completedAt: Date | null },
+) {
+  await tx.$queryRaw`SELECT id FROM sandbox_command_stream WHERE id = ${op.id} FOR UPDATE`;
+  return !isCommandOutputExpired(op.completedAt, await hostDatabaseNow(tx));
+}
+
 /** Admit bytes while all three rows are fenced; they are visible and ACKed only
  * after commit. Command output is durable (C26); file bytes are captured into
  * the C27 transfer store (persistent metadata, shared reservation and expiry). */
@@ -364,31 +373,21 @@ export async function acceptFencedBinaryChunk(input: {
   /** Output chunk ceiling negotiated on the sending connection (D3b). */
   outputChunkBytes?: number;
 }): Promise<boolean> {
+  if (input.output)
+    return acceptFencedOutputBatch({
+      ...input,
+      frames: [{ metadata: input.output, body: input.body }],
+      current: () => true,
+    });
   const publish = await relayTransaction(async (tx) => {
-    const operation = await acquireInboundFence(tx, input, input.output !== undefined);
-    requireRelayFence(operation.kind === (input.output ? "RUN_COMMAND" : "GET_FILE"));
-    // A long-lived interim UNKNOWN cannot resurrect output past its retention.
-    requireRelayFence(!input.output || !isCommandOutputExpired(operation.completedAt, new Date()));
+    const operation = await acquireInboundFence(tx, input);
+    requireRelayFence(operation.kind === "GET_FILE");
     await casInboundOperation(
       tx,
       { ...input, sandboxId: operation.sandboxId },
-      {
-        dispatchAttempt: input.attempt,
-      },
-      input.output !== undefined,
+      { dispatchAttempt: input.attempt },
     );
     await prelockOperationOutbox(tx, workloadOwner(input), operation.sandboxId, input.operationId);
-    if (input.output) {
-      // O is locked above; a sealed watermark (final result, including a final
-      // UNKNOWN) is a fence rejection, so committed output never reopens.
-      await appendCommandOutput(tx, {
-        ...commandOutputChunk(input.output, input.body, input.outputChunkBytes),
-        operationId: input.operationId,
-        attempt: input.attempt,
-      });
-      requireRelayFence(input.sender.isCurrent?.() !== false);
-      return async () => undefined;
-    }
     let staged: (() => Promise<void>) | null;
     try {
       staged = await relayCaptures().admitCapture(
@@ -463,6 +462,27 @@ export async function acceptFencedBinaryChunk(input: {
   return true;
 }
 
+/** Read the exact, committed output cursor without adopting the effect. */
+export async function recoverCommandOutput(
+  input: FencedRelayInput,
+): Promise<[number, number] | null> {
+  return relayTransaction(async (tx): Promise<[number, number]> => {
+    requireRelayFence(input.receipt?.kind === "command.run");
+    const op = await acquireInboundFence(tx, input, true);
+    await prelockOperationOutbox(tx, workloadOwner(input), op.sandboxId, op.id);
+    requireRelayFence(op.outputLostAttempt !== input.attempt && (await outputOpen(tx, op)));
+    const header = await tx.sandboxCommandOutput.findUnique({
+      where: { id: op.id },
+      select: { attempt: true, totalBytes: true, receivedEnd: true, nextSequence: true },
+    });
+    requireRelayFence(!header || header.attempt <= input.attempt);
+    const exact = header?.attempt === input.attempt ? header : null;
+    requireRelayFence(exact?.totalBytes == null);
+    requireRelayFence(input.sender.isCurrent?.() !== false);
+    return [exact?.nextSequence ?? 0, Number(exact?.receivedEnd ?? 0)];
+  }, null);
+}
+
 /** One command-output frame of a relay batch (D3b). */
 export type FencedOutputFrame = { metadata: StreamBinaryMetadata; body: Uint8Array };
 
@@ -486,6 +506,7 @@ export async function acceptFencedOutputBatch(input: {
   frames: readonly FencedOutputFrame[];
   outputChunkBytes?: number;
   current: () => boolean;
+  recovery?: FencedRelayInput;
 }): Promise<boolean> {
   const { sender, operationId, generation, attempt, frames } = input;
   if (
@@ -499,32 +520,41 @@ export async function acceptFencedOutputBatch(input: {
   )
     return false;
   // `bindInboundWorkload` records the workload owner on this object.
-  const fenced: Omit<FencedRelayInput, "sandboxId"> = {
+  const recovery = input.recovery;
+  if (
+    recovery &&
+    (recovery.receipt?.kind !== "command.run" ||
+      recovery.operationId !== operationId ||
+      recovery.generation !== generation ||
+      recovery.attempt !== attempt)
+  )
+    return false;
+  const fenced = {
+    ...recovery,
     sender,
     operationId,
     generation,
     attempt,
   };
+  const chunks = frames.map(({ metadata, body }) =>
+    commandOutputChunk(metadata, body, input.outputChunkBytes),
+  );
   const committed = await relayTransaction(async (tx) => {
     const operation = await acquireInboundFence(tx, fenced, true);
     requireRelayFence(operation.kind === "RUN_COMMAND");
-    requireRelayFence(!isCommandOutputExpired(operation.completedAt, new Date()));
-    await casInboundOperation(
-      tx,
-      { ...fenced, sandboxId: operation.sandboxId },
-      { dispatchAttempt: attempt },
-      true,
-    );
+    if (!recovery)
+      await casInboundOperation(
+        tx,
+        { ...fenced, sandboxId: operation.sandboxId },
+        { dispatchAttempt: attempt },
+        true,
+      );
     await prelockOperationOutbox(tx, workloadOwner(fenced), operation.sandboxId, operationId);
-    await appendCommandOutputBatch(
-      tx,
-      frames.map(({ metadata, body }) => ({
-        ...commandOutputChunk(metadata, body, input.outputChunkBytes),
-        operationId,
-        attempt,
-      })),
+    requireRelayFence(operation.outputLostAttempt !== attempt && (await outputOpen(tx, operation)));
+    await appendCommandOutputBatch(tx, chunks);
+    requireRelayFence(
+      sender.isCurrent?.() !== false && recovery?.sender.isCurrent?.() !== false && input.current(),
     );
-    requireRelayFence(sender.isCurrent?.() !== false && input.current());
     return true;
   }, false);
   // Committed means written: never replayed. The caller ACKs only while the
@@ -934,8 +964,18 @@ type ResultInput = FencedRelayInput & {
    * an exact receipt it could not apply, not host evidence. */
   verdict?: true;
 };
+function reportsLostOutput(input: Pick<ResultInput, "receipt" | "state" | "result">) {
+  return (
+    input.receipt?.kind === "command.run" &&
+    input.state === "unknown_outcome" &&
+    input.result?.outputLost === true &&
+    Object.keys(input.result).length === 1
+  );
+}
+
 type ResultOutcome = {
   written: boolean;
+  outputPending?: true;
   allocationUnknown?: boolean;
   /** Send `image.release` (reason `gc`) for this dropped capture's image. */
   releaseImage?: { imageOwnerId: string; fingerprint: string; claimId: string };
@@ -1215,9 +1255,10 @@ async function applyResultOnce(
             skip: credentialFree && (await freeSpecSkips(tx, input.operationId)),
           },
         });
-      const typed = isResultKind(operation.kind)
-        ? decodeTypedResult(input, operation, opState)
-        : null;
+      const typed =
+        isResultKind(operation.kind) && input.result?.outputLost !== true
+          ? decodeTypedResult(input, operation, opState)
+          : null;
       requireResultCompatible(typed !== null || input.result?.version === undefined);
       // Live finding B-5: a host replays the exact receipt of an attempt it
       // can only report as uncertain on every reconnect. Against a row that
@@ -1303,6 +1344,11 @@ async function applyResultOnce(
       if (operation.kind === "RUN_COMMAND" && input.result && typed === null) {
         requireResultCompatible(commandResultMetadataSchema.safeParse(input.result).success);
       }
+      requireResultCompatible(input.result?.outputLost !== true || reportsLostOutput(input));
+      requireResultCompatible(
+        input.result?.outputBytes === undefined ||
+          (operation.kind === "RUN_COMMAND" && !!input.receipt),
+      );
       if (operation.kind === "CREATE_SANDBOX" || operation.kind === "RECONNECT_SANDBOX") {
         const sandbox = await tx.sandbox.findFirst({
           where: {
@@ -1493,7 +1539,12 @@ async function applyResultOnce(
       // Final command results carry the host's byte total: commit the output
       // completion watermark with the terminal state (fence-rejects a total
       // below the bytes already stored). Interim UNKNOWN results carry none.
-      if (operation.kind === "RUN_COMMAND" && typeof input.result?.outputBytes === "number")
+      if (
+        operation.kind === "RUN_COMMAND" &&
+        typeof input.result?.outputBytes === "number" &&
+        operation.outputLostAttempt !== input.attempt &&
+        (await outputOpen(tx, operation))
+      )
         await sealCommandOutput(tx, {
           operationId: input.operationId,
           attempt: input.attempt,
@@ -1650,7 +1701,7 @@ async function applyResultOnce(
                   outputBytes: typed.outputBytes,
                 }
               : {}
-            : withoutCredentialReceipts(input.result)),
+            : withoutCredentialReceipts(reportsLostOutput(input) ? undefined : input.result)),
           ...(downloaded
             ? {
                 size: downloaded.size,
@@ -2045,6 +2096,11 @@ async function applyResultOnce(
     ...(releaseImage ? { releaseImage } : {}),
     ...(outcome.requeued ? { requeued: outcome.requeued } : {}),
     ...(!outcome.written && refused ? { refused } : {}),
+    ...(refused === "pending" &&
+    input.receipt?.kind === "command.run" &&
+    input.result?.outputBytes !== undefined
+      ? { outputPending: true as const }
+      : {}),
   };
 }
 
@@ -2343,6 +2399,7 @@ export async function confirmOperationReceipt(
     written: boolean;
     state: string;
     error?: ResultInput["error"];
+    result?: ResultInput["result"];
     requeued?: RequeueConfirmation;
   },
 ) {
@@ -2359,6 +2416,7 @@ export async function confirmOperationReceipt(
   // no sandbox stop is involved. Never for a template-build sandbox (D1: its
   // VM refuses process control).
   const retirable = input.receipt?.kind === "command.run" && input.state === "unknown_outcome";
+  const lostOutput = reportsLostOutput(input);
   const putReplay =
     input.receipt?.kind === "file.put" &&
     input.state === "failed" &&
@@ -2375,6 +2433,8 @@ export async function confirmOperationReceipt(
     );
     await requireRelayReceiptWorkload(tx, input.sender, input);
     const ownerId = workloadOwner(input);
+    if (lostOutput)
+      await tx.$queryRaw`SELECT id FROM sandbox_mutation_operation WHERE id = ${input.operationId} AND "userId" = ${ownerId} FOR UPDATE`;
     const putProof =
       putReplay &&
       (await tx.outboxEvent.findFirst({
@@ -2402,6 +2462,7 @@ export async function confirmOperationReceipt(
               OR: [
                 ...RECEIPT_SETTLED_WHERE,
                 ...(retirable ? [RETIRABLE_UNKNOWN_COMMAND_WHERE] : []),
+                ...(lostOutput ? [{ kind: "RUN_COMMAND" as const }] : []),
               ],
             }),
       },
@@ -2430,6 +2491,33 @@ export async function confirmOperationReceipt(
           kind === input.receipt.kind,
       );
     else requireRelayFence(operation.dispatchedConnectionEpoch === input.sender.connectionEpoch);
+    if (lostOutput) {
+      const header = await tx.sandboxCommandOutput.findUnique({
+        where: { id: input.operationId },
+        select: { attempt: true, totalBytes: true },
+      });
+      if (header?.attempt !== input.attempt || header.totalBytes === null) {
+        const closed = await tx.sandboxOperation.updateMany({
+          where: { id: input.operationId, userId: ownerId, dispatchAttempt: input.attempt },
+          data: { outputLostAttempt: input.attempt },
+        });
+        requireRelayFence(closed.count === 1);
+      }
+      requireRelayFence(input.sender.isCurrent?.() !== false);
+      // The closure above is historical evidence. A confirmation still needs
+      // the ordinary terminal or host-proof eligibility of this exact row.
+      if (
+        !(await tx.sandboxOperation.findFirst({
+          where: {
+            id: input.operationId,
+            userId: ownerId,
+            OR: [...RECEIPT_SETTLED_WHERE, RETIRABLE_UNKNOWN_COMMAND_WHERE],
+          },
+          select: { id: true },
+        }))
+      )
+        return null;
+    }
     const retireCommand = !putProof && operation.state === "UNKNOWN_OUTCOME";
     requireRelayFence(!retireCommand || (retirable && kind === "command.run"));
     // UNKNOWN host receipts are not terminal locally. Permanent server history

@@ -103,10 +103,12 @@ import {
   applyOperationResult,
   applyProcessStarted,
   confirmOperationReceipt,
+  type FencedRelayInput,
   finishHostReconciliation,
   listUnacknowledgedDispatches,
   PENDING_RECEIPT_MAX_HOLD_MS,
   type RelaySender,
+  recoverCommandOutput,
   settleUndeliveredDispatch,
   UNDELIVERED_REDISPATCH_MAX_ATTEMPT,
 } from "./operation-handlers.js";
@@ -343,6 +345,8 @@ type SessionState = {
   credentialRelay?: import("./credential-handlers.js").CredentialSessionRelay;
   admissionState: import("./inventory-reconcile.js").HostAdmissionState;
   reconciled: boolean;
+  /** One receipt-bound attempt may replay before reconciliation ends. */
+  outputRecovery?: FencedRelayInput;
   census?: InventoryCensus;
   availabilityCensus?: AvailabilityCensus;
   allocationAttestation?: AllocationAttestation;
@@ -1014,7 +1018,7 @@ export class SandboxRelaySessionManager {
     );
   }
 
-  private closeAuthorityError(session: SessionState) {
+  private closeWithInternalError(session: SessionState) {
     if (this.sessionsBySocket.get(session.socket) !== session) return;
     try {
       session.socket.close(1011, "internal_error");
@@ -1032,7 +1036,7 @@ export class SandboxRelaySessionManager {
     });
     const result = await revalidateSandboxHostIdentity(session.identity);
     if (result.status === "error") {
-      this.closeAuthorityError(session);
+      this.closeWithInternalError(session);
       return false;
     }
     if (result.status === "inactive") {
@@ -2961,11 +2965,17 @@ export class SandboxRelaySessionManager {
           if (session.adoptFrames > SANDBOX_RELAY_MAX_ADOPT_FRAMES)
             throw new Error("too many adoption frames");
           const launch = message.kind === "sandbox.create" || message.kind === "sandbox.reconnect";
-          const adopted = await adoptOperation({
-            sender,
-            ...message,
-            ...(launch ? { allocationSequence: this.nextAllocationSequence(session) } : {}),
-          });
+          const adopted = await this.containFramePersistence("operation adoption", () =>
+            adoptOperation({
+              sender,
+              ...message,
+              ...(launch ? { allocationSequence: this.nextAllocationSequence(session) } : {}),
+            }),
+          );
+          if (!adopted.ok || sender.isCurrent?.() === false) {
+            this.closeWithInternalError(session);
+            return;
+          }
           if (this.isCurrentRegistered(session, socket))
             socket.send(
               encodeServerControlMessage(
@@ -2974,7 +2984,7 @@ export class SandboxRelaySessionManager {
                   operationId: message.operationId,
                   generation: message.generation,
                   attempt: message.attempt,
-                  adopted,
+                  adopted: adopted.value,
                 },
                 session.protocolVersion,
               ),
@@ -2982,7 +2992,6 @@ export class SandboxRelaySessionManager {
           return;
         }
         case "operation.receipt": {
-          this.noteLifecycleResult(session, message.sandboxId);
           // Exact-bound receipts also resolve a live UNKNOWN after its cleanup
           // owner obtains evidence. The same owner/host/epoch/attempt/hash fences
           // apply before and after initial inventory reconciliation.
@@ -2997,11 +3006,34 @@ export class SandboxRelaySessionManager {
               kind: message.kind,
             },
           };
-          const receiptOutcome = await applyOperationResult(receiptInput);
-          const confirmed = await confirmOperationReceipt({
-            ...receiptInput,
-            ...receiptOutcome,
-          });
+          if (message.outputCursor) {
+            const replay = await this.containFramePersistence("output replay", () =>
+              recoverCommandOutput(receiptInput),
+            );
+            if (!this.isCurrentRegistered(session, socket)) return;
+            if (!replay.ok || sender.isCurrent?.() === false) {
+              this.closeWithInternalError(session);
+              return;
+            }
+            session.outputRecovery = replay.value === null ? undefined : receiptInput;
+            socket.send(
+              encodeServerControlMessage(
+                {
+                  type: "receipt.ack",
+                  operationId: message.operationId,
+                  outputCursor: [message.generation, message.attempt, replay.value],
+                },
+                session.protocolVersion,
+              ),
+            );
+            return;
+          }
+          if (session.outputRecovery?.operationId === message.operationId)
+            session.outputRecovery = undefined;
+          this.noteLifecycleResult(session, message.sandboxId);
+          const settlement = await this.settleRelayResult(session, receiptInput);
+          if (!settlement) return;
+          const { outcome: receiptOutcome, confirmed } = settlement;
           if (confirmed && this.isCurrentRegistered(session, socket))
             socket.send(encodeServerControlMessage(confirmed, session.protocolVersion));
           await this.releaseDroppedCapture(sender, receiptOutcome.releaseImage);
@@ -3095,6 +3127,7 @@ export class SandboxRelaySessionManager {
         }
         case "reconcile.complete":
           if (session.reconciled) throw new Error("duplicate reconciliation");
+          session.outputRecovery = undefined;
           // Absence is concluded only from a complete census, never inferred here.
           if (!session.census?.complete) throw new Error("reconciliation before census");
           // D11: receipts the host is still resolving are left unsettled (no
@@ -3487,8 +3520,9 @@ export class SandboxRelaySessionManager {
           // Durable terminal settlement stays fail-closed: result-only paths
           // (transfer settlement, pre-journal refusals) and post-commit
           // confirmations require reconnect reconciliation rather than silent drop.
-          const resultOutcome = await applyOperationResult(resultInput);
-          const confirmed = await confirmOperationReceipt({ ...resultInput, ...resultOutcome });
+          const settlement = await this.settleRelayResult(session, resultInput);
+          if (!settlement) return;
+          const { outcome: resultOutcome, confirmed } = settlement;
           if (confirmed && this.isCurrentRegistered(session, socket))
             socket.send(encodeServerControlMessage(confirmed, session.protocolVersion));
           await this.releaseDroppedCapture(sender, resultOutcome.releaseImage);
@@ -3627,15 +3661,13 @@ export class SandboxRelaySessionManager {
   /**
    * D3b: consecutive queued output chunks of one operation attempt. The
    * session is revalidated once; the chunks commit in one fenced transaction and
-   * are then ACKed one by one, exactly as single chunks are. Whenever the batch
-   * cannot commit whole (authority, fence, protocol or storage refusal), its
-   * chunks run one at a time instead, reproducing the per-chunk outcome.
+   * are then ACKed one by one, exactly as single chunks are.
    */
   private async acceptOutputBatch(
     socket: SandboxRelaySocket,
     items: readonly OutputWork[],
   ): Promise<void> {
-    const [first, ...rest] = items;
+    const [first] = items;
     if (!first) return;
     const session = this.sessionsBySocket.get(socket);
     if (
@@ -3644,30 +3676,52 @@ export class SandboxRelaySessionManager {
       !session.authorized() ||
       !this.requireCurrentHello(session, socket, new Date())
     ) {
-      // The first chunk was refused as the per-chunk path refuses it; every
-      // other chunk revalidates on its own.
-      for (const item of rest) await item.run();
       return;
     }
-    if (!session.reconciled) throw new Error("binary before reconciliation");
-    // `takeOutputBatch` yields one operation attempt only.
+    const recovery = session.reconciled ? undefined : session.outputRecovery;
+    if (!session.reconciled && !recovery) throw new Error("binary before reconciliation");
     const { operationId, generation, attempt } = first.output.metadata;
-    let committed = false;
-    try {
-      committed = await acceptFencedOutputBatch({
-        sender: this.senderOf(session),
-        operationId,
-        generation,
-        attempt,
-        frames: items.map((item) => item.output),
-        outputChunkBytes: session.outputChunkBytes,
-        current: () => session.authorized(),
-      });
-    } catch {
-      committed = false;
+    const sender = this.senderOf(session);
+    const current = () =>
+      sender.isCurrent?.() !== false && recovery?.sender.isCurrent?.() !== false;
+    if (recovery && !current()) {
+      this.closeWithInternalError(session);
+      return;
     }
-    if (!committed) {
-      for (const item of items) await item.run();
+    let committed: { ok: true; value: boolean } | { ok: false };
+    try {
+      committed = await this.containFramePersistence("command output", () =>
+        acceptFencedOutputBatch({
+          sender,
+          recovery,
+          operationId,
+          generation,
+          attempt,
+          frames: items.map((item) => item.output),
+          outputChunkBytes: session.outputChunkBytes,
+          current,
+        }),
+      );
+    } catch (error) {
+      if (
+        recovery ||
+        items.length === 1 ||
+        !(error instanceof ORPCError) ||
+        error.code !== "BAD_REQUEST"
+      )
+        throw error;
+      // Commit the valid prefix before delivering the malformed-frame verdict.
+      for (const item of items) await this.acceptOutputBatch(socket, [item]);
+      return;
+    }
+    if (!committed.ok || (recovery && (!committed.value || !current()))) {
+      this.closeWithInternalError(session);
+      return;
+    }
+    if (!committed.value || !current()) {
+      if (items.length > 1) {
+        for (const item of items) await this.acceptOutputBatch(socket, [item]);
+      }
       return;
     }
     for (const { output } of items)
@@ -4281,6 +4335,20 @@ export class SandboxRelaySessionManager {
     if (session.reconciled) session.observationFence?.noteResult(sandboxId);
   }
 
+  private async settleRelayResult(
+    session: SessionState,
+    input: Parameters<typeof applyOperationResult>[0],
+  ) {
+    const settled = await this.containFramePersistence("operation settlement", async () => {
+      const outcome = await applyOperationResult(input);
+      if (outcome.outputPending) return;
+      const confirmed = await confirmOperationReceipt({ ...input, ...outcome });
+      return { outcome, confirmed };
+    });
+    if (settled.ok && settled.value && input.sender.isCurrent?.() !== false) return settled.value;
+    this.closeWithInternalError(session);
+  }
+
   /**
    * Contain a non-integrity persistence failure (e.g. DB CHECK/constraint error
    * or transient DB failure) to one frame so unrelated work on this host keeps
@@ -4293,7 +4361,13 @@ export class SandboxRelaySessionManager {
     try {
       return { ok: true, value: await work() };
     } catch (error) {
-      if (error instanceof SandboxIntegrityError) throw error;
+      if (
+        error instanceof SandboxIntegrityError ||
+        (frameType === "command output" &&
+          error instanceof ORPCError &&
+          error.code === "BAD_REQUEST")
+      )
+        throw error;
       logContainedFrameFailure(frameType, error);
       return { ok: false };
     }
@@ -4333,7 +4407,7 @@ export class SandboxRelaySessionManager {
           const item = queue.work.shift();
           if (!item) break;
           const batch = isOutputWork(item) ? takeOutputBatch(item, queue.work) : [item];
-          if (batch.length > 1) await this.acceptOutputBatch(socket, batch.filter(isOutputWork));
+          if (isOutputWork(item)) await this.acceptOutputBatch(socket, batch.filter(isOutputWork));
           else await item.run();
           queue.frames -= batch.length;
           for (const taken of batch) queue.bytes -= taken.bytes;

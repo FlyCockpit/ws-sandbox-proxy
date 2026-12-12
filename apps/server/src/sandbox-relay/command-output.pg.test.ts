@@ -44,9 +44,13 @@ vi.mock("@wssp/env/server", () => ({
 vi.mock("@wssp/env/shared", () => ({ env: {} }));
 vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
 const db = await pgTestDatabase();
-const { acceptFencedBinaryChunk, acceptFencedOutputBatch, applyOperationResult } = await import(
-  "./operation-handlers.js"
-);
+const {
+  acceptFencedBinaryChunk,
+  acceptFencedOutputBatch,
+  applyOperationResult,
+  confirmOperationReceipt,
+  recoverCommandOutput,
+} = await import("./operation-handlers.js");
 const { purgeExpiredCommandOutput, readCommandOutputPage } = await import(
   "@wssp/api/sandbox/command-output"
 );
@@ -211,38 +215,202 @@ it("fences output by owner host epoch generation attempt and commits it only wit
   );
 });
 
-it("final result before the last chunk seals a trailing gap and refuses the late chunk", async () => {
+it("resumes at the committed old-epoch cursor and seals only after the explicit gap commits", async () => {
   const s = await seed();
   expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [0xe2, 0x82]))).toBe(true);
-  // The host reports 3 bytes; the third (0xac, completing "€") has not arrived.
+  await db.inspect.sandboxHost.update({
+    where: { id: s.host.id },
+    data: { connectionEpoch: 2 },
+  });
+  const sender = { ...s.sender, connectionEpoch: 2 };
+  const evidence = { ...s.result("unknown_outcome", { receipt }), sender };
+  expect(await recoverCommandOutput(evidence)).toEqual([1, 2]);
   expect(
-    await applyOperationResult(s.result("succeeded", { result: { exitCode: 7, outputBytes: 3 } })),
-  ).toEqual({ written: true });
-  // A total below the stored bytes can never commit.
-  const rejected = await seed();
-  expect(await acceptFencedBinaryChunk(rejected.chunk(0, 0, [1, 2]))).toBe(true);
-  expect(
-    await applyOperationResult(
-      rejected.result("succeeded", { result: { exitCode: 0, outputBytes: 1 } }),
-    ),
-  ).toEqual({ written: false });
-
+    await recoverCommandOutput({ ...evidence, receipt: { ...receipt, bodyHash: "b".repeat(64) } }),
+  ).toBeNull();
   expect(await acceptFencedBinaryChunk(s.chunk(1, 2, [0xac]))).toBe(false);
+  const terminal = {
+    ...s.result("succeeded", { receipt, result: { exitCode: 7, outputBytes: 3 } }),
+    sender,
+  };
+  expect(await applyOperationResult(terminal)).toEqual({ written: false, outputPending: true });
+  expect(await s.page()).toMatchObject({ complete: false, receivedBytes: 2, gaps: [] });
+  const gap = s.chunk(1, 3, [], { gapStart: 2 });
+  expect(
+    await acceptFencedOutputBatch({
+      sender,
+      operationId: s.operation.id,
+      generation: 1,
+      attempt: 1,
+      frames: [{ metadata: gap.output, body: gap.body }],
+      recovery: evidence,
+      current: () => true,
+    }),
+  ).toBe(true);
+  expect(await recoverCommandOutput(evidence)).toEqual([2, 3]);
+  expect(await applyOperationResult(terminal)).toEqual({ written: true });
+  expect(await recoverCommandOutput(evidence)).toBeNull();
   const page = await s.page();
   expect(page).toMatchObject({
     state: "SUCCEEDED",
     exitCode: 7,
     complete: true,
     truncated: true,
-    receivedBytes: 2,
+    receivedBytes: 3,
     totalBytes: 3,
     gaps: [{ start: 2, end: 3 }],
-    hasMore: false,
     nextCursor: "1_3",
   });
   expect(page.chunks).toEqual([{ stream: "stdout", offset: 0, data: "4oI=" }]);
-  // Repeating the final cursor returns an empty page, never the bytes again.
   expect(await s.page(page.nextCursor)).toMatchObject({ chunks: [], gaps: [], offset: 3 });
+});
+
+it("commits a restart's unknown-length trailing gap after an interim UNKNOWN", async () => {
+  const s = await seed();
+  expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [1, 2]))).toBe(true);
+  expect(
+    await applyOperationResult(s.result("unknown_outcome", { result: { exitCode: null } })),
+  ).toEqual({ written: true });
+  await db.inspect.sandboxHost.update({ where: { id: s.host.id }, data: { connectionEpoch: 2 } });
+  const sender = { ...s.sender, connectionEpoch: 2 };
+  const lost = {
+    ...s.result("unknown_outcome", { receipt, result: { outputLost: true } }),
+    error: { code: "unknown_outcome" as const, message: "unknown_outcome" },
+    sender,
+  };
+  const outcome = await applyOperationResult(lost);
+  expect(outcome).toEqual({ written: true });
+  expect(await confirmOperationReceipt({ ...lost, ...outcome })).toMatchObject({
+    retireCommand: true,
+  });
+  expect(await s.page()).toMatchObject({
+    state: "UNKNOWN_OUTCOME",
+    attempt: 1,
+    complete: true,
+    truncated: true,
+    receivedBytes: 2,
+    totalBytes: null,
+    nextCursor: "1_2",
+    gaps: [],
+    chunks: [{ stream: "stdout", offset: 0, data: "AQI=" }],
+  });
+  expect(await recoverCommandOutput(lost)).toBeNull();
+  expect(await acceptFencedBinaryChunk({ ...s.chunk(1, 2, [3]), sender })).toBe(false);
+});
+
+it("records lost output under exact historical custody without changing a superseded outcome", async () => {
+  const s = await seed();
+  expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [1]))).toBe(true);
+  await db.inspect.sandboxOperation.update({
+    where: { id: s.operation.id },
+    data: { state: "CANCELLED", errorCode: "superseded", completedAt: new Date() },
+  });
+  await db.inspect.sandbox.update({
+    where: { id: s.sandbox.id },
+    data: { generation: 2 },
+  });
+  await seedAcceptedOperation(db.inspect, {
+    data: {
+      userId: s.id,
+      sandboxId: s.sandbox.id,
+      generation: 2,
+      kind: "STOP_SANDBOX",
+      state: "SUCCEEDED",
+      idempotencyKey: "stop",
+      requestBodyHash: "b".repeat(64),
+      dispatchAttempt: 1,
+      dispatchedHostId: s.host.id,
+      dispatchedConnectionEpoch: 1,
+      result: { state: "stopped" },
+    },
+  });
+  const lost = s.result("unknown_outcome", { receipt, result: { outputLost: true } });
+  const outcome = await applyOperationResult(lost);
+  expect(outcome.written).toBe(false);
+  const confirmation = await confirmOperationReceipt({ ...lost, ...outcome });
+  expect(confirmation).toMatchObject({ cleanupGeneration: 2 });
+  expect(await s.page()).toMatchObject({
+    state: "CANCELLED",
+    complete: true,
+    truncated: true,
+    totalBytes: null,
+    receivedBytes: 1,
+  });
+  // A lost confirmation can be returned again under this same exact binding.
+  expect(await confirmOperationReceipt({ ...lost, ...outcome })).toEqual(confirmation);
+});
+
+it("samples output expiry after waiting behind the header lock", async () => {
+  const s = await seed();
+  expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [1]))).toBe(true);
+  expect(
+    await applyOperationResult(s.result("unknown_outcome", { result: { exitCode: null } })),
+  ).toEqual({ written: true });
+  const expiresAt = Date.now() + 1800;
+  await db.inspect.sandboxOperation.update({
+    where: { id: s.operation.id },
+    data: { completedAt: new Date(expiresAt - 24 * HOUR) },
+  });
+  const locked = Promise.withResolvers<void>();
+  const sweep = Promise.withResolvers<void>();
+  const sweeper = db.inspect.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM sandbox_command_stream WHERE id = ${s.operation.id} FOR UPDATE`;
+    locked.resolve();
+    await sweep.promise;
+    expect(await purgeExpiredCommandOutput(new Date(), 100, tx)).toBe(1);
+  });
+  await locked.promise;
+  const pending = recoverCommandOutput(s.result("unknown_outcome", { receipt }));
+  try {
+    await vi.waitFor(async () => {
+      const rows = await db.inspect.$queryRaw<{ waiting: boolean }[]>`
+        SELECT EXISTS (
+          SELECT 1 FROM pg_stat_activity
+          WHERE datname = current_database() AND wait_event_type = 'Lock'
+            AND query LIKE 'SELECT id FROM sandbox_command_stream%'
+        ) as waiting`;
+      expect(rows[0]?.waiting).toBe(true);
+    });
+    expect(Date.now()).toBeLessThan(expiresAt);
+    const wait = expiresAt - Date.now() + 30;
+    await new Promise((resolve) => setTimeout(resolve, wait));
+  } finally {
+    sweep.resolve();
+    await sweeper;
+  }
+  expect(await pending).toBeNull();
+  expect(await s.rows()).toEqual({ header: null, segments: 0 });
+});
+
+it("an earlier writer commits before the sweeper, and the expired prefix stays gone", async () => {
+  const s = await seed();
+  expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [1]))).toBe(true);
+  expect(
+    await applyOperationResult(s.result("unknown_outcome", { result: { exitCode: null } })),
+  ).toEqual({ written: true });
+  const expiresAt = Date.now() + 1800;
+  await db.inspect.sandboxOperation.update({
+    where: { id: s.operation.id },
+    data: { completedAt: new Date(expiresAt - 24 * HOUR) },
+  });
+  const gate = db.pauseAt("append", { before: "$transaction.commit" });
+  const append = db.run("append", () => acceptFencedBinaryChunk(s.chunk(1, 1, [2])));
+  await gate.waitReached();
+  let sweep: Promise<number> | undefined;
+  try {
+    expect(Date.now()).toBeLessThan(expiresAt);
+    await new Promise((resolve) => setTimeout(resolve, expiresAt - Date.now() + 30));
+    sweep = db.run("sweep", () =>
+      db.prisma.$transaction((tx) => purgeExpiredCommandOutput(new Date(), 100, tx)),
+    );
+    await db.waitUntilBlocked("sweep", { by: "append" });
+  } finally {
+    gate.release();
+  }
+  expect(await append).toBe(true);
+  expect(await sweep).toBe(1);
+  expect(await recoverCommandOutput(s.result("unknown_outcome", { receipt }))).toBeNull();
+  expect((await s.rows()).header).toBeNull();
 });
 
 it("stale-generation output is fenced and writes no rows", async () => {
@@ -270,7 +438,7 @@ it("retains the exact head and tail of a >1 MiB run in real PostgreSQL within bo
   }
   expect(
     await applyOperationResult(
-      s.result("succeeded", { result: { exitCode: 0, outputBytes: produced } }),
+      s.result("succeeded", { receipt, result: { exitCode: 0, outputBytes: produced } }),
     ),
   ).toEqual({ written: true });
   const { header, segments } = await s.rows();
@@ -307,7 +475,9 @@ it("expires output 24 hours after completion with status intact; retention purge
   expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [1]))).toBe(true);
   expect(await acceptFencedBinaryChunk(other.chunk(0, 0, [2]))).toBe(true);
   expect(
-    await applyOperationResult(s.result("failed", { result: { exitCode: 2, outputBytes: 1 } })),
+    await applyOperationResult(
+      s.result("failed", { receipt, result: { exitCode: 2, outputBytes: 1 } }),
+    ),
   ).toEqual({ written: true });
   const completedAt = (
     await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: s.operation.id } })
@@ -648,7 +818,9 @@ it("D3b a batch commits whole or not at all: authority, fence and protocol refus
   expect((await s.rows()).header).toMatchObject({ receivedEnd: 2n, nextSequence: 2 });
   // A sealed watermark refuses a batch exactly as it refuses one chunk.
   expect(
-    await applyOperationResult(s.result("succeeded", { result: { exitCode: 0, outputBytes: 2 } })),
+    await applyOperationResult(
+      s.result("succeeded", { receipt, result: { exitCode: 0, outputBytes: 2 } }),
+    ),
   ).toEqual({ written: true });
   expect(await acceptBatch(s, [inputs[2]!, inputs[3]!])).toBe(false);
   expect((await s.rows()).header).toMatchObject({ receivedEnd: 2n, totalBytes: 2n });

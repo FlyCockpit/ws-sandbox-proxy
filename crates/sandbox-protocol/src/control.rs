@@ -677,6 +677,8 @@ daemon_control! {
         state: OperationState,
         result: Option<serde_json::Value>,
         error: Option<ProtocolErrorDetail>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_cursor: Option<bool>,
         /// The launch mode the host journaled for this
         /// launch (a restore resolves with create proofs). Omitted when
         /// absent, so other receipts are byte-identical.
@@ -1285,6 +1287,9 @@ pub struct AllocationProbe {
     pub allocation: crate::capacity_v11::PinnedAllocationV11,
 }
 
+/// Generation, attempt and the committed next sequence and byte offset.
+pub type ReceiptOutputCursor = (u64, u64, Option<(u64, u64)>);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -1375,7 +1380,11 @@ pub enum ServerControlMessage {
     #[serde(rename = "receipt.pruned.ack")]
     ReceiptPrunedAck(crate::PrunedReceiptAck),
     #[serde(rename = "receipt.ack")]
-    ReceiptAck { operation_id: String },
+    ReceiptAck {
+        operation_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_cursor: Option<ReceiptOutputCursor>,
+    },
     #[serde(rename = "dispatch.audit.page")]
     DispatchAuditPage {
         page: u64,

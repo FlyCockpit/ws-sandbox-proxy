@@ -47,6 +47,7 @@ const db = vi.mocked(prisma, true);
 let store: FenceStore;
 beforeEach(() => {
   vi.clearAllMocks();
+  db.$queryRaw.mockResolvedValue([{ now: new Date() }]);
   store = relayStore("RUN_COMMAND", "RUNNING");
   installFenceTransaction(db, store);
 });
@@ -232,6 +233,8 @@ describe("durable command output store", () => {
     let result = drain("RUNNING");
     expect(result.gaps).toEqual([{ start: 3, end: 10 }]);
     expect(result.last).toMatchObject({ complete: false, receivedBytes: 11, totalBytes: null });
+    await expect(seal(20)).rejects.toBeInstanceOf(RelayFenceRejected);
+    await append(meta(2, 20, "stderr", { gapStart: 11 }), new Uint8Array());
     await seal(20);
     result = drain("SUCCEEDED");
     expect(result.gaps).toEqual([
@@ -418,9 +421,14 @@ describe("retention scheduling", () => {
       });
     const controller = new AbortController();
     const { startCommandOutputRetention } = await import("./command-output");
+    const dbTime = new Date("2026-09-26T00:00:00Z");
+    db.$queryRaw.mockResolvedValue([{ now: dbTime }]);
     const stop = startCommandOutputRetention(controller.signal, 100);
     try {
       await vi.advanceTimersByTimeAsync(1);
+      expect(
+        vi.mocked((await import("@wssp/api/sandbox/command-output")).purgeExpiredCommandOutput),
+      ).toHaveBeenCalledWith(dbTime, 100);
       expect(order).toEqual(["results", "prune"]);
       await vi.advanceTimersByTimeAsync(100);
       expect(prune.mock.calls.map(([options]) => options?.cursor)).toEqual(["", ">next"]);

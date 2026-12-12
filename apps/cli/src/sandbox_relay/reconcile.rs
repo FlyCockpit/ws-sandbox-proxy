@@ -3,9 +3,11 @@
 //! Work carried across a relay transport drop (same process, live worker) is
 //! adopted, settled by receipt, or revoked by the adoption step, before the census.
 use super::evidence::{ExpiryArmState, ExpiryReported};
-use super::journal::{HostJournal, ReceiptPhase, TransportBindingV11};
+use super::journal::{HostJournal, HostReceipt, ReceiptPhase, TransportBindingV11};
 use super::journal_key::KeyControl;
+use super::output::OutputWindow;
 use super::relay_stream::RelaySocket;
+use super::supervisor::RelaySupervisor;
 #[cfg(test)]
 use crate::sandbox_relay::test_support::FixtureRuntime;
 use anyhow::{Context, Result, bail};
@@ -72,6 +74,7 @@ pub(super) struct DeferredPushes {
     /// reconciliation phase awaits no answer counts toward it, as in the
     /// dispatch loop. `None`: the default for a 5 s heartbeat.
     silence: Option<std::time::Duration>,
+    output_deadline: Option<std::time::Instant>,
 }
 
 impl DeferredPushes {
@@ -309,11 +312,40 @@ pub(super) fn reconcile_after_hello(
         if receipt.phase != ReceiptPhase::Result && busy.contains(&receipt.sandbox_id) {
             continue;
         }
-        let operation_id = receipt.operation_id.clone();
-        // File content is transient until C27-C30. Reporting unknown prevents
-        // claiming a usable download without bytes. The server may still confirm
-        // its exact-binding terminal row; only our local Result can be reclaimed.
-        if !receipt.digest_pruned && receipt.phase != ReceiptPhase::Result {
+        let relay = adoption.map(|a| a.relay);
+        if receipt.kind == "command.run" && !receipt.digest_pruned {
+            let (id, generation, attempt) =
+                (&receipt.operation_id, receipt.generation, receipt.attempt);
+            if receipt.phase == ReceiptPhase::Intent {
+                if !journal.settle_not_issued(id, generation, attempt)? {
+                    continue;
+                }
+                receipt = journal
+                    .lookup(id)
+                    .context("unissued command receipt missing")?;
+            } else if receipt.phase == ReceiptPhase::Effect && output_total(&receipt).is_none() {
+                if relay.is_some_and(|relay| relay.output_open(id, generation, attempt)) {
+                    continue;
+                }
+                // Persist the existing UNKNOWN state so an exact confirmation
+                // can queue host-proof retirement. Report output loss on the wire.
+                if receipt.state != OperationState::UnknownOutcome {
+                    receipt = journal.record_reconciled_result(
+                        id,
+                        OperationState::UnknownOutcome,
+                        None,
+                        Some(SandboxErrorCode::UnknownOutcome.into()),
+                        None,
+                    )?;
+                }
+                if receipt.phase == ReceiptPhase::Effect && output_total(&receipt).is_none() {
+                    receipt.result = Some(serde_json::json!({"outputLost": true}));
+                    receipt
+                        .error_code
+                        .get_or_insert_with(|| SandboxErrorCode::UnknownOutcome.into());
+                }
+            }
+        } else if !receipt.digest_pruned && receipt.phase != ReceiptPhase::Result {
             // A stalled or capped resolution is deferred, never fatal: the
             // receipt stays journaled (WP2).
             let Some(resolved) = resolve_without_blocking_reader(
@@ -333,16 +365,7 @@ pub(super) fn reconcile_after_hello(
             // No download bytes after restart. Do not rewrite the durable result.
             receipt = reportable_receipt(receipt);
         }
-        send_receipt(socket, wire, receipt)?;
-        // One outstanding inventory entry bounds both peer queues on large journals.
-        await_receipt_ack(
-            socket,
-            journal,
-            binding,
-            key_control,
-            deferred,
-            &operation_id,
-        )?;
+        publish_inventory(socket, wire, key_control, deferred, relay, receipt)?;
     }
     // An exact confirmation can clear a PUT predecessor even when the audited
     // successor never arrived. A receipt ACK alone leaves the journal intact.
@@ -431,6 +454,7 @@ fn await_receipt_ack(
         |message| match message {
             sandbox_protocol::ServerControlMessage::ReceiptAck {
                 operation_id: acknowledged,
+                output_cursor: None,
             } if acknowledged == operation_id => Ok(true),
             sandbox_protocol::ServerControlMessage::ReceiptConfirmed(confirmed)
                 if confirmed.operation_id == operation_id =>
@@ -477,6 +501,8 @@ fn adopt_carried(
     if carried.is_empty() {
         return Ok(());
     }
+    let mut settlements = Vec::new();
+    let mut resumes = Vec::new();
     let (mut adopted, mut revoked, mut receipted, mut sent) = (0usize, 0usize, 0usize, 0usize);
     for (id, work) in carried {
         let receipt = journal.lookup(&id).filter(|receipt| {
@@ -490,28 +516,16 @@ fn adopt_carried(
             revoked += 1;
             continue;
         };
-        // Finished while detached and nothing left to stream: the exact
-        // receipt settles it. Output still draining needs the live window,
-        // so such a command is adopted instead.
-        if receipt.phase == ReceiptPhase::Result
-            && !adoption
-                .relay
-                .output_open(&id, work.generation, work.attempt)
-        {
-            send_receipt(socket, wire, reportable_receipt(receipt))?;
-            await_receipt_ack(socket, journal, binding, key_control, deferred, &id)?;
-            adoption.authority.complete(&id);
+        // A result frozen at selection needs only receipt authority.
+        if receipt.phase == ReceiptPhase::Result || output_total(&receipt).is_some() {
+            settlements.push(receipt);
             receipted += 1;
             continue;
         }
         // Review #1: never adopt an attempt no worker will execute or finish
         // (its worker ended without a definite Result). Receipt recovery and
         // server reconciliation settle it, exactly as before adoption.
-        // A finished attempt whose output still drains is adopted below:
-        // its completion is queued and publishes once adopted.
-        if receipt.phase != ReceiptPhase::Result
-            && !adoption.authority.owned(&id, work.generation, work.attempt)
-        {
+        if !adoption.authority.owned(&id, work.generation, work.attempt) {
             adoption.authority.revoke_carried(&id);
             revoked += 1;
             continue;
@@ -579,6 +593,14 @@ fn adopt_carried(
                 .authority
                 .adopt(&id, work.generation, work.attempt, adoption.epoch)
         {
+            if adoption
+                .relay
+                .with_output(&id, work.generation, work.attempt, |window| {
+                    window.is_some_and(|w| w.sent())
+                })
+            {
+                resumes.push(receipt);
+            }
             // R2-1: the adopting session must learn the process identity even
             // if its first publication died with the old transport.
             adoption
@@ -592,16 +614,43 @@ fn adopt_carried(
         // late-receipt rule when its completion drains.
         adoption.authority.revoke_carried(&id);
         revoked += 1;
-        if let Some(result) = journal
-            .lookup(&id)
-            .filter(|r| r.phase == ReceiptPhase::Result && !r.digest_pruned)
-            && adoption
-                .authority
-                .take_late(&id, work.generation, work.attempt)
+        if let Some(result) = journal.lookup(&id).filter(|r| {
+            !r.digest_pruned
+                && r.generation == work.generation
+                && r.attempt == work.attempt
+                && (r.phase == ReceiptPhase::Result || output_total(r).is_some())
+        }) && !adoption
+            .relay
+            .output_open(&id, work.generation, work.attempt)
         {
-            send_receipt(socket, wire, reportable_receipt(result))?;
-            await_receipt_ack(socket, journal, binding, key_control, deferred, &id)?;
+            settlements.push(result);
         }
+    }
+    for receipt in resumes {
+        let cursor = committed_cursor(socket, wire, key_control, deferred, &receipt)?;
+        adoption.relay.with_output(
+            &receipt.operation_id,
+            receipt.generation,
+            receipt.attempt,
+            |window| window.map_or(Ok(()), |window| window.resume(cursor)),
+        )?;
+    }
+    for receipt in settlements {
+        let (id, generation, attempt) = (
+            receipt.operation_id.clone(),
+            receipt.generation,
+            receipt.attempt,
+        );
+        publish_inventory(
+            socket,
+            wire,
+            key_control,
+            deferred,
+            Some(adoption.relay),
+            reportable_receipt(receipt),
+        )?;
+        adoption.authority.take_late(&id, generation, attempt);
+        adoption.authority.complete(&id);
     }
     tracing::info!(
         adopted,
@@ -1531,11 +1580,133 @@ fn await_server(
     }
 }
 
+fn committed_cursor(
+    socket: &mut RelaySocket,
+    wire: sandbox_protocol::WireCodes,
+    key: KeyControl<'_>,
+    deferred: &mut DeferredPushes,
+    receipt: &super::journal::HostReceipt,
+) -> Result<Option<(u64, u64)>> {
+    let mut evidence = receipt.clone();
+    evidence.state = OperationState::UnknownOutcome;
+    evidence.result = None;
+    evidence.error_code = None;
+    send_receipt_frame(socket, wire, evidence, Some(true))?;
+    let mut cursor = None;
+    await_server(
+        socket,
+        "output replay",
+        Some(key),
+        deferred,
+        |message| match message {
+            sandbox_protocol::ServerControlMessage::ReceiptAck {
+                operation_id,
+                output_cursor: Some((generation, attempt, committed)),
+            } if operation_id == receipt.operation_id
+                && generation == receipt.generation
+                && attempt == receipt.attempt =>
+            {
+                cursor = committed;
+                Ok(true)
+            }
+            sandbox_protocol::ServerControlMessage::HeartbeatPong { .. } => Ok(false),
+            _ => bail!("unexpected output replay response"),
+        },
+    )?;
+    Ok(cursor)
+}
+
+pub(super) fn output_total(receipt: &HostReceipt) -> Option<u64> {
+    if receipt.kind != "command.run" {
+        return None;
+    }
+    receipt.result.as_ref()?.get("outputBytes")?.as_u64()
+}
+
+fn publish_inventory(
+    socket: &mut RelaySocket,
+    wire: sandbox_protocol::WireCodes,
+    key: KeyControl<'_>,
+    deferred: &mut DeferredPushes,
+    relay: Option<&RelaySupervisor>,
+    receipt: HostReceipt,
+) -> Result<()> {
+    let id = receipt.operation_id.clone();
+    let (generation, attempt) = (receipt.generation, receipt.attempt);
+    if let Some(total) = output_total(&receipt).filter(|total| *total > 0) {
+        let cursor = committed_cursor(socket, wire, key, deferred, &receipt)?;
+        let output = relay.and_then(|relay| {
+            relay.with_output(&id, generation, attempt, |window| {
+                window.map(|window| window.output.clone())
+            })
+        });
+        let mut window = OutputWindow::new(
+            output.unwrap_or_else(|| sandbox_runtime::CommandOutput::lost(total)),
+        );
+        window.resume(cursor)?;
+        if let Some(relay) = relay {
+            window.set_chunk_bytes(relay.output_chunk_bytes());
+        }
+        let deadline = *deferred
+            .output_deadline
+            .get_or_insert_with(|| std::time::Instant::now() + super::output::DRAIN_MAX);
+        while !window.ready() {
+            let now = std::time::Instant::now();
+            anyhow::ensure!(now < deadline, super::connect::RetryableSession);
+            let frames = window.poll(&id, generation, attempt, now)?;
+            let last = frames
+                .last()
+                .context("no frames before final output boundary")?
+                .metadata
+                .sequence;
+            for frame in frames {
+                socket.write(tungstenite::Message::Binary(frame.encoded()))?;
+            }
+            socket.flush()?;
+            await_server(
+                socket,
+                "command output",
+                Some(key),
+                deferred,
+                |message| match message {
+                    sandbox_protocol::ServerControlMessage::CommandOutputAck {
+                        operation_id,
+                        generation: g,
+                        attempt: a,
+                        sequence,
+                        offset,
+                    } if operation_id == id && g == generation && a == attempt => {
+                        Ok(window.ack(sequence, offset, std::time::Instant::now())
+                            && sequence == last)
+                    }
+                    sandbox_protocol::ServerControlMessage::HeartbeatPong { .. } => Ok(false),
+                    _ => bail!("unexpected command output response"),
+                },
+            )?;
+        }
+    }
+    send_receipt(socket, wire, receipt)?;
+    await_receipt_ack(socket, key.journal, key.binding, key, deferred, &id)?;
+    if let Some(relay) = relay {
+        relay.close_output(&id, generation, attempt);
+    }
+    Ok(())
+}
+
 /// Journaled receipts keep the precise code; `wire` spells it for the peer.
 pub(super) fn send_receipt(
     socket: &mut RelaySocket,
     wire: sandbox_protocol::WireCodes,
     receipt: super::journal::HostReceipt,
+) -> Result<()> {
+    send_receipt_frame(socket, wire, receipt, None)
+}
+
+fn send_receipt_frame(
+    socket: &mut RelaySocket,
+    wire: sandbox_protocol::WireCodes,
+    receipt: super::journal::HostReceipt,
+    output_cursor: Option<bool>,
 ) -> Result<()> {
     if receipt.digest_pruned {
         socket.send(tungstenite::Message::Text(
@@ -1576,6 +1747,7 @@ pub(super) fn send_receipt(
                 error,
                 // The journaled launch mode.
                 launch_mode: receipt.launch_mode,
+                output_cursor,
             },
             None,
         )?

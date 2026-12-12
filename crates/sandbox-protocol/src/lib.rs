@@ -109,7 +109,7 @@ pub use control::{
     DispatchAuditEntry, DispatchAuditVerdict, HostTerminalPolicyControlV11,
     NestedVirtRefusalReason, OperationDispatch, PENDING_RECEIPTS_MAX, ProtocolErrorDetail,
     ProtocolErrorReason, ReadinessCheck, ReadinessFailureReason, ReadinessRecord,
-    ServerControlMessage, dispatch_vm_size, encode_server_control,
+    ReceiptOutputCursor, ServerControlMessage, dispatch_vm_size, encode_server_control,
     encode_server_control_for_version, parse_daemon_control, parse_daemon_control_for_version,
     parse_server_control, parse_server_control_for_version, valid_pending_receipts,
 };

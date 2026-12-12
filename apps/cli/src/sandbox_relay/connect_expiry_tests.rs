@@ -598,6 +598,12 @@ fn slow_expiry_inventory_never_blocks_heartbeats_or_cancellation() {
                     operation_id,
                     state,
                     ..
+                }
+                | DaemonControlMessage::OperationReceipt {
+                    operation_id,
+                    state,
+                    output_cursor: None,
+                    ..
                 } => {
                     assert_eq!(
                         (operation_id.as_str(), state),

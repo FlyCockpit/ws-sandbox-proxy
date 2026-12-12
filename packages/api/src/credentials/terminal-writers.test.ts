@@ -167,6 +167,12 @@ const WRITERS: readonly Entry[] = [
   { file: HANDLERS, text: UPDATE, exempt: "lease-from-ready deadline field" },
   {
     file: HANDLERS,
+    text: "const closed = await tx.sandboxOperation.updateMany({",
+    exempt:
+      "marks lost command output for the matching attempt; lifecycle and credentials are unchanged",
+  },
+  {
+    file: HANDLERS,
     text: CAS_OPEN,
     exempt: "UNKNOWN_OUTCOME only: no credential change until a result or retry",
   },

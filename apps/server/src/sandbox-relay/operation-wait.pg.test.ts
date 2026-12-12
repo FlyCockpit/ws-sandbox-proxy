@@ -166,7 +166,9 @@ it("notifies only after commit: another connection already sees the sealed termi
   // Parked inside the transaction right after its operation write.
   const gate = db.pauseAt("finish", { after: "sandboxOperation.updateMany" });
   const pending = db.run("finish", () =>
-    applyOperationResult(s.result("succeeded", { result: { exitCode: 0, outputBytes: 2 } })),
+    applyOperationResult(
+      s.result("succeeded", { receipt, result: { exitCode: 0, outputBytes: 2 } }),
+    ),
   );
   await gate.waitReached();
   // Mid-transaction: nothing announced yet.
@@ -251,7 +253,7 @@ it("a held output read answers right after the commit, with the committed page",
     expect(await acceptFencedBinaryChunk(s.chunk(0, 0, [111, 107]))).toBe(true);
     expect(
       await applyOperationResult(
-        s.result("succeeded", { result: { exitCode: 0, outputBytes: 2 } }),
+        s.result("succeeded", { receipt, result: { exitCode: 0, outputBytes: 2 } }),
       ),
     ).toEqual({ written: true });
     // Woken by the commit (the re-check never fires), with the committed page.

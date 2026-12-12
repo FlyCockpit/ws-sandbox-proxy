@@ -22,6 +22,10 @@ pub(crate) fn ack_reconciliation<S: std::io::Read + std::io::Write>(
     let mut census = Vec::new();
     loop {
         let frame = wire.read().expect("reconciliation frame");
+        if let tungstenite::Message::Binary(bytes) = frame {
+            wire.send(command_output_ack(&bytes)).expect("output ack");
+            continue;
+        }
         let Ok(text) = frame.to_text() else { continue };
         match parse_daemon_control(text).expect("parse") {
             DaemonControlMessage::SandboxInventory { page, entries, .. } => {
@@ -33,6 +37,23 @@ pub(crate) fn ack_reconciliation<S: std::io::Read + std::io::Write>(
                         .into(),
                 ))
                 .expect("inventory ack");
+            }
+            DaemonControlMessage::OperationReceipt {
+                operation_id,
+                generation,
+                attempt,
+                output_cursor: Some(true),
+                state,
+                ..
+            } => {
+                assert_eq!(state, sandbox_protocol::OperationState::UnknownOutcome);
+                wire.send(tungstenite::Message::Text(
+                    serde_json::json!({"type": "receipt.ack", "operationId": operation_id,
+                        "outputCursor": [generation, attempt, [0, 0]]})
+                    .to_string()
+                    .into(),
+                ))
+                .expect("receipt cursor");
             }
             DaemonControlMessage::OperationReceipt { operation_id, .. }
             | DaemonControlMessage::OperationReceiptPruned { operation_id, .. } => {
@@ -62,8 +83,8 @@ pub(crate) fn ack_reconciliation<S: std::io::Read + std::io::Write>(
 /// Complete connect-loop registration includes a host-terminal policy report.
 /// Reconciliation-only fixtures continue to use `ack_reconciliation` above.
 /// The server's ACK for one stored command output frame. A finished
-/// command's result waits for its output to drain (or `DRAIN_IDLE`), so fake
-/// servers that expect a prompt result acknowledge output like the real one.
+/// command's receipt waits for its output to drain, so fake servers acknowledge
+/// output like the real one.
 pub(crate) fn command_output_ack(data: &[u8]) -> tungstenite::Message {
     let (metadata, body) = sandbox_protocol::parse_binary_frame(data).expect("output frame");
     tungstenite::Message::Text(

@@ -1474,6 +1474,5 @@ export function commandResultFixture(store: FenceStore, operationId = "op-1", ex
       observedAt,
     },
     failure: null,
-    outputBytes: 0,
   };
 }

@@ -3133,7 +3133,7 @@ fn relay_session_loop(
                 last_disk_tick = Instant::now();
                 offload.tick();
             }
-            drain_finished(
+            if let Err(error) = drain_finished(
                 socket,
                 wire,
                 &authority,
@@ -3145,7 +3145,10 @@ fn relay_session_loop(
                     runtime: runtime.as_ref(),
                     reporter: &mut refused_names,
                 }),
-            )?;
+            ) && (shutdown_flush.is_none() || error.downcast_ref::<RetryableSession>().is_none())
+            {
+                return Err(error);
+            }
             // WP2: a receipt resolution deferred by reconciliation is
             // delivered as soon as it finishes; `receipt.confirmed` clears it.
             // A failed one ends the session: the reconnect retries it.
@@ -4124,7 +4127,10 @@ fn relay_session_loop(
                             // the same drain/grace owner as an uncancelled
                             // completion, or the server would seal `outputBytes`
                             // and refuse the retained frames that follow.
-                            if relay.output_open(&operation_id, generation, attempt) {
+                            if relay.output_open(&operation_id, generation, attempt)
+                                || (receipt.kind == "command.run"
+                                    && authority.owned(&operation_id, generation, attempt))
+                            {
                                 continue;
                             }
                             super::reconcile::send_receipt(socket, wire, receipt)?;
@@ -4564,6 +4570,21 @@ fn drain_finished(
                 continue;
             }
         }
+        let (id, generation, attempt) = (item.operation_id.clone(), item.generation, item.attempt);
+        if !item.interim && relay.output_open(&id, generation, attempt) {
+            if journal.lookup(&id).is_some_and(|r| {
+                r.generation == generation
+                    && r.attempt == attempt
+                    && super::reconcile::output_total(&r).is_some()
+            }) {
+                held.push(item);
+                held.extend(batch);
+                relay.requeue_finished(held);
+                return Err(RetryableSession.into());
+            }
+            // A stale completion cannot retain a slot after its exact receipt moves on.
+            relay.close_output(&id, generation, attempt);
+        }
         #[cfg(target_os = "linux")]
         let finished_id =
             (item.state != OperationState::UnknownOutcome).then(|| item.operation_id.clone());
@@ -4614,6 +4635,21 @@ fn publish_completion(
     let current = authority
         .accept_completion(&item.operation_id, item.generation, item.attempt)
         .is_ok();
+    if !item.interim
+        && let Some(receipt) = journal.lookup(&item.operation_id).filter(|receipt| {
+            receipt.generation == item.generation
+                && receipt.attempt == item.attempt
+                && super::reconcile::output_total(receipt).is_some()
+        })
+    {
+        if current || authority.take_late(&item.operation_id, item.generation, item.attempt) {
+            super::reconcile::send_receipt(socket, wire, receipt)?;
+            if current {
+                authority.complete(&item.operation_id);
+            }
+        }
+        return Ok(());
+    }
     let terminal = item.state != OperationState::UnknownOutcome;
     let completed_identity = (item.operation_id.clone(), item.generation, item.attempt);
     // Account before any socket write can fail, including stale completions
@@ -5088,6 +5124,19 @@ fn handle_dispatch(
     {
         return super::reconcile::send_receipt(socket, wire, existing.clone());
     }
+    if dispatch.kind == "command.run"
+        && (relay.output_open(
+            &dispatch.operation_id,
+            dispatch.generation,
+            dispatch.attempt,
+        ) || authority.owned(
+            &dispatch.operation_id,
+            dispatch.generation,
+            dispatch.attempt,
+        ))
+    {
+        return Ok(());
+    }
     match authority.accept_dispatch(
         &dispatch.operation_id,
         &dispatch.sandbox_id,
@@ -5368,6 +5417,9 @@ fn deliver_receipt(
         return deliver_unknown(socket, wire, authority, dispatch, existing);
     }
     authority.complete(&dispatch.operation_id);
+    if super::reconcile::output_total(&existing).is_some() {
+        return super::reconcile::send_receipt(socket, wire, existing);
+    }
     let err = existing.to_dispatch_error();
     send_finished(
         socket,
@@ -9865,11 +9917,12 @@ mod tests {
             match wire.read().expect("frame") {
                 Message::Text(text) => {
                     match sandbox_protocol::parse_daemon_control(&text).expect("control") {
-                        DaemonControlMessage::OperationResult {
+                        DaemonControlMessage::OperationReceipt {
                             operation_id,
                             state,
                             result,
                             error,
+                            output_cursor: None,
                             ..
                         } => {
                             assert_eq!(
@@ -10016,7 +10069,12 @@ mod tests {
                             heartbeats += 1;
                         }
                     }
-                    DaemonControlMessage::OperationResult { state, .. } => {
+                    DaemonControlMessage::OperationResult { state, .. }
+                    | DaemonControlMessage::OperationReceipt {
+                        state,
+                        output_cursor: None,
+                        ..
+                    } => {
                         assert_eq!(
                             state,
                             if cancel {
@@ -10032,12 +10090,17 @@ mod tests {
                     | DaemonControlMessage::ProcessStarted { .. } => {}
                     // The 5 s egress lease renewal (§2.5) may interleave.
                     DaemonControlMessage::HostEgressState(_) => {}
-                    // Unacknowledged output holds the cancelled result for
-                    // `DRAIN_IDLE`, across a 5 s storage observation.
                     DaemonControlMessage::InventoryUpdate { .. } if cancel => {}
                     other => panic!("unexpected {other:?}"),
                 },
                 Message::Binary(data) => {
+                    if released {
+                        wire.send(crate::sandbox_relay::test_support::command_output_ack(
+                            &data,
+                        ))
+                        .expect("output ack after release");
+                        continue;
+                    }
                     let (metadata, body) = parse_binary_frame(&data).expect("binary output");
                     if !first_output {
                         entered_rx
@@ -11338,17 +11401,16 @@ mod tests {
             }
         }
         wire.send(Message::Text(json!({"type":"command.output.ack", "operationId":metadata.operation_id, "generation":metadata.generation, "attempt":metadata.attempt, "sequence":metadata.sequence, "offset":metadata.offset.unwrap() + body.len() as u64}).to_string().into())).unwrap();
-        let mut result = false;
         let mut receipt = false;
         let deadline = Instant::now() + Duration::from_secs(3);
-        while !(result && receipt) {
+        while !receipt {
             match wire.read().expect("frame") {
                 Message::Text(text) => match parse_daemon_control(&text).expect("control") {
-                    DaemonControlMessage::OperationResult { state, .. } => {
-                        assert_eq!(state, OperationState::Succeeded);
-                        result = true;
-                    }
-                    DaemonControlMessage::OperationReceipt { state, .. } => {
+                    DaemonControlMessage::OperationReceipt {
+                        state,
+                        output_cursor: None,
+                        ..
+                    } => {
                         assert_eq!(state, OperationState::Succeeded);
                         receipt = true;
                     }
@@ -12160,11 +12222,12 @@ exit 1
                 };
                 assert_eq!(output, script.as_bytes());
                 assert_eq!(finished.state, OperationState::Succeeded);
-                send_finished(
+                super::super::reconcile::send_receipt(
                     &mut socket,
                     sandbox_protocol::WireCodes::CURRENT,
-                    None,
-                    finished,
+                    journal
+                        .lookup(&finished.operation_id)
+                        .expect("command receipt"),
                 )
                 .unwrap();
             }
@@ -12172,7 +12235,13 @@ exit 1
                 let message =
                     sandbox_protocol::parse_daemon_control(wire.read().unwrap().to_text().unwrap())
                         .unwrap();
-                if let DaemonControlMessage::OperationResult { state, result, .. } = message {
+                if let DaemonControlMessage::OperationReceipt {
+                    state,
+                    result,
+                    output_cursor: None,
+                    ..
+                } = message
+                {
                     assert_eq!(state, OperationState::Succeeded);
                     let result = result.unwrap();
                     assert!(result.get("stdout").is_none());

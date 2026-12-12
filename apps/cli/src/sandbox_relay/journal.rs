@@ -5958,6 +5958,7 @@ mod tests {
             result: r.result,
             error: None,
             launch_mode: None,
+            output_cursor: None,
         }
     }
     #[test]

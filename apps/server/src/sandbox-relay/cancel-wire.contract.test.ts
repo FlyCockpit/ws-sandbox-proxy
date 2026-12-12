@@ -2127,7 +2127,9 @@ it("C10 wire: a command that ran without its start record is uncertain, never an
     },
   };
   expect(
-    frames.find((f) => f.type === "operation.result" && f.operationId === "op-1"),
+    frames.find(
+      (f) => f.type === "operation.receipt" && f.outputCursor !== true && f.operationId === "op-1",
+    ),
   ).toMatchObject(uncertain);
   expect(frames.some((f) => f.operationId === "op-1" && f.state === "succeeded")).toBe(false);
   // The nonterminal receipt stays until cleanup proves the attempt dead; its
@@ -2137,7 +2139,12 @@ it("C10 wire: a command that ran without its start record is uncertain, never an
   await dropAndReconnect();
   await until(
     () =>
-      frames.slice(sent).some((f) => f.type === "operation.receipt" && f.operationId === "op-1"),
+      frames
+        .slice(sent)
+        .some(
+          (f) =>
+            f.type === "operation.receipt" && f.outputCursor !== true && f.operationId === "op-1",
+        ),
     "uncertain receipt replayed",
   );
   expect(frames.slice(sent).filter((f) => f.type === "hello")).toHaveLength(1);
@@ -2200,22 +2207,22 @@ it.each(["natural-late-output", "natural-late-reframed"])(
       HELD_HELPER_BOUND_MS,
     );
     await until(
-      () => frames.some((f) => f.type === "operation.result"),
+      () =>
+        frames.some(
+          (f) =>
+            f.type === "operation.receipt" && f.outputCursor !== true && f.operationId === "op-1",
+        ),
       "final output journaled and published",
       HELD_HELPER_BOUND_MS,
     );
     const reframed = mode === "natural-late-reframed";
     const state = reframed ? "succeeded" : "unknown_outcome";
-    if (reframed)
-      await until(() => frames.some((f) => f.type === "operation.receipt"), "terminal receipt");
-    for (const type of reframed
-      ? ["operation.result", "operation.receipt"]
-      : ["operation.result"]) {
-      expect(frames.find((f) => f.type === type)).toMatchObject({
-        state,
-        result: commandResult(reframed ? 7 : null),
-      });
-    }
+    expect(
+      frames.find(
+        (f) =>
+          f.type === "operation.receipt" && f.outputCursor !== true && f.operationId === "op-1",
+      ),
+    ).toMatchObject({ state, result: commandResult(reframed ? 7 : null) });
     await until(
       () => store.operations.get("op-1")!.state === (reframed ? "SUCCEEDED" : "UNKNOWN_OUTCOME"),
       "server persisted final classification",
@@ -2309,7 +2316,11 @@ it.each(["exit", "setup"])(
     await writeFile(join(dir, "release-pipe"), "");
     await until(() => exists("late-done"), "late bytes invalidated the original suffix");
     await until(
-      () => frames.some((f) => f.type === "operation.result" && f.operationId === "op-1"),
+      () =>
+        frames.some(
+          (f) =>
+            f.type === "operation.receipt" && f.outputCursor !== true && f.operationId === "op-1",
+        ),
       "final host result",
     );
     expect(receivedOutput()).toEqual({
@@ -2318,7 +2329,10 @@ it.each(["exit", "setup"])(
     });
     const result = uncertainEntryResults(kind);
     expect(
-      frames.find((f) => f.type === "operation.result" && f.operationId === "op-1"),
+      frames.find(
+        (f) =>
+          f.type === "operation.receipt" && f.outputCursor !== true && f.operationId === "op-1",
+      ),
     ).toMatchObject({
       state: "unknown_outcome",
       result: result.host,
@@ -2368,7 +2382,11 @@ it.each(["exit", "setup"])(
       await until(() => exists("late-done"), "completion and tail buffered before host resumes");
       expect(testHost.kill("SIGCONT")).toBe(true);
       await until(
-        () => frames.some((f) => f.type === "operation.result" && f.operationId === "op-1"),
+        () =>
+          frames.some(
+            (f) =>
+              f.type === "operation.receipt" && f.outputCursor !== true && f.operationId === "op-1",
+          ),
         "final host result",
       );
       expect(receivedOutput()).toEqual({
@@ -2377,7 +2395,10 @@ it.each(["exit", "setup"])(
       });
       const result = uncertainEntryResults(kind);
       expect(
-        frames.find((f) => f.type === "operation.result" && f.operationId === "op-1"),
+        frames.find(
+          (f) =>
+            f.type === "operation.receipt" && f.outputCursor !== true && f.operationId === "op-1",
+        ),
       ).toMatchObject({ state: "unknown_outcome", result: result.host });
       await until(
         () => store.operations.get("op-1")!.state === "UNKNOWN_OUTCOME",

@@ -2329,7 +2329,6 @@ export const getCommandOutput = serviceProcedure(
       operationId: input.operationId,
       cursor: input.cursor,
       maxBytes: input.maxBytes,
-      now: new Date(),
     });
     await authorizeServiceAction(owner, "operations.getCommandOutput", {
       operationId: input.operationId,

@@ -363,6 +363,7 @@ describe("successful adoption", () => {
         generation: 1,
         attempt: 1,
         state: "succeeded",
+        receipt: { bodyHash: HASH, idempotencyKey: s.idempotencyKey, kind: "command.run" },
         result: commandResultFixture(s.operation, { exitCode: 0, outputBytes: 2 }),
       }),
     ).toEqual({ written: true });
@@ -428,6 +429,7 @@ describe("successful adoption", () => {
         generation: 1,
         attempt: 1,
         state: "succeeded",
+        receipt: { bodyHash: HASH, idempotencyKey: s.idempotencyKey, kind: "command.run" },
         result: commandResultFixture(s.operation, { exitCode: 0, outputBytes: 0 }),
       }),
     ).toEqual({ written: true });

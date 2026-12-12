@@ -109,6 +109,12 @@ impl Restarted {
                         operation_id,
                         state,
                         ..
+                    }
+                    | DaemonControlMessage::OperationReceipt {
+                        operation_id,
+                        state,
+                        output_cursor: None,
+                        ..
                     } if operation_id == dispatch.operation_id => return (state, streamed),
                     DaemonControlMessage::OperationProgress { operation_id, .. }
                         if operation_id == dispatch.operation_id =>
@@ -252,8 +258,29 @@ fn die_and_restart(kind: &str, journal_phase: Option<&str>, effect: bool) -> Res
     let mut receipts = Vec::new();
     loop {
         let frame = wire.read().expect("reconciliation frame");
+        if let Message::Binary(bytes) = frame {
+            wire.send(crate::sandbox_relay::test_support::command_output_ack(
+                &bytes,
+            ))
+            .expect("output ack");
+            continue;
+        }
         let Ok(text) = frame.to_text() else { continue };
         match parse_daemon_control(text).expect("control") {
+            DaemonControlMessage::OperationReceipt {
+                operation_id,
+                generation,
+                attempt,
+                output_cursor: Some(true),
+                ..
+            } => wire
+                .send(Message::Text(
+                    json!({"type":"receipt.ack","operationId":operation_id,
+                    "outputCursor":[generation,attempt,[0,0]]})
+                    .to_string()
+                    .into(),
+                ))
+                .expect("output cursor"),
             DaemonControlMessage::OperationReceipt {
                 operation_id,
                 state,
