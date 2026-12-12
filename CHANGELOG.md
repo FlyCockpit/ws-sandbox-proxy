@@ -4,18 +4,36 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
-- Command operation status includes `runningSince`, the host-confirmed start time. The CLI uses it to show when an accepted command is running.
-- **Breaking (command history):** `runningSince` replaces `startedAt` in `/v1`, the SDK, MCP, and `wssp sandbox ps --all --json`.
+## 1.7.1 - 2026-12-12
+
+### Upgrade notes
+
+- **Breaking (host relay): upgrade the server and every host daemon together.** A 1.7.1 server refuses workload registration from older daemons, including 1.7.0, and tells them to update `wssp` to 1.7.1 or newer. A refused host has no relay session, so the dashboard cannot update it. Upgrade those hosts by hand in the same maintenance window.
+- **Upgrade the server first.** This release adds no new migration to apply.
+- **Then upgrade every enrolled host (CLI and daemon).** On each host run your server’s `/install.sh` as the daemon user, then `wssp host service install` or `systemctl --user reload wssp-host`. Check with `wssp --version` and `wssp host status`. No guard reinstall is needed.
+- **Use `@wssp/sdk` from this release with a 1.7.1 server.** The 1.7.0 SDK rejects `RUN_COMMAND` operation status from a 1.7.1 server, because its strict schema does not know `runningSince`.
+- **Breaking (MCP OAuth cleanup):** a stop, destroy or operation cancel accepted with an MCP OAuth grant on 1.7.0 and not yet sent to the host is refused after the upgrade, even if the grant is still active. Submit it again with a new idempotency key.
+- **Rollback:** a 1.7.0 server starts on this database. It refuses pending stop, destroy and operation cancel requests that were accepted with an MCP OAuth grant. After upgrading again, submit a fresh request.
+
+### Security
+
+- **Breaking (browser sessions):** dashboard sandbox updates, stop, destroy, command controls, signals and cancels, and API key and agent token minting check the browser session again inside the write transaction, on the database clock. The session must still be live and meet the two-factor policy. A request whose session expires or is revoked, or whose two-factor grace ends, while it waits now fails with 401 or 403 and changes nothing.
+- Sandbox updates and cleanup check current authority after waiting for locks. A key revoked or a grant withdrawn during the wait refuses the request.
+- Revoking a credential or withdrawing a required pool grant stops the server from sending a pending stop, destroy or cancel accepted under it. This now includes MCP OAuth grants. A teardown the host already received while authorized can still finish.
+
+### Added
+
+- Command operation status includes `runningSince`, the host-confirmed start time, or `null` before the host confirms the start. Only `RUN_COMMAND` operations carry it.
+- `wssp sandbox ps --all` and `wssp sandbox operation` show an accepted command as `RUNNING` once the host confirms its start. JSON output keeps the recorded state.
+
+### Changed
+
+- **Breaking (command history):** `runningSince` replaces `startedAt` in `/v1`, the SDK, MCP, and `wssp sandbox ps --all --json`. Update callers that read `startedAt`.
 
 ### Fixed
 
-- Owners can retry a stop, destroy or live operation cancel after the server refuses an accepted request before sending it to the host.
-- Sandbox updates and cleanup check current authority after waiting for locks. Expired browser sessions cannot leave behind newly minted API keys or agent tokens.
+- Owners can retry a stop, destroy or live operation cancel with a new idempotency key after the server refuses an accepted request before sending it to the host.
 - MCP pool deletion returns success when it removes the caller's own selected-pool grant.
-
-### Rollback notes
-
-- An older server refuses pending sandbox stop, destroy, and operation cancel requests accepted with an MCP OAuth grant. After upgrading again, submit a fresh request.
 
 ## 1.7.0 - 2026-12-12
 
