@@ -32,7 +32,7 @@ it("keeps direct relay sends in the update-channel corpus", () => {
   expect(tags.sort()).toEqual(updateBypasses);
 });
 
-it("requires a released-parser decision for every server control and binary tag", () => {
+it("requires a parser decision for every server control and binary tag", () => {
   expectTypeOf<keyof typeof corpus.decisions>().toEqualTypeOf<ServerControlMessage["type"]>();
   expectTypeOf<(typeof binaryTags)[number]>().toEqualTypeOf<
     (StreamBinaryMetadata | TerminalDataMetadata | ChannelDataMetadata)["type"]
@@ -41,8 +41,8 @@ it("requires a released-parser decision for every server control and binary tag"
   const control = corpus.samples.filter((sample) => sample.family === "json");
   const emitted = new Set(control.map((sample) => sample.tag));
   for (const [tag, decision] of Object.entries(corpus.decisions)) {
-    expect(decision.kind, tag).toBe(tag === "sandbox.state" ? "not-sent" : "released-parse");
-    expect(emitted.delete(tag), tag).toBe(decision.kind === "released-parse");
+    expect(decision.kind, tag).toBe(tag === "sandbox.state" ? "not-sent" : "parse");
+    expect(emitted.delete(tag), tag).toBe(decision.kind === "parse");
   }
   expect([...emitted]).toEqual([]);
 

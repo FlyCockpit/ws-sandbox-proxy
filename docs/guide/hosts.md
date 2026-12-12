@@ -1582,24 +1582,11 @@ vCPU or the chosen storage pool's committed GiB, whichever is fullest); see
 
 ### Upgrade order
 
-Upgrade the server first, then the hosts. Each server landing checks
-compatibility with the newest released daemon. Release preflight checks that a
-daemon one release ahead of its server can connect.
-
-- **Newer server, older host** (server 1.6, daemon 1.5): served as before.
-- **Newer host, older server** (daemon 1.6, server 1.5.x): the daemon
-  connects and works. A daemon offers the relay subprotocol
-  `ws-sandbox-proxy.relay.v1.hello2` next to `ws-sandbox-proxy.relay.v1`.
-  Servers from 1.6 on select `hello2` and ignore hello capabilities they do
-  not know; a 1.5.x server selects the plain token, and the daemon then
-  advertises only the capabilities 1.5.0 knows. A feature a 1.5.x server
-  cannot use simply stays off until you upgrade the server. A 1.6 daemon
-  against a 1.5.x server leaves out `image.bootIdentity`; 1.5.x servers never
-  ask for it.
-
-For wider version gaps, check the release notes and follow the server-first
-upgrade order. A reverse proxy in front of the server must pass the
-`Sec-WebSocket-Protocol` header through unchanged for the WebSocket upgrade.
+Schedule the server and host upgrades together. Upgrade the server first and
+then install its matching `wssp` version on each host. An older daemon on the
+same relay protocol gets an update message and cannot register for workloads.
+A reverse proxy in front of the server must pass the `Sec-WebSocket-Protocol`
+header through unchanged for the WebSocket upgrade.
 
 ### Host updates and template images
 
@@ -1619,8 +1606,8 @@ is created from such a revision. If no eligible host is left, the
 create fails with `sandbox.host_capability_missing` (`capability:
 "image.bootIdentity"`) instead of waiting; template builds end with
 `build_placement_failed` or `build_verify_failed` and detail
-`host_capability_missing`. Update the host (`wssp host update`, or **Update** on
-the dashboard); its next connection lifts the refusal. The host page shows
+`host_capability_missing`. [Upgrade the host](#by-hand) if it needs a newer
+release to provide the capability. The host page shows
 **Template images** for each connected host. Existing revisions keep running on every
 host, except capture/build revisions captured on a host whose latest confirmed
 dashboard update before the capture installed 1.5.0 or later: the upgrade marks
@@ -1632,10 +1619,10 @@ never refused for this: its disk already has its identity.
 ### Dashboard updates
 
 The host owner can press **Update** on a host or **Update all** on the hosts
-page. Updates require an online host running an older daemon, an eligible
-self-replacing installation under `wssp-host.service`, and permission from both
-the host and dashboard policies. The server offers its own release version.
-Same-version updates and downgrades are refused.
+page. Updates require an online relay session, an eligible self-replacing
+installation under `wssp-host.service`, and permission from both the host
+and dashboard policies. The server offers its own release version. An
+older daemon refused on the current protocol needs a [manual upgrade](#by-hand).
 
 1. The host downloads the release from its pinned origin. It checks its own
    `sha256.sum` against the digest offered by the server and the archive, then
@@ -1746,9 +1733,9 @@ connects. Two limits apply:
   commands may stop. Preserve journals and reconcile uncertain outcomes.
 - A command longer than `quiesce_max` is stopped at restart.
 
-Full relay sessions require the matching protocol and capability set. Older hosts
-with update channel 1 may instead connect in update-only mode; other unsupported
-versions or capabilities are refused.
+Full relay sessions require the current relay protocol and a daemon release
+at least as recent as the server's. A daemon on an older relay protocol can
+connect in update-only mode with a valid channel 1 hello.
 
 For maintenance (a reboot, an Incus upgrade), drain first so no new sandbox
 lands here, then reload: `wssp host drain`, then

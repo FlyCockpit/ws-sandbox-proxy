@@ -27,6 +27,7 @@ import {
   vmSizeSchema,
 } from "@wssp/sandbox-contracts";
 import helloFixture from "../../../../crates/sandbox-protocol/fixtures/control_hello_daemon.json";
+import { SERVER_VERSION } from "../version.js";
 import {
   encodeBinaryFrame,
   encodeTerminalDataFrame,
@@ -365,6 +366,7 @@ export class FakeNodeDaemon {
       daemon: {
         hostId: this.identity.hostId,
         label: "c57-fake-daemon",
+        version: `${SERVER_VERSION}+fixture`,
         capabilities: {
           protocolVersion: SANDBOX_RELAY_PROTOCOL_VERSION,
           binaryFrames: true,

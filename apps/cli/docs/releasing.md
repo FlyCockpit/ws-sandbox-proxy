@@ -66,11 +66,6 @@ archive. `gh attestation verify` remains the manual provenance check below.
 # 2. Merge that change to the default branch.
 # 3. In GitHub Actions, run the root "Release" workflow from the default
 #    branch with: version = v1.0.1
-# 4. In the first commit after the final release tag, bump the released-daemon
-#    record and re-record its hello, and add the release to the released-server
-#    list; see "Released server compatibility" and "Released daemon
-#    compatibility" below. The current release must name the same tag and
-#    commit in both records.
 ```
 
 The workflow validates that it is running from the default branch, that the
@@ -129,77 +124,18 @@ names the source build (`cargo install --git … --rev <commit>` when the image
 carries its commit in `BUILD_VERSION`). Point `WSSP_CLI_RELEASE_BASE_URL` at a
 mirror to install before the release exists.
 
-## Relay compatibility policy
+## Daemon upgrades
 
-1. **Guaranteed on every landing.** The server on main serves the newest
-   released daemon. PR checks, the landing train, and release preflight run
-   `pnpm test:released-daemon`.
-2. **Supported one release ahead.** A daemon one release ahead of its server
-   can connect. Release preflight, including dry runs, runs
-   `pnpm test:released-server`.
-3. **Other version combinations.** Follow the release notes and upgrade the
-   server before its hosts.
-   [Upgrade order](../../../docs/guide/hosts.md#upgrade-order)
-
-### Released server compatibility
-
-`pnpm test:released-server` verifies that the previous release's server accepts
-the newer daemon's hello. For each release listed in
-`packages/config/src/released-server.json`, it extracts the pinned commit,
-installs from its lockfile, and asks the server's code which subprotocol it
-selects for the daemon's offer and whether it accepts each full hello this tree's daemon
-sends in that dialect (the most complete hellos, kept in
-`crates/sandbox-protocol/fixtures/released_server_hello.json` and checked
-against the daemon code by
-`cargo test -p sandbox-protocol --test released_server_hello`).
-
-After a release is published, add it to the list (`version`, `tag`,
-`commit` = `git rev-parse vX.Y.Z^{commit}`) in a normal follow-up commit. Until
-then the check keeps testing the earlier releases, which stays valid; nothing
-turns red in between. Keep 1.5.0 in the list while the daemon still sends its
-strict (1.5.0) hello: it is the only release that selects the plain token.
-
-### Released daemon compatibility
-
-The server on main must keep serving the newest released daemon
-([released daemon compatibility](../../../docs/testing.md#released-daemon-compatibility)).
-The release workflow's `node-released-daemon` job runs `pnpm test:released-daemon`
-before anything is built, so a release whose server cannot serve the previous
-release's daemons never ships. After the release is published:
-
-```sh
-# packages/config/src/released-daemon/released-daemon.json:
-#   previous = the entire old current (including hostCapabilities)
-#   current = { version, tag, commit, hostCapabilities of the new tag }
-pnpm test:released-daemon --record   # records hello-<version>.json (not in CI)
-pnpm test:released-daemon            # must pass with the new record
-```
-
-Commit the record and hello together. Keep `hello-1.4.1.json` as the permanent
-negative vector. Review the expected capability verdict independently, and
-reconcile the documented main-only hello-key tables as advertisements ship.
-Re-record the tree hello with `pnpm test:released-daemon --role main --record`;
-main's version and machine-derived update metadata are normalized.
-
-Freshness requires `record.current.tag` to be the newest final `v*` tag
-reachable from HEAD, where a release tagged at HEAD itself may be counted or
-not. Prereleases and tags on other branches do not affect it. Release re-runs
-and older-release retries keep the baseline of their original commit. Prepare
-the bump from the tagged tree and include it in the first descendant commit.
-There is no remote newest-tag lookup. GitHub Actions requires full history and
-tags (`fetch-depth: 0`). A tag-free gate checkout uses the pinned commit when
-it has the object. A checkout missing that object fetches the named tag from
-the canonical GitHub repository and verifies it against the pin.
-The compatibility jobs use stable Rust and cache by compiler version and record
-hash. If stable stops compiling an old tag, pin this job's toolchain; never skip
-its compatibility cases.
+Upgrade the server and its hosts together. The server refuses workload
+registration from older daemon releases and tells the operator to update
+`wssp`. A daemon restored by the updater must still read the saved update
+state. See [Upgrade order](../../../docs/guide/hosts.md#upgrade-order).
 
 ## Failed or partial releases
 
 Re-running a failed release run is safe, with **Re-run failed jobs** or **Re-run
 all jobs**. Real releases run one at a time (one concurrency group for all
-versions). The daemon baseline check is per commit: a tag at the run's HEAD
-and newer tags on other branches do not make the run's record stale.
+versions).
 
 - **Failed before `publish-cli-release`** (tests, builds, scans, the draft,
   staging): nothing users see changed. At most a hidden draft release, untagged

@@ -1,5 +1,4 @@
-//! Copied with its fixture into the released crate by the released-daemon harness.
-//! Keep imports limited to APIs exported by v1.5.0 and std/serde/serde_json.
+//! Replays frames produced by the server's relay encoders.
 use sandbox_protocol::{
     parse_binary_frame, parse_channel_frame, parse_server_control,
     parse_server_control_for_version, parse_terminal_frame,
@@ -40,7 +39,7 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
 fn check_json(sample: &Sample) -> Result<(), String> {
     let text = sample.text.as_deref().ok_or("missing text")?;
     let input: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
-    // The versioned API is the compatibility contract. KeyControl also uses
+    // The relay uses the versioned API. KeyControl also uses
     // the unversioned entry point.
     for (entry, result) in [
         ("versioned", parse_server_control_for_version(text, "1.0")),
@@ -59,7 +58,7 @@ fn check_json(sample: &Sample) -> Result<(), String> {
 
 // These serde defaults use skip_serializing_if, so absence and false are the
 // same parsed meaning. No blanket false/zero/empty normalization is safe: that
-// would hide an unknown field silently discarded by a tolerant released parser.
+// would hide an unknown field silently discarded by a tolerant parser.
 fn skipped_false(tag: &str, path: &[&str], value: &Value) -> bool {
     value == &Value::Bool(false)
         && matches!(
@@ -189,7 +188,7 @@ fn check_binary(sample: &Sample) -> Result<(), String> {
 }
 
 #[test]
-fn released_parser_accepts_the_server_frame_corpus() {
+fn daemon_parser_accepts_the_server_frame_corpus() {
     let corpus: Corpus = serde_json::from_str(include_str!("../fixtures/server_frame_corpus.json"))
         .expect("decode server frame corpus");
     assert_eq!(corpus.version, 1, "unsupported corpus version");

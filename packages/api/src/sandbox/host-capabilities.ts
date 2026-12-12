@@ -22,23 +22,6 @@ import { HOST_CAPABILITIES, type HostCapability } from "@wssp/sandbox-contracts"
  */
 export { HOST_CAPABILITIES, type HostCapability };
 
-/** Capabilities the released daemon cannot prove. Published images may require none of these. */
-export const UNRELEASED_HOST_CAPABILITIES: readonly HostCapability[] = [];
-
-/**
- * Hello key additions require an explicit compatibility decision. The fixture key-diff
- * test keeps these main-only tables exact; the source scan also checks optional keys
- * absent from BOTH recorded hellos. Values name the rule handling an absent key.
- */
-export const MAIN_ONLY_HELLO_CAPABILITIES: Readonly<Record<string, string>> = {};
-export const MAIN_ONLY_HELLO_FIELDS: Readonly<Record<string, string>> = {};
-export const OPTIONAL_HELLO_CAPABILITIES: Readonly<Record<string, string>> = {
-  nestedVirt: "host-hello/session-manager: absent is false; launchNestedVirtVerdict refuses opt-in",
-  nestedVirtForOthers: "host-hello/session-manager: absent is false; node owner consent required",
-  nestedVirtReason: "host-hello: absent omits the optional diagnostic stash",
-  tunnel: "host-hello/session-manager: absent is null/undefined; optional tunnel support degrades",
-};
-
 /** The admission runtimes that can boot guests. */
 export function runtimeBootsGuests(runtimeKind: string): boolean {
   return runtimeKind === "fake" || runtimeKind === "incus_kvm";
@@ -48,10 +31,7 @@ export function runtimeBootsGuests(runtimeKind: string): boolean {
  * Per capability: the admitted (`host.admission`) and hello-stash feature
  * keys, the version admitted, whether a hello advertises it, and the first
  * RELEASE whose daemon implements it without advertising it (null: only the
- * advertisement counts). The release floor is how a server change keeps
- * serving the newest released daemon (`packages/config/src/released-daemon`,
- * `pnpm test:released-daemon`): a capability a released daemon implements but
- * never advertises gets its release here, never at a call site.
+ * advertisement counts).
  */
 const FEATURES: Record<
   HostCapability,

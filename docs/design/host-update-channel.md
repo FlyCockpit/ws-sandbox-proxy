@@ -46,11 +46,14 @@ as `'\''`.
 
 The server classifies before parsing the full hello:
 
-- The current protocol version uses the strict full hello and a full session.
-- An older numeric major.minor version at least `1.0`, with a valid frozen
-  subset and channel 1, gets an update-only session.
-- Newer or unknown versions, and older versions without a valid channel 1
-  hello, are refused. A newer host needs a server upgrade.
+- The current protocol version gets a full session after the full hello
+  validates and the daemon reports at least the server's release version.
+  An older daemon on the same protocol is told to update `wssp` manually.
+- An older numeric major.minor protocol version at least `1.0` gets an
+  update-only session with a valid frozen subset and channel 1. The server
+  tells other hosts on that older protocol to update `wssp`.
+- A newer protocol requires a server upgrade. Unknown protocol versions
+  are refused.
 
 The server replies to an update-only hello with `hello.update_only`:
 `{type, protocolVersion, updateChannel, serverVersion, connectionEpoch}`.

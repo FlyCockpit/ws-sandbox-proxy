@@ -4440,9 +4440,11 @@ export class SandboxRelaySessionManager {
         session.socket,
         classified.reason === "newer_than_server"
           ? "Upgrade the server."
-          : offeredVersion === this.currentProtocolVersion
-            ? UNPARSED_CONTROL_FRAME_MESSAGE
-            : "Unsupported sandbox relay protocol version.",
+          : classified.reason === "update_wssp"
+            ? `Please update wssp to ${SERVER_VERSION} or newer.`
+            : offeredVersion === this.currentProtocolVersion
+              ? UNPARSED_CONTROL_FRAME_MESSAGE
+              : "Unsupported sandbox relay protocol version.",
       );
       this.removeSession(session.socket, now);
       return;

@@ -5,9 +5,6 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./released-daemon": {
-      "default": "./src/released-daemon/index.ts"
-    },
     "./tsconfig.base.json": "./tsconfig.base.json",
     "./biome.json": "./biome.json",
     "./postcss.config.mjs": "./postcss.config.mjs",

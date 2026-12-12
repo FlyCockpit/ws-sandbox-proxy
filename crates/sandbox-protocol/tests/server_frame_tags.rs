@@ -105,7 +105,7 @@ fn rust_variants_equal_the_closed_server_decisions() {
     assert_eq!(rust, typescript);
     let samples = corpus["samples"].as_array().expect("samples array");
     for (name, decision) in decisions {
-        if decision["kind"] == "released-parse" {
+        if decision["kind"] == "parse" {
             assert!(
                 samples.iter().any(|sample| {
                     sample["family"] == "json" && sample["tag"].as_str() == Some(name.as_str())

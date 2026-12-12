@@ -3,6 +3,7 @@ import {
   hostStaticCapacityV11Schema,
   VM_SIZE_LIMITS,
 } from "@wssp/sandbox-contracts";
+import { SERVER_VERSION } from "../version.js";
 
 /** Strict wire doubles share the same static tuple as seedLaunchHost. */
 export function capacityFixture(hostId: string) {
@@ -40,6 +41,7 @@ export function helloFixture(hostId: string, terminal = false) {
     daemon: {
       hostId,
       label: "Fixture host",
+      version: `${SERVER_VERSION}+fixture`,
       capabilities: {
         protocolVersion: "1.0",
         binaryFrames: true,

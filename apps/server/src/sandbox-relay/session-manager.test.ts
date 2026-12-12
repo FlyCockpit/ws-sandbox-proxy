@@ -46,6 +46,7 @@ import { mockDeep } from "vitest-mock-extended";
 import { WebSocket, WebSocketServer } from "ws";
 import expiryStop from "../../../../crates/sandbox-protocol/fixtures/control_expiry_stop_dispatch.json";
 import downloadRecovery from "../../../../crates/sandbox-protocol/fixtures/download_recovery.json";
+import { SERVER_VERSION } from "../version.js";
 import { blocklistDigest } from "./egress-blocklist.js";
 import {
   gate,
@@ -770,8 +771,28 @@ describe("ordered socket authority", () => {
     expect(host.sends.some((s) => JSON.parse(s).type === "hello.ok")).toBe(false);
     expect(store.hosts.get("host-1")!.connectionEpoch).toBe(0);
   });
-  // Servers from 1.6 on: a newer daemon's unknown capability never locks it
-  // out, and the dropped key reaches neither storage nor the hello.ok echo.
+  it.each([["1.5.0"], [undefined]])(
+    "tells a daemon reporting %s to update before registering on the current protocol",
+    async (version) => {
+      const host = socket();
+      const hello = helloFixture("host-1");
+      manager.handleTextFrame(
+        host,
+        JSON.stringify({ ...hello, daemon: { ...hello.daemon, version } }),
+      );
+      await manager.drain(host);
+      expect(host.sends.map((s) => JSON.parse(s))).toEqual([
+        {
+          type: "protocol.error",
+          failure: "protocol_error",
+          message: `Please update wssp to ${SERVER_VERSION} or newer.`,
+        },
+      ]);
+      expect(host.closes).toEqual([{ code: 1002, reason: "protocol_error" }]);
+      expect(store.hosts.get("host-1")!.connectionEpoch).toBe(0);
+    },
+  );
+  // Dropped capability keys reach neither storage nor the hello.ok echo.
   it("registers a hello with an unknown capability and drops the key", async () => {
     const host = socket();
     manager.handleTextFrame(
@@ -1537,7 +1558,7 @@ describe("ordered socket authority", () => {
     store.hosts.get("host-1")!.label = "Owner label";
     const host = socket();
     const hello = JSON.parse(helloFrame("host-1"));
-    hello.daemon.version = "0.9.1";
+    hello.daemon.version = SERVER_VERSION;
     hello.daemon.capabilities.runtimeKind = "incus_kvm";
     hello.daemon.capabilities.egressPolicy = true;
     manager.handleTextFrame(host, JSON.stringify(hello));
@@ -1546,7 +1567,7 @@ describe("ordered socket authority", () => {
     expect(row.status).toBe("CONNECTED");
     expect(row.label).toBe("Owner label");
     expect(row.daemonRuntime).toBe("INCUS_KVM");
-    expect(row.daemonVersion).toBe("0.9.1");
+    expect(row.daemonVersion).toBe(SERVER_VERSION);
     expect(row.egressEnforcement).toBe(true);
   });
 
@@ -3602,16 +3623,13 @@ function allocationFixture() {
 }
 
 it.each([
-  ["1.5.0", undefined, ["image.bootIdentity"]],
-  ["1.6.0-dev", 1, ["image.bootIdentity"]],
-  ["1.4.1", undefined, []],
-  ["1.5.0-rc.1", undefined, []],
+  [undefined, []],
+  [1, ["image.bootIdentity"]],
 ] as const)(
-  "the relay create backstop admits image.bootIdentity from hello %s (advertised %s)",
-  async (version, bootIdentity, expected) => {
+  "the relay create backstop respects image.bootIdentity advertisement %s",
+  async (bootIdentity, expected) => {
     const host = socket();
     const hello = JSON.parse(helloFrame("host-1"));
-    hello.daemon.version = version;
     if (bootIdentity) hello.daemon.capabilities.bootIdentity = bootIdentity;
     manager.handleTextFrame(host, JSON.stringify(hello));
     await manager.drain(host);
@@ -5100,7 +5118,7 @@ describe("frozen host update channel", () => {
           message:
             version === "3.0"
               ? "Upgrade the server."
-              : "Unsupported sandbox relay protocol version.",
+              : `Please update wssp to ${SERVER_VERSION} or newer.`,
         }),
       );
     }

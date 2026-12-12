@@ -1,18 +1,7 @@
-//! A newer daemon never locks itself out of an older server.
-//!
-//! Builds the most complete hellos this daemon can send (every field set, by
-//! exhaustive struct literals: a new field does not compile until it is set
-//! here), in both dialects:
-//! - `hello2`: what a server that selected `SANDBOX_RELAY_HELLO2_SUBPROTOCOL`
-//!   (1.6 and later) receives;
-//! - `strict`: what a server that selected the plain relay token (released
-//!   1.5.x) receives, i.e. `DaemonCapabilities::for_strict_server`.
-//!
-//! The result must equal `fixtures/released_server_hello.json`.
-//! `pnpm test:released-server` parses the `strict` hellos with the parser of
-//! the released server (built from its tag) and the `hello2` hellos with this
-//! tree's server. Re-record after an intended change with
-//! `WSSP_RECORD_RELEASED_SERVER_HELLO=1 cargo test -p sandbox-protocol --test released_server_hello`
+//! Generates the maximal daemon hellos and checks the current wire fixture.
+//! The server parses the same fixture in `relay-hello.test.ts`.
+//! Re-record after an intended change with
+//! `WSSP_RECORD_DAEMON_HELLO_VARIANTS=1 cargo test -p sandbox-protocol --test daemon_hello_variants`
 //! (then `pnpm exec biome format --write` the fixture).
 
 use sandbox_protocol::{
@@ -26,11 +15,10 @@ use sandbox_protocol::{
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-const FIXTURE: &str = "fixtures/released_server_hello.json";
+const FIXTURE: &str = "fixtures/control_hello_daemon_variants.json";
 
 /// Hello variants: together they send every `RuntimeKind` and
-/// `NestedVirtReason` (enum domains are frozen by
-/// `every_enum_a_hello_carries_keeps_its_released_domain`).
+/// `NestedVirtReason`.
 fn variants() -> Vec<(RuntimeKind, Option<NestedVirtReason>)> {
     vec![
         (RuntimeKind::IncusKvm, None),
@@ -41,162 +29,6 @@ fn variants() -> Vec<(RuntimeKind, Option<NestedVirtReason>)> {
         ),
         (RuntimeKind::IncusKvm, Some(NestedVirtReason::NodePolicy)),
     ]
-}
-
-/// The wire spelling of one enum value.
-fn wire<T: serde::Serialize>(value: T) -> String {
-    serde_json::to_value(value)
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
-/// Invariant: an enum a hello carries never gains a value, because a released
-/// server (1.5.x strict, and 1.6+ for known keys) refuses an unknown value. A
-/// widening is a new key instead. Each list is built by an exhaustive `match`
-/// (a new variant does not compile until it is added here) and must equal the
-/// domain the v1.5.0 server accepts.
-#[test]
-fn every_enum_a_hello_carries_keeps_its_released_domain() {
-    use sandbox_protocol::capacity_v11::{CapacitySource, StorageHealth, StorageReason};
-    use sandbox_protocol::{PendingActionKind, RemoteUpdates, UpdateMethod};
-    fn domain<T: Clone + serde::Serialize>(all: &[T], check: fn(&T)) -> Vec<String> {
-        all.iter().for_each(check);
-        all.iter().cloned().map(wire).collect()
-    }
-    let cases: Vec<(&str, Vec<String>, &[&str])> = vec![
-        (
-            "runtimeKind",
-            domain(
-                &[
-                    RuntimeKind::Fake,
-                    RuntimeKind::IncusKvm,
-                    RuntimeKind::Unsupported,
-                ],
-                |v| match v {
-                    RuntimeKind::Fake | RuntimeKind::IncusKvm | RuntimeKind::Unsupported => {}
-                },
-            ),
-            &["fake", "incus_kvm", "unsupported"],
-        ),
-        (
-            "nestedVirtReason",
-            domain(
-                &[
-                    NestedVirtReason::NodePolicy,
-                    NestedVirtReason::RuntimeUnsupported,
-                    NestedVirtReason::KernelDisabled,
-                ],
-                |v| match v {
-                    NestedVirtReason::NodePolicy
-                    | NestedVirtReason::RuntimeUnsupported
-                    | NestedVirtReason::KernelDisabled => {}
-                },
-            ),
-            &["node_policy", "runtime_unsupported", "kernel_disabled"],
-        ),
-        (
-            "channels.kinds",
-            domain(
-                &[
-                    ChannelKind::Pty,
-                    ChannelKind::Exec,
-                    ChannelKind::Tcp,
-                    ChannelKind::Unix,
-                ],
-                |v| match v {
-                    ChannelKind::Pty | ChannelKind::Exec | ChannelKind::Tcp | ChannelKind::Unix => {
-                    }
-                },
-            ),
-            &["pty", "exec", "tcp", "unix"],
-        ),
-        (
-            "update.remote",
-            domain(&[RemoteUpdates::Allowed, RemoteUpdates::Off], |v| match v {
-                RemoteUpdates::Allowed | RemoteUpdates::Off => {}
-            }),
-            &["allowed", "off"],
-        ),
-        (
-            "update.method",
-            domain(
-                &[
-                    UpdateMethod::SelfReplace,
-                    UpdateMethod::Homebrew,
-                    UpdateMethod::Cargo,
-                    UpdateMethod::Unknown,
-                ],
-                |v| match v {
-                    UpdateMethod::SelfReplace
-                    | UpdateMethod::Homebrew
-                    | UpdateMethod::Cargo
-                    | UpdateMethod::Unknown => {}
-                },
-            ),
-            &["self-replace", "homebrew", "cargo", "unknown"],
-        ),
-        (
-            "update.pendingAction.kind",
-            domain(&[PendingActionKind::GuardInstall], |v| match v {
-                PendingActionKind::GuardInstall => {}
-            }),
-            &["guard_install"],
-        ),
-        (
-            "storagePools.health",
-            domain(
-                &[StorageHealth::Healthy, StorageHealth::Unavailable],
-                |v| match v {
-                    StorageHealth::Healthy | StorageHealth::Unavailable => {}
-                },
-            ),
-            &["healthy", "unavailable"],
-        ),
-        (
-            "storagePools.reason",
-            domain(
-                &[
-                    StorageReason::Missing,
-                    StorageReason::Identity,
-                    StorageReason::Permission,
-                    StorageReason::Unsupported,
-                    StorageReason::Io,
-                    StorageReason::Incomplete,
-                ],
-                |v| match v {
-                    StorageReason::Missing
-                    | StorageReason::Identity
-                    | StorageReason::Permission
-                    | StorageReason::Unsupported
-                    | StorageReason::Io
-                    | StorageReason::Incomplete => {}
-                },
-            ),
-            &[
-                "missing",
-                "identity",
-                "permission",
-                "unsupported",
-                "io",
-                "incomplete",
-            ],
-        ),
-        (
-            "storagePools.capacitySource",
-            domain(
-                &[CapacitySource::Implicit, CapacitySource::Explicit],
-                |v| match v {
-                    CapacitySource::Implicit | CapacitySource::Explicit => {}
-                },
-            ),
-            &["implicit", "explicit"],
-        ),
-    ];
-    for (name, actual, released) in cases {
-        assert_eq!(actual, released, "{name}: the released server's domain");
-    }
 }
 
 /// Every capability on. Nested virtualization on excludes a reason, so the
@@ -286,10 +118,8 @@ fn capabilities(runtime_kind: RuntimeKind, reason: Option<NestedVirtReason>) -> 
 
 /// The update channel block (index into `control_host_update.json`
 /// `helloUpdate`), the VM capacity and the storage pools come from the shared
-/// fixtures, which hold values valid in every release. Their structs are
-/// destructured without `..`: a new field does not compile until this test
-/// sets it (a strict 1.5.x server refuses unknown keys there too, and those
-/// objects are strict on every server).
+/// fixtures. Their structs are destructured without `..` so a new field
+/// must be accounted for here.
 fn hello(capabilities: DaemonCapabilities, update: usize) -> Value {
     let base: Value =
         serde_json::from_str(include_str!("../fixtures/control_hello_daemon.json")).unwrap();
@@ -431,7 +261,7 @@ fn the_strict_hellos_use_exactly_the_frozen_keys_and_the_fixture_is_current() {
     }
 
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
-    if std::env::var_os("WSSP_RECORD_RELEASED_SERVER_HELLO").is_some() {
+    if std::env::var_os("WSSP_RECORD_DAEMON_HELLO_VARIANTS").is_some() {
         std::fs::write(&path, serde_json::to_string_pretty(&hellos).unwrap() + "\n").unwrap();
     }
     let recorded: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

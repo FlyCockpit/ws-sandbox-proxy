@@ -3,12 +3,41 @@ import { z } from "zod";
 export const UPDATE_CHANNEL_VERSION = 1;
 /** Must equal sandbox_runtime::guard::GUARD_VERSION of this release. */
 export const RELEASE_GUARD_VERSION = 2;
-export const updateVersionSchema = z
+const releaseVersionSchema = z
   .string()
-  .max(64)
+  .max(128)
   .regex(
     /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/,
   );
+export const updateVersionSchema = releaseVersionSchema.max(64);
+
+/** Semver ordering, including numeric prerelease identifiers; build metadata has no precedence. */
+export function compareReleaseVersions(a: string, b: string): number | null {
+  if (!releaseVersionSchema.safeParse(a).success || !releaseVersionSchema.safeParse(b).success)
+    return null;
+  const parts = (v: string) => v.split("+")[0]!.split(/-(.*)/s);
+  const [ac, ap] = parts(a);
+  const [bc, bp] = parts(b);
+  const aa = ac!.split(".").map(BigInt);
+  const bb = bc!.split(".").map(BigInt);
+  for (let i = 0; i < 3; i++) if (aa[i] !== bb[i]) return aa[i]! < bb[i]! ? -1 : 1;
+  if (ap === undefined || bp === undefined) return ap === bp ? 0 : ap === undefined ? 1 : -1;
+  const ai = ap.split(".");
+  const bi = bp.split(".");
+  for (let i = 0; i < Math.max(ai.length, bi.length); i++) {
+    const x = ai[i];
+    const y = bi[i];
+    if (x === y) continue;
+    if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
+    const xn = /^\d+$/.test(x);
+    const yn = /^\d+$/.test(y);
+    if (xn && yn) return BigInt(x) < BigInt(y) ? -1 : 1;
+    if (xn !== yn) return xn ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
 export const hostUpdateIdSchema = z.string().regex(/^[A-Za-z0-9_-]{21}[AQgw]$/);
 /** Structured owner action; shell arguments are constrained before composing a command. */
 export const hostGuardInstallSchema = z

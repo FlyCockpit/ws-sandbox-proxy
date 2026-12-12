@@ -184,7 +184,6 @@ pub fn valid_lease_ceiling(value: Option<u64>) -> bool {
 /// daemon advertises only these ([`DaemonCapabilities::for_strict_server`]).
 /// Frozen: servers from 1.6 on select [`crate::SANDBOX_RELAY_HELLO2_SUBPROTOCOL`]
 /// and ignore keys they do not know, so a new capability is never added here.
-/// Checked against the released parser by `pnpm test:released-server`.
 pub const STRICT_SERVER_CAPABILITY_KEYS: &[&str] = &[
     "protocolVersion",
     "binaryFrames",

@@ -2105,12 +2105,8 @@ type PreparedSession = (RelaySocket, HostObservation, bool, HelloDialect);
 
 /// Which hello the server accepts, from the subprotocol it selected.
 ///
-/// Invariant: a newer daemon never locks itself out of an older server. A
-/// released 1.5.x server refuses every `daemon.capabilities` key it does not
-/// know and selects the plain relay token; servers from 1.6 on drop unknown
-/// keys and select the hello2 token. Anything but the hello2 token
-/// (including a proxy that hides the header; the handshake already refuses a
-/// token this daemon did not offer) means strict, which only withholds offers.
+/// The hello2 token selects the full capability list. The plain token or a
+/// missing protocol header selects the restricted list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HelloDialect {
     /// Advertise every capability.
@@ -8157,12 +8153,8 @@ mod tests {
         }
     }
 
-    /// Invariant: a newer daemon never locks itself out of an older server.
-    /// It offers the tolerant hello first; a server that selects it gets every
-    /// capability (here `bootIdentity`), a server that selects the plain token
-    /// (released 1.5.x) gets only the frozen 1.5.0 keys, and that registration
-    /// proceeds. The released parser itself is checked by
-    /// `pnpm test:released-server`.
+    /// The tolerant hello advertises every capability (here `bootIdentity`).
+    /// The plain token selects the restricted hello.
     #[cfg(unix)]
     #[test]
     fn the_hello_follows_the_subprotocol_the_server_selected() {

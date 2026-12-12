@@ -9,6 +9,7 @@ import {
   type CredentialSpecRefV11,
   capacityReasonSchema,
   channelsCapabilitySchema,
+  compareReleaseVersions,
   credentialSpecRefV11Schema,
   credentialTeardownOriginSchema,
   type DispatchBuildV11,
@@ -88,6 +89,7 @@ import {
   vmSizeSchema,
 } from "@wssp/sandbox-contracts";
 import { z } from "zod";
+import { SERVER_VERSION } from "../version.js";
 import {
   agentPolicyFields,
   HOST_CONTROL_MAX_BYTES,
@@ -104,6 +106,7 @@ const hostHelloV11Schema = baseHostHelloV11Schema.safeExtend({
       .refine(validAgentPolicy),
   }),
 });
+const daemonReleaseSchema = z.object({ daemon: z.object({ version: z.string() }) });
 
 import channelLimits from "../../../../packages/config/src/sandbox-channel-limits.json";
 import commandLimits from "../../../../packages/config/src/sandbox-command-limits.json";
@@ -2174,7 +2177,7 @@ export function classifyRelayHello(
 ):
   | { kind: "full"; hello: z.infer<typeof hostHelloV11Schema> }
   | { kind: "update_only"; hello: z.infer<typeof frozenRelayHelloSchema> }
-  | { kind: "refuse"; reason: "unsupported" | "newer_than_server" } {
+  | { kind: "refuse"; reason: "unsupported" | "update_wssp" | "newer_than_server" } {
   const version =
     raw && typeof raw === "object" && "protocolVersion" in raw ? raw.protocolVersion : null;
   const numeric = (v: unknown) =>
@@ -2195,6 +2198,13 @@ export function classifyRelayHello(
   if (compare > 0) return { kind: "refuse", reason: "newer_than_server" };
   if (compare === 0) {
     const parsed = hostHelloV11Schema.safeParse(raw);
+    // Read the advertised release even if an older hello fails today's schema.
+    const release = daemonReleaseSchema.safeParse(raw);
+    const order = release.success
+      ? compareReleaseVersions(release.data.daemon.version, SERVER_VERSION)
+      : null;
+    if (order === -1 || (parsed.success && order === null))
+      return { kind: "refuse", reason: "update_wssp" };
     return parsed.success
       ? { kind: "full", hello: parsed.data }
       : { kind: "refuse", reason: "unsupported" };
@@ -2202,5 +2212,5 @@ export function classifyRelayHello(
   const frozen = frozenRelayHelloSchema.safeParse(raw);
   return frozen.success
     ? { kind: "update_only", hello: frozen.data }
-    : { kind: "refuse", reason: "unsupported" };
+    : { kind: "refuse", reason: "update_wssp" };
 }

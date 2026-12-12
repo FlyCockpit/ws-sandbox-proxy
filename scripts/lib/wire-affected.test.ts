@@ -61,15 +61,7 @@ describe("the closure", () => {
     for (const suite of SUITES) {
       const closure = selector.closures[suite];
       assert.deepEqual(closure.unresolved, [], `${suite}: unresolved imports`);
-      // A computed import makes its whole directory an input. The only one is
-      // the recorded released-daemon hellos (packages/config/src/released-daemon,
-      // `helloFixtureUrl`): every file there is an input of the wire suites,
-      // which is wanted. If another is added, check that its rule is wanted.
-      assert.deepEqual(
-        [...closure.computedDirs].filter((dir) => dir !== "packages/config/src/released-daemon/"),
-        [],
-        `${suite}: computed imports`,
-      );
+      assert.deepEqual([...closure.computedDirs], [], `${suite}: computed imports`);
       const { entries, failOpen } = suiteEntries(suite);
       assert.equal(failOpen, undefined, `${suite}: test files not listed exactly`);
       const [config, ...tests] = entries;

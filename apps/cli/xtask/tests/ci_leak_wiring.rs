@@ -1,7 +1,7 @@
 //! Every Linux CI run of a suite that starts processes goes through the leak
 //! check: each `cargo test` step carries Cargo's target runner
 //! (`target/debug/xtask leak-check --`), and each wire suite
-//! (`pnpm test:cancel-wire`, `pnpm test:relay-chaos*`, `pnpm test:released-daemon`) runs under
+//! (`pnpm test:cancel-wire`, `pnpm test:relay-chaos*`) runs under
 //! `xtask leak-check --`. Exempt, by rule: doctests (rustdoc runs them
 //! without the runner), the vendored russh crate's own tests (another
 //! manifest) and macOS/Windows steps (no subreaper there).
@@ -61,9 +61,8 @@ fn every_process_bearing_ci_suite_runs_under_the_leak_check() {
         for step in steps(&std::fs::read_to_string(&path).expect("workflow")) {
             let other_os =
                 step.contains("runner.os == 'Windows'") || step.contains("runner.os == 'macOS'");
-            let wire = step.contains("pnpm test:cancel-wire")
-                || step.contains("pnpm test:relay-chaos")
-                || step.contains("pnpm test:released-daemon");
+            let wire =
+                step.contains("pnpm test:cancel-wire") || step.contains("pnpm test:relay-chaos");
             if wire {
                 checked += 1;
                 if !step.contains("xtask leak-check --") {

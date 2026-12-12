@@ -1,6 +1,7 @@
 import { isHostHeartbeatFresh } from "@wssp/config/host-status";
 import type { Prisma } from "@wssp/db";
 import {
+  compareReleaseVersions,
   type HelloUpdate,
   type HostUpdateProgress,
   helloUpdateSchema,
@@ -27,31 +28,10 @@ export type HostUpdateFacts = {
   remoteUpdatePolicy: "ALLOWED" | "OFF";
 };
 
-/** Semver ordering, including numeric prerelease identifiers; build metadata has no precedence. */
 export function compareHostVersions(a: string, b: string): number | null {
   if (!updateVersionSchema.safeParse(a).success || !updateVersionSchema.safeParse(b).success)
     return null;
-  const parts = (v: string) => v.split("+")[0]!.split(/-(.*)/s);
-  const [ac, ap] = parts(a);
-  const [bc, bp] = parts(b);
-  const aa = ac!.split(".").map(BigInt);
-  const bb = bc!.split(".").map(BigInt);
-  for (let i = 0; i < 3; i++) if (aa[i] !== bb[i]) return aa[i]! < bb[i]! ? -1 : 1;
-  if (ap === undefined || bp === undefined) return ap === bp ? 0 : ap === undefined ? 1 : -1;
-  const ai = ap.split(".");
-  const bi = bp.split(".");
-  for (let i = 0; i < Math.max(ai.length, bi.length); i++) {
-    const x = ai[i];
-    const y = bi[i];
-    if (x === y) continue;
-    if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
-    const xn = /^\d+$/.test(x);
-    const yn = /^\d+$/.test(y);
-    if (xn && yn) return BigInt(x) < BigInt(y) ? -1 : 1;
-    if (xn !== yn) return xn ? -1 : 1;
-    return x < y ? -1 : 1;
-  }
-  return 0;
+  return compareReleaseVersions(a, b);
 }
 
 /** Installation blockers require an update on the host itself. */

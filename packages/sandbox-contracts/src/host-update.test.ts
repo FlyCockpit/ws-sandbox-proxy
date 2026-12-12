@@ -4,6 +4,7 @@ import hello from "../../../crates/sandbox-protocol/fixtures/control_hello_daemo
 import fixtures from "../../../crates/sandbox-protocol/fixtures/control_host_update.json";
 import guard from "../../../crates/sandbox-protocol/fixtures/release_guard_version.json";
 import {
+  compareReleaseVersions,
   frozenRelayHelloSchema,
   helloUpdateOnlySchema,
   helloUpdateSchema,
@@ -15,8 +16,17 @@ import {
   hostUpdateStateSchema,
   RELEASE_GUARD_VERSION,
   UPDATE_CHANNEL_VERSION,
+  updateVersionSchema,
 } from "./host-update";
 import { hostHelloV11Schema } from "./vm-size";
+
+it.each([64, 65, 99])("orders %i-character releases for daemon registration", (length) => {
+  const prerelease = `1.6.1-${"a".repeat(length - 6)}`;
+  expect(compareReleaseVersions(prerelease, prerelease)).toBe(0);
+  expect(compareReleaseVersions("1.6.0", prerelease)).toBe(-1);
+  expect(compareReleaseVersions(`${prerelease.slice(0, -1)}b`, prerelease)).toBe(1);
+  expect(updateVersionSchema.safeParse(prerelease).success).toBe(length <= 64);
+});
 
 describe("frozen host update channel", () => {
   it("pins the update and release guard versions to the Rust fixtures", () => {

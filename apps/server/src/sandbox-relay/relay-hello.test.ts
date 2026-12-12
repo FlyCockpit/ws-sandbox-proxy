@@ -6,16 +6,22 @@ vi.mock("@wssp/db", async () => ({
 }));
 vi.mock("@wssp/env/server", () => ({ env: {} }));
 
-import hello from "../../../../crates/sandbox-protocol/fixtures/control_hello_daemon.json";
+import helloFixture from "../../../../crates/sandbox-protocol/fixtures/control_hello_daemon.json";
+import variants from "../../../../crates/sandbox-protocol/fixtures/control_hello_daemon_variants.json";
 import updates from "../../../../crates/sandbox-protocol/fixtures/control_host_update.json";
-import released from "../../../../crates/sandbox-protocol/fixtures/released_server_hello.json";
+import { SERVER_VERSION } from "../version.js";
 import { classifyRelayHello } from "./protocol.js";
+
+const hello = {
+  ...helloFixture,
+  daemon: { ...helloFixture.daemon, version: SERVER_VERSION },
+};
 
 it.each(["1.1", "2.0"])(
   "classifies 1.0 with a frozen channel as update-only against %s",
   (current) => {
     expect(classifyRelayHello(updates.frozenHello[0], current).kind).toBe("update_only");
-    expect(classifyRelayHello(hello, current)).toEqual({ kind: "refuse", reason: "unsupported" });
+    expect(classifyRelayHello(hello, current)).toEqual({ kind: "refuse", reason: "update_wssp" });
     expect(
       classifyRelayHello({ ...updates.frozenHello[0], protocolVersion: "3.0" }, current),
     ).toEqual({ kind: "refuse", reason: "newer_than_server" });
@@ -36,9 +42,7 @@ it.each(["0.9", "01.0", "1.00", "1.0\n", "banana", "1", "-1.0", "999999999999999
   },
 );
 
-// Servers from 1.6 on (invariant: a newer daemon never locks itself out of an
-// older server) drop unknown `daemon.capabilities` keys instead of refusing the
-// hello. Dropped keys never reach the parsed hello, so they grant nothing.
+// Unknown capability keys grant nothing, including prototype keys.
 it("drops unknown capability keys and keeps every other part of the hello strict", () => {
   const withCapabilities = (extra: Record<string, unknown>, drop?: string) => {
     const capabilities: Record<string, unknown> = { ...hello.daemon.capabilities, ...extra };
@@ -95,14 +99,12 @@ it("drops unknown capability keys and keeps every other part of the hello strict
     expect(classifyRelayHello(bad, "1.0")).toEqual({ kind: "refuse", reason: "unsupported" });
 });
 
-// The daemon's maximal hellos (crates/sandbox-protocol/tests/released_server_hello.rs):
-// this server accepts both dialects and keeps every capability of the hello2
-// ones. `pnpm test:released-server` checks the released server's side.
-it("accepts the daemon's maximal hellos in both dialects without losing a capability", () => {
-  for (const sent of [...released.hello2, ...released.strict]) {
-    const verdict = classifyRelayHello(sent, "1.0");
+it("accepts the current daemon's maximal hellos in both dialects", () => {
+  for (const sent of [...variants.hello2, ...variants.strict]) {
+    const frame = { ...sent, daemon: { ...sent.daemon, version: SERVER_VERSION } };
+    const verdict = classifyRelayHello(frame, "1.0");
     expect(verdict.kind).toBe("full");
     if (verdict.kind === "full")
-      expect(verdict.hello.daemon.capabilities).toEqual(sent.daemon.capabilities);
+      expect(verdict.hello.daemon.capabilities).toEqual(frame.daemon.capabilities);
   }
 });
