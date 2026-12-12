@@ -48,6 +48,7 @@ import { cancelAction } from "../process-controls";
 import {
   createSandbox,
   getSandbox,
+  killSandbox,
   reconnectSandbox,
   runCommand,
   stopSandbox,
@@ -392,6 +393,54 @@ describe("durable restore wait (§8.3c)", () => {
         errorCode: "credential.needs_login",
       });
     });
+
+    it.each(["promoter", "expirer"] as const)(
+      "a busy restore %s keeps cancel and destroy out of the locked wait",
+      async (winner) => {
+        const f = await poolFixture(db);
+        const { id, operationId } = await waiting(f);
+        if (winner === "promoter") {
+          await hosts(f, { one: true, two: true });
+        } else {
+          const past = new Date(Date.now() - 60_000);
+          await db.inspect.sandboxRestoreWait.update({
+            where: { operationId },
+            data: { enqueuedAt: new Date(past.getTime() - 1000), deadlineAt: past },
+          });
+        }
+        const gate = db.pauseAt(winner, { after: /sandbox_restore_wait.*FOR UPDATE SKIP LOCKED/ });
+        const settling = db.run(winner, pass);
+        await gate.waitReached();
+        const key = randomUUID();
+        try {
+          await expect(
+            cancelAction(f.owner, { operationId, idempotencyKey: randomUUID() }),
+          ).rejects.toMatchObject({ code: "SERVICE_UNAVAILABLE" });
+          await expect(killSandbox(f.owner, { id, idempotencyKey: key })).rejects.toMatchObject({
+            code: "SERVICE_UNAVAILABLE",
+          });
+          expect(await wait(operationId)).toMatchObject({ state: "WAITING" });
+          expect(await op(operationId)).toMatchObject({ state: "QUEUED" });
+          expect(await row(id)).toMatchObject({ state: "OFFLOADED" });
+          expect(await db.inspect.sandboxActionReceipt.count({ where: { sandboxId: id } })).toBe(0);
+          expect(
+            await db.inspect.sandboxOperation.count({
+              where: { sandboxId: id, kind: "KILL_SANDBOX" },
+            }),
+          ).toBe(0);
+        } finally {
+          gate.release();
+          await settling;
+        }
+        expect(await wait(operationId)).toMatchObject({
+          state: winner === "promoter" ? "PLACED" : "TIMED_OUT",
+        });
+        await killSandbox(f.owner, { id, idempotencyKey: key });
+        expect(await row(id)).toMatchObject({
+          state: winner === "promoter" ? "STOPPING" : "DELETED",
+        });
+      },
+    );
 
     it("a no-room evaluation clears a recorded refusal; the deadline then ends restore_no_allowed_host", async () => {
       const f = await poolFixture(db);

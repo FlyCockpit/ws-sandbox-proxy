@@ -439,3 +439,155 @@ it("withholds an in-flight MCP result when an unenrolled admin's 2FA grace expir
     await transport.close();
   }
 });
+
+it.each(["two grants", "last grant", "unrelated loss"] as const)(
+  "selected pool delete commit and acknowledgement (%s)",
+  async (scenario) => {
+    const lastGrant = scenario === "last grant";
+    const f = await fixture();
+    const other = await db.inspect.sandboxPool.create({
+      data: { userId: f.userId, slug: randomUUID(), label: "Other pool" },
+    });
+    try {
+      await db.inspect.sdkKey.update({
+        where: { id: f.token.id },
+        data: { poolMode: "SELECTED" },
+      });
+      for (const poolId of lastGrant ? [f.pool.id] : [f.pool.id, other.id]) {
+        await db.inspect.sdkKeyPoolAllowlist.create({
+          data: { userId: f.userId, sdkKeyId: f.token.id, poolId, poolOwnerId: f.userId },
+        });
+      }
+      const args = { poolId: f.pool.id, confirm: "DELETE", idempotencyKey: randomUUID() };
+      const call = async (name: string, input: Record<string, unknown>) => {
+        const id = randomUUID();
+        const response = await rpc(await f.authenticate(request(f.token.raw, id, name, input)));
+        expect(response.id).toBe(id);
+        return response.result;
+      };
+      const rolledBack = randomUUID();
+      const gate = db.pauseAt(rolledBack, { before: "$transaction.commit" });
+      const failed = db.run(rolledBack, () => call("pool_delete", args));
+      await gate.waitReached();
+      gate.fail(new Error("setup delete rolled back"));
+      expect(await failed).toMatchObject({ isError: true });
+      expect(
+        await db.inspect.sandboxPool.findUniqueOrThrow({ where: { id: f.pool.id } }),
+      ).toMatchObject({ deletedAt: null });
+      expect(await db.inspect.mcpSetupReceipt.count({ where: { sdkKeyId: f.token.id } })).toBe(0);
+
+      if (scenario === "unrelated loss") {
+        const actor = randomUUID();
+        const deleting = db.pauseAt(actor, { before: "$transaction.commit" });
+        const response = db.run(actor, () =>
+          f.authenticate(request(f.token.raw, randomUUID(), "pool_delete", args)),
+        );
+        try {
+          await deleting.waitReached();
+          await db.inspect.sdkKeyPoolAllowlist.deleteMany({
+            where: { sdkKeyId: f.token.id, poolId: other.id },
+          });
+        } finally {
+          deleting.release();
+        }
+        const delivery = await response;
+        if (delivery.status === 200) {
+          const body = await observe(bodyText(delivery));
+          expect(body.ok, "the acknowledgement must be withheld").toBe(false);
+          if (!body.ok) expect(body.error).not.toEqual(new Error("MCP body did not terminate"));
+        } else {
+          expect(delivery.status).toBe(499);
+        }
+        expect(
+          await db.inspect.sandboxPool.findUniqueOrThrow({ where: { id: f.pool.id } }),
+        ).toMatchObject({ deletedAt: expect.any(Date) });
+        expect(await db.inspect.mcpSetupReceipt.count({ where: { sdkKeyId: f.token.id } })).toBe(1);
+        return;
+      }
+      expect(await call("pool_delete", args)).toMatchObject({
+        structuredContent: { result: { poolId: f.pool.id, ok: true } },
+      });
+      expect(
+        await db.inspect.sandboxPool.findUniqueOrThrow({ where: { id: f.pool.id } }),
+      ).toMatchObject({ deletedAt: expect.any(Date) });
+      expect(
+        await db.inspect.sdkKeyPoolAllowlist.findMany({
+          where: { sdkKeyId: f.token.id },
+          select: { poolId: true },
+          take: 2,
+        }),
+      ).toEqual(lastGrant ? [] : [{ poolId: other.id }]);
+      expect(await db.inspect.mcpSetupReceipt.count({ where: { sdkKeyId: f.token.id } })).toBe(1);
+      expect(await call("pool_delete", args)).toMatchObject({
+        structuredContent: { result: { poolId: f.pool.id, ok: true, replayed: true } },
+      });
+      expect(await call("pool_delete", { ...args, poolId: other.id })).toMatchObject({
+        isError: true,
+        structuredContent: { error: { code: "sandbox.idempotency_conflict" } },
+      });
+      expect(await call("pool_get", { poolId: f.pool.id })).toMatchObject({ isError: true });
+      expect(await call("pool_delete", { ...args, idempotencyKey: randomUUID() })).toMatchObject({
+        isError: true,
+      });
+      expect(await db.inspect.mcpSetupReceipt.count({ where: { sdkKeyId: f.token.id } })).toBe(1);
+
+      await revokeAgentToken(sessionPrincipal(f.userId), { id: f.token.id });
+      expect(
+        (await f.authenticate(request(f.token.raw, randomUUID(), "pool_delete", args))).status,
+      ).toBe(401);
+    } finally {
+      await f.transport.close();
+    }
+  },
+);
+
+it("a contending HTTP pool delete replays the winner's receipt", async () => {
+  const f = await fixture();
+  // An all-usable grant remains stable across the winner's delete, so the
+  // competing request can reach the receipt claim with its original grant.
+  const args = { poolId: f.pool.id, confirm: "DELETE", idempotencyKey: randomUUID() };
+  const contenderId = randomUUID();
+  const receiptMiss = db.pauseAt("contender", { after: "mcpSetupReceipt.findUnique" });
+  const targetCheck = db.pauseAt("contender", { after: "sandboxPool.findFirst" });
+  const claim = db.pauseAt("contender", { after: "mcpSetupReceipt.findFirst" });
+  const contender = db.run("contender", () =>
+    f.authenticate(request(f.token.raw, contenderId, "pool_delete", args)),
+  );
+  let visible: ReturnType<typeof db.pauseAt> | undefined;
+  try {
+    await receiptMiss.waitReached();
+    expect(await db.inspect.mcpSetupReceipt.count({ where: { sdkKeyId: f.token.id } })).toBe(0);
+    receiptMiss.release();
+    await targetCheck.waitReached();
+    visible = db.pauseAt("contender", { after: "sandboxPool.findFirst" });
+    targetCheck.release();
+    await visible.waitReached();
+
+    const winnerId = randomUUID();
+    expect(
+      await rpc(await f.authenticate(request(f.token.raw, winnerId, "pool_delete", args))),
+    ).toMatchObject({
+      id: winnerId,
+      result: { structuredContent: { result: { poolId: f.pool.id, ok: true } } },
+    });
+    const tombstone = await db.inspect.sandboxPool.findUniqueOrThrow({ where: { id: f.pool.id } });
+    expect(tombstone.deletedAt).toEqual(expect.any(Date));
+    visible.release();
+    await claim.waitReached();
+    claim.release();
+    expect(await rpc(await contender)).toMatchObject({
+      id: contenderId,
+      result: { structuredContent: { result: { poolId: f.pool.id, ok: true, replayed: true } } },
+    });
+    expect(await db.inspect.sandboxPool.findUniqueOrThrow({ where: { id: f.pool.id } })).toEqual(
+      tombstone,
+    );
+    expect(await db.inspect.mcpSetupReceipt.count({ where: { sdkKeyId: f.token.id } })).toBe(1);
+  } finally {
+    receiptMiss.release();
+    targetCheck.release();
+    visible?.release();
+    claim.release();
+    await f.transport.close();
+  }
+});

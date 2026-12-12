@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { vmLiveMemoryChargeMiB } from "@wssp/sandbox-contracts";
 import { afterAll, afterEach, expect, it, vi } from "vitest";
-import { seedLaunchHost } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
+import {
+  seedLaunchHost,
+  seedMintSession,
+} from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
 import { capacityFixture, helloFixture } from "./capacity-fixtures";
 
 vi.mock("@wssp/db", async () => ({
@@ -1239,7 +1242,7 @@ async function queuedSignal() {
   };
   const { signalProcessAction } = await import("@wssp/api/sandbox/process-signals");
   const { getSandboxCapabilities } = await import("@wssp/api/sandbox/services/capabilities");
-  const owner = { kind: "session" as const, ownerId: f.userId };
+  const owner = await seedMintSession(db.inspect, { kind: "session" as const, ownerId: f.userId });
   const capabilities = await getSandboxCapabilities(owner, { id: sandbox.id });
   expect(capabilities.guestApi.supportedSignals.includes("SIGTERM")).toBe(true);
   const receipt = await signalProcessAction(owner, {

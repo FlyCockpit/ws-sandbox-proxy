@@ -1084,7 +1084,7 @@ describe("sandboxesRouter", () => {
 
   function competingDeletionBetweenReadAndTransaction() {
     const store = {
-      state: "DELETED" as string,
+      state: "READY" as string,
       operations: [] as unknown[],
       outbox: [] as unknown[],
     };
@@ -1096,10 +1096,16 @@ describe("sandboxesRouter", () => {
         sandboxCapacityWait: { findFirst: vi.fn(async () => null) },
         // Not a waiting restore either (offload §8.3c).
         sandboxRestoreWait: { findFirst: vi.fn(async () => null) },
-        $queryRaw: vi.fn(async () => []),
+        $queryRaw: vi.fn(async (query: TemplateStringsArray) => {
+          const sql = query.join("?");
+          if (sql.startsWith("SELECT id FROM sandbox_host")) return [{ id: "host-1" }];
+          return sql.includes("clock_timestamp()") ? [{ now: dbNow }] : [];
+        }),
         user: {
-          findUnique: vi.fn(async () => ({ deletionRequestedAt: null })),
+          findUnique: vi.fn(async () => ({ deletionRequestedAt: null, twoFactorEnabled: true })),
         },
+        session: { findUnique: vi.fn(async () => ({ id: "auth-session" })) },
+        sandboxPlacement: { findFirst: vi.fn(async () => null) },
         sandboxHost: {
           findFirst: vi.fn(async () => ({
             id: "host-1",
@@ -1120,11 +1126,8 @@ describe("sandboxesRouter", () => {
         sandbox: {
           findFirst: vi.fn(async () => sandboxRow({ state: store.state })),
           updateMany: vi.fn(async ({ where }: { where: { id?: string; state?: string } }) => {
-            if (where.state !== undefined && where.state !== store.state) {
-              return { count: 0 };
-            }
-            store.state = "STOPPING";
-            return { count: 1 };
+            if (where.state === "READY") store.state = "DELETED";
+            return { count: Number(where.state === store.state) };
           }),
           update: vi.fn(),
         },

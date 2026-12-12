@@ -2,6 +2,7 @@ import { seedStoredOffload } from "../../../../packages/api/src/sandbox/testing/
 import {
   acknowledgeFixtureExecutionConfigs,
   seedLaunchHost,
+  seedMintSession,
   seedSandboxInstance,
 } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
 import { capacityFixture, helloFixture } from "./capacity-fixtures";
@@ -96,7 +97,11 @@ async function seedHost() {
     where: { id: host.id },
     data: { capacityReport: JSON.stringify(capacityFixture(host.id)) },
   });
-  return { owner: { kind: "session" as const, ownerId }, hostId: host.id, templateId: template.id };
+  return {
+    owner: await seedMintSession(db.inspect, { kind: "session" as const, ownerId }),
+    hostId: host.id,
+    templateId: template.id,
+  };
 }
 
 /** A host outage: the server restarts, the host reconnects under a new epoch. */

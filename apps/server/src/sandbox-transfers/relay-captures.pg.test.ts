@@ -10,6 +10,7 @@ import {
   seedAcceptedOperation,
   seedDispatchEvent,
   seedLaunchHost,
+  seedMintSession,
   seedSandboxInstance,
   seedTemplateRevision,
 } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
@@ -139,7 +140,10 @@ async function seed() {
       state: "READY",
     },
   });
-  const principal: Principal = { kind: "session", ownerId: id };
+  const principal: Principal = await seedMintSession(db.inspect, {
+    kind: "session" as const,
+    ownerId: id,
+  });
   const owner = {
     userId: id,
     keyId: null,

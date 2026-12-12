@@ -13,6 +13,7 @@ import { parseRequestInput } from "../../lib/request-input";
 import { entityId, shortText } from "../../lib/schemas";
 import {
   generateSdkKeySecret,
+  lockServiceWritePolicy,
   type sdkKeyListSelect,
   serviceProcedure,
 } from "../../lib/sdk-key-access";
@@ -32,7 +33,6 @@ import {
   insertSdkKey,
   lockSdkKeyMint,
   ownedSdkKeyListSelect,
-  requireCredentialMintSession,
   rethrowSdkKeyMintError,
   revokeOwnedKey,
   selectedPoolOwnerIds,
@@ -269,8 +269,8 @@ export const mintCredentialKey = serviceProcedure(
     const poolOwnerIds = await selectedPoolOwnerIds(input.poolIds ?? []);
     try {
       const created = await prisma.$transaction(async (tx) => {
-        await lockSdkKeyMint(tx, owner.ownerId, poolOwnerIds);
-        await requireCredentialMintSession(tx, owner.ownerId, sessionIdOf(owner));
+        await lockServiceWritePolicy(owner, tx, true);
+        await lockSdkKeyMint(tx, owner.ownerId, poolOwnerIds, sessionIdOf(owner));
         if (kind === "AGENT_TOKEN") {
           const active = await tx.sdkKey.count({
             where: {
@@ -286,22 +286,27 @@ export const mintCredentialKey = serviceProcedure(
               data: { code: "agent_token.limit" },
             });
         }
-        return insertSdkKey(tx, owner.ownerId, {
-          kind,
-          name: input.name,
-          scopes,
-          resourceMode: input.resourceMode,
-          poolMode,
-          hostIds: input.hostIds,
-          templateRevisionIds: input.templateRevisionIds,
-          poolIds: input.poolIds ?? [],
-          credentialIds: input.credentialIds ?? [],
-          ownSandboxesOnly: input.ownSandboxesOnly ?? kind === "AGENT_TOKEN",
-          expiresAt: input.expiresAt ?? null,
-          maxLiveSandboxes: input.maxLiveSandboxes,
-          requestsPerMinute: input.requestsPerMinute,
-          credential,
-        });
+        return insertSdkKey(
+          tx,
+          owner.ownerId,
+          {
+            kind,
+            name: input.name,
+            scopes,
+            resourceMode: input.resourceMode,
+            poolMode,
+            hostIds: input.hostIds,
+            templateRevisionIds: input.templateRevisionIds,
+            poolIds: input.poolIds ?? [],
+            credentialIds: input.credentialIds ?? [],
+            ownSandboxesOnly: input.ownSandboxesOnly ?? kind === "AGENT_TOKEN",
+            expiresAt: input.expiresAt ?? null,
+            maxLiveSandboxes: input.maxLiveSandboxes,
+            requestsPerMinute: input.requestsPerMinute,
+            credential,
+          },
+          owner,
+        );
       });
       return { key: serializeSdkKey(created), secret: credential.raw };
     } catch (error) {

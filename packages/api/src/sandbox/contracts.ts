@@ -678,7 +678,7 @@ export const KEY_FREE_CLEANUP_KINDS: ReadonlySet<string> = new Set(cleanupKinds)
 
 /** Private immutable accept attribution, never part of a host wire DTO. */
 export type AuthorizingPrincipal =
-  | { kind: "sdkKey"; keyId: string }
+  | { kind: "sdkKey"; keyId: string; mcpGrantId?: string }
   | { kind: "session" }
   | { kind: "system" }
   /** Template-build work: the build fact, plus the real accepting key (null

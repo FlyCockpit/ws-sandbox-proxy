@@ -51,7 +51,12 @@ async function owner() {
     data: { userId: id, token: randomUUID(), expiresAt: new Date(Date.now() + 3600000) },
   });
   const context: Context = { session: { user, session } as Session, clientIp: undefined };
-  return { id, session, context, principal: { kind: "session" as const, ownerId: id } };
+  return {
+    id,
+    session,
+    context,
+    principal: { kind: "session" as const, ownerId: id, sessionId: session.id },
+  };
 }
 function barrier() {
   let release!: () => void;
@@ -225,11 +230,11 @@ it.each(["mkdir", "runCommand", "cancelOperation"] as const)(
       return receipt;
     });
     const pending = call(procedure, undefined, { context: o.context });
-    const denied = expect(pending).rejects.toMatchObject({ code: "UNAUTHORIZED" });
-    await b.entered;
+    // Fail immediately if acceptance rejects before reaching the commit barrier.
+    await Promise.race([b.entered, pending]);
     await db.inspect.session.delete({ where: { id: o.session.id } });
     b.release();
-    await denied;
+    await expect(pending).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     const rows = await db.inspect.sandboxOperation.findMany({
       where: { userId: o.id, kind },
       take: 2,

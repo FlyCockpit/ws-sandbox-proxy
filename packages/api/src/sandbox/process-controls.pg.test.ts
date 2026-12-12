@@ -7,6 +7,7 @@ import { digestContextSnapshot } from "./digest-context";
 import {
   seedAcceptedOperation,
   seedLaunchHost,
+  seedMintSession,
   seedSandboxInstance,
   seedTemplateRevision,
 } from "./testing/resource-fixtures";
@@ -104,7 +105,7 @@ async function seed() {
       ...digest.requestDigestMetadata(),
     },
   });
-  const owner = { kind: "session" as const, ownerId: userId };
+  const owner = await seedMintSession(db.inspect, { kind: "session" as const, ownerId: userId });
   const ref: ProcessRef = {
     sandboxId: sandbox.id,
     generation: 1,
@@ -320,7 +321,7 @@ it.each([
       await db.inspect.outboxEvent.count({
         where: { userId: f.owner.ownerId, eventType: "sandbox.operation_cancel_requested" },
       }),
-    ).toBe(["DISPATCHED", "ACCEPTED", "RUNNING"].includes(state) ? 1 : 0);
+    ).toBe(["DISPATCHED", "ACCEPTED", "RUNNING", "CANCEL_REQUESTED"].includes(state) ? 1 : 0);
   },
 );
 
@@ -1217,7 +1218,7 @@ it("racing first kill aliases charge twice but commit one receipt and one cancel
 });
 
 it.each(["cancel", "signal"] as const)(
-  "%s locks owner → advisory → K → H → S → O, then reads DB time",
+  "%s locks policy → owner → advisory → K → G → H → S → O, then reads DB time",
   async (action) => {
     const f = await seed();
     await db.inspect.sandboxHost.update({
@@ -1230,9 +1231,19 @@ it.each(["cancel", "signal"] as const)(
       },
     });
     const principal = await f.key();
+    const pool = await db.inspect.sandboxPool.create({
+      data: { userId: f.owner.ownerId, slug: "path", label: "Path" },
+    });
+    await db.inspect.sandbox.update({
+      where: { id: f.sandbox.id },
+      data: { originPoolId: pool.id },
+    });
     const idempotencyKey = randomUUID();
-    const beforeAdvisory = db.pauseAt("accept", { before: /pg_advisory_xact_lock/ });
+    const beforeAdvisory = db.pauseAt("accept", {
+      before: /pg_advisory_xact_lock\(hashtextextended/,
+    });
     const gates = [
+      db.pauseAt("accept", { before: /sandbox_pool.*FOR SHARE/ }),
       db.pauseAt("accept", { before: /sandbox_host.*FOR UPDATE/ }),
       db.pauseAt("accept", { before: /sandbox_instance.*FOR NO KEY UPDATE/ }),
       db.pauseAt("accept", { before: /sandbox_mutation_operation.*FOR UPDATE/ }),
@@ -1246,6 +1257,7 @@ it.each(["cancel", "signal"] as const)(
     const locks = [
       ['"user"', f.owner.ownerId],
       ["sdk_key", principal.keyId],
+      ["sandbox_pool", pool.id],
       ["sandbox_host", f.host.id],
       ["sandbox_instance", f.sandbox.id],
       ["sandbox_mutation_operation", f.operation.id],
@@ -1258,6 +1270,9 @@ it.each(["cancel", "signal"] as const)(
           >`SELECT pg_try_advisory_xact_lock(hashtextextended(${JSON.stringify([f.owner.ownerId, idempotencyKey])}, 0)) AS locked`,
       );
       expect(advisory).toEqual([{ locked: !advisoryHeld }]);
+      expect(
+        await db.inspect.$queryRaw`SELECT pg_try_advisory_xact_lock(490049::bigint) AS locked`,
+      ).toEqual([{ locked: false }]);
       for (const [index, [table, id]] of locks.entries()) {
         const attempt = db.inspect.$queryRawUnsafe(
           `SELECT id FROM ${table} WHERE id=$1 FOR UPDATE NOWAIT`,
@@ -1283,6 +1298,75 @@ it.each(["cancel", "signal"] as const)(
       gate.release();
     }
     await accepting;
+  },
+);
+
+it.each(["terminal", "live"] as const)(
+  "a browser %s cancel uses the required locks and effects",
+  async (phase) => {
+    const f = await seed();
+    if (phase === "terminal")
+      await db.inspect.sandboxOperation.update({
+        where: { id: f.operation.id },
+        data: { state: "SUCCEEDED" },
+      });
+    const holding = db.pauseAt("host", { after: /sandbox_host.*FOR UPDATE/ });
+    const host = db.run("host", () =>
+      db.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM sandbox_host WHERE id = ${f.host.id} FOR UPDATE`;
+      }),
+    );
+    const hostLock = db.pauseAt("cancel", { before: /sandbox_host.*FOR (SHARE|UPDATE)/ });
+    const input = { operationId: f.operation.id, idempotencyKey: randomUUID() };
+    await holding.waitReached();
+    const receipt = db.run("cancel", () => cancelAction(f.owner, input));
+    try {
+      if (phase === "terminal") {
+        const result = await Promise.race([
+          receipt,
+          hostLock.reached.then(() => {
+            throw new Error("Terminal cancellation tried to lock the host row");
+          }),
+        ]);
+        expect(result.state).toBe("SUCCEEDED");
+        expect(
+          await db.inspect.sandboxActionReceipt.findUniqueOrThrow({
+            where: { id: result.operationId },
+          }),
+        ).toMatchObject({ state: "SUCCEEDED", targetOperationId: f.operation.id });
+        expect(await db.inspect.outboxEvent.count({ where: { userId: f.owner.ownerId } })).toBe(0);
+      } else {
+        await hostLock.waitReached();
+        hostLock.release();
+        expect((await db.waitUntilBlocked("cancel", { by: "host" })).query).toMatch(
+          /sandbox_host.*FOR UPDATE/s,
+        );
+      }
+    } finally {
+      hostLock.release();
+      holding.release();
+      await host;
+      await receipt;
+    }
+    if (phase === "live") {
+      expect(await receipt).toMatchObject({ state: "CANCEL_REQUESTED" });
+      expect(
+        await db.inspect.outboxEvent.count({
+          where: { operationId: f.operation.id, eventType: "sandbox.operation_cancel_requested" },
+        }),
+      ).toBe(1);
+    } else {
+      await db.inspect.session.delete({ where: { id: f.owner.sessionId } });
+      await expect(
+        cancelAction(f.owner, { ...input, idempotencyKey: randomUUID() }),
+      ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+      expect(
+        await db.inspect.sandboxActionReceipt.count({
+          where: { targetOperationId: f.operation.id },
+        }),
+      ).toBe(1);
+      expect(await db.inspect.outboxEvent.count({ where: { userId: f.owner.ownerId } })).toBe(0);
+    }
   },
 );
 

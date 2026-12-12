@@ -245,6 +245,7 @@ export function createMcpAuthenticator(options: {
     let tokenExpiresAt: Date | null = null;
     let recheckRun: Promise<void> | null = null;
     let recheckAgain = false;
+    let deletedPoolId: string | undefined;
     const runRecheck = (): Promise<void> => {
       const principal = activePrincipal;
       if (principal === undefined || controller.signal.aborted) return Promise.resolve();
@@ -261,7 +262,18 @@ export function createMcpAuthenticator(options: {
               ownerId: principal.ownerId,
               credentialId: principal.keyId,
             });
-            const result = await withinDeadline(recheck(principal), recheckTimeoutMs);
+            const deletion = deletedPoolId;
+            const baseline =
+              deletion !== undefined && principal.allowedPoolIds !== "allUsable"
+                ? {
+                    ...principal,
+                    allowedPoolIds: new Set(
+                      [...principal.allowedPoolIds].filter((id) => id !== deletion),
+                    ),
+                  }
+                : principal;
+            const result = await withinDeadline(recheck(baseline), recheckTimeoutMs);
+            if (deletion !== deletedPoolId) continue;
             if (result.verdict !== "same") {
               controller.abort();
               return;
@@ -379,7 +391,19 @@ export function createMcpAuthenticator(options: {
             clientId: scopedPrincipal.keyId,
             scopes: [...scopedPrincipal.scopes],
             resource: new URL(resource),
-            extra: { principal: scopedPrincipal },
+            extra: {
+              principal: scopedPrincipal,
+              onCommittedPoolDelete: (id: string) => {
+                if (
+                  deletedPoolId === undefined &&
+                  admittedPrincipal.allowedPoolIds !== "allUsable" &&
+                  admittedPrincipal.allowedPoolIds.has(id)
+                ) {
+                  deletedPoolId = id;
+                  confirmed = () => false;
+                }
+              },
+            },
           },
         }),
       );

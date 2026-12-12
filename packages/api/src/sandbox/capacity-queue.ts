@@ -19,7 +19,7 @@ import {
   isOwnerCredentialPolicySatisfied,
   ownerCredentialPolicyUserSelect,
 } from "../lib/owner-credential-policy";
-import { authorizeServiceAction } from "../lib/sdk-key-access";
+import { authorizeServiceAction, requireTransactionalAuthority } from "../lib/sdk-key-access";
 import { getForcedTwoFactorSettingsRecord } from "../lib/two-factor-policy";
 import type { BuildRole } from "../template-builds/build-authority";
 import { loadBuildPlacement } from "../template-builds/placement";
@@ -43,7 +43,12 @@ import type { Principal } from "./contracts";
 import { operationDigestContext } from "./digest-context";
 import { lockOwnerPlacement } from "./direct-placement";
 import type { OffloadPolicyColumns } from "./disk-offload/policy";
-import { capacityQueueFull, sandboxStateConflict } from "./errors";
+import {
+  capacityQueueFull,
+  PlacementChanged,
+  retryPlacement,
+  sandboxStateConflict,
+} from "./errors";
 import { STORAGE_HEALTH_STALE_MS } from "./host-admission";
 import { requestDigestMetadata } from "./idempotency";
 import { imageFetchPlan, STATEMENT_NOW } from "./image-placement";
@@ -64,7 +69,6 @@ import {
   eligibleHostIds,
   isEgressGuardRefusal,
   isStaticRefusal,
-  PlacementChanged,
   type PlacementGate,
   type PlacementQuery,
   type PlacementViewer,
@@ -72,7 +76,6 @@ import {
   placementSql,
   poolReserved,
   resolvePlacement,
-  retryPlacement,
   revisionNeedsStartup,
   type WaitablePlacement,
   waitableBlocker,
@@ -1049,27 +1052,36 @@ export async function expireCapacityWaits(shouldStop: () => boolean = () => fals
  * Cancel branch for destroy/stop/operation cancel (§4.4). The caller holds
  * User and K. The waiting row has no host, so H is never relied on: take G
  * from the wait row's pool, then re-read. Returns null when the sandbox is
- * not (or no longer) waiting, e.g. a racing placer placed it first: the
- * caller then runs its normal host-locked path (G → H is the global order).
+ * not waiting at discovery. A moved wait retries from the transaction
+ * boundary so the hosted branch can acquire its own sorted lock set.
  */
 export async function cancelCapacityWaitIfWaiting(
   tx: Prisma.TransactionClient,
-  ownerId: string,
-  sandboxId: string,
+  owner: Principal,
+  target: { sandboxId: string; operationId?: string },
+  action: "sandboxes.stop" | "sandboxes.kill" | "operations.cancel",
 ): Promise<{ generation: number; poolId: string } | null> {
+  const { sandboxId } = target;
   const wait = await tx.sandboxCapacityWait.findFirst({
-    where: { sandboxId, userId: ownerId },
+    where: { ...target, userId: owner.ownerId },
     select: waitSelect,
   });
   if (wait?.state !== "WAITING") return null;
   await lockPoolGraph(tx, [wait.poolId]);
+  await tx.$queryRaw`SELECT id FROM sandbox_instance WHERE id = ${sandboxId} AND "userId" = ${owner.ownerId} FOR NO KEY UPDATE`;
   const sandbox = await tx.sandbox.findFirst({
-    where: { id: sandboxId, userId: ownerId },
+    where: { id: sandboxId, userId: owner.ownerId },
     select: { state: true, generation: true },
   });
-  if (sandbox?.state !== "WAITING_FOR_CAPACITY") return null;
+  if (sandbox?.state !== "WAITING_FOR_CAPACITY") throw new PlacementChanged();
+  await tx.$queryRaw`SELECT id FROM sandbox_mutation_operation WHERE id = ${wait.operationId} AND "userId" = ${owner.ownerId} FOR UPDATE`;
   const now = await hostDatabaseNow(tx);
-  if (!(await endWaitLocked(tx, wait, "CANCELLED", null, now))) return null;
+  await requireTransactionalAuthority(tx, owner, {
+    action,
+    target: action === "operations.cancel" ? { operationId: wait.operationId } : { sandboxId },
+    session: action === "operations.cancel" ? "liveOwner" : "protected",
+  });
+  if (!(await endWaitLocked(tx, wait, "CANCELLED", null, now))) throw new PlacementChanged();
   return { generation: sandbox.generation, poolId: wait.poolId };
 }
 

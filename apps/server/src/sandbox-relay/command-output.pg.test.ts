@@ -1,6 +1,7 @@
 import {
   seedAcceptedOperation,
   seedLaunchHost,
+  seedMintSession,
 } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
 import { commandResultFixture } from "./command-result-fixtures";
 
@@ -457,7 +458,7 @@ it("retains completed output across age and stop, cleans it on confirmed destroy
 
 it("releases a replaced attempt charge and keeps output through cancellation", async () => {
   const s = await seed();
-  const owner = { kind: "session" as const, ownerId: s.id };
+  const owner = await seedMintSession(db.inspect, { kind: "session" as const, ownerId: s.id });
   const { cancelAction } = await import("@wssp/api/sandbox/process-controls");
   await acceptFencedBinaryChunk(s.chunk(0, 0, [1, 2, 3]));
   await db.inspect.sandboxOperation.update({

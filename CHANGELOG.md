@@ -7,6 +7,16 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 - Command operation status includes `runningSince`, the host-confirmed start time. The CLI uses it to show when an accepted command is running.
 - **Breaking (command history):** `runningSince` replaces `startedAt` in `/v1`, the SDK, MCP, and `wssp sandbox ps --all --json`.
 
+### Fixed
+
+- Owners can retry a stop, destroy or live operation cancel after the server refuses an accepted request before sending it to the host.
+- Sandbox updates and cleanup check current authority after waiting for locks. Expired browser sessions cannot leave behind newly minted API keys or agent tokens.
+- MCP pool deletion returns success when it removes the caller's own selected-pool grant.
+
+### Rollback notes
+
+- An older server refuses pending sandbox stop, destroy, and operation cancel requests accepted with an MCP OAuth grant. After upgrading again, submit a fresh request.
+
 ## 1.7.0 - 2026-12-12
 
 ### Upgrade notes

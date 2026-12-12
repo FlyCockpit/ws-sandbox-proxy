@@ -19,17 +19,21 @@ import {
   isLifecycleOperationKind,
 } from "./state-transitions";
 
+export { lockPoolGraphShared } from "./pool-locks";
+
 /**
  * Application acquisition order: host admission row → sandbox row → operation rows → outbox.
  * The host row combines connectionEpoch CAS (`lockHostByEpoch`) with live capacity
  * (pinned live/root resource counters in host-admission.ts). Both mutate only after
  * the same epoch lock, so capacity cannot invert ahead of relay fencing.
  * Reads locate rows; epoch/generation SELECT FOR UPDATE locks last until commit.
- * Owner admission precedes host work, except dispatch, which uses K before H
- * and never takes the owner lock. New-row FKs and finalizer children follow
+ * Owner admission precedes K/H when dispatch preparation or refusal can
+ * settle credentials. The cleanup sender pins applicable governance before K
+ * and deciding pool rows before H. New-row FKs and finalizer children follow
  * their documented ranks; real PostgreSQL barriers prove each writer path.
- * All predicate misses throw so even earlier no-op writes roll back. Never
- * hold database locks across socket/Incus IO: commit intent, send to that epoch.
+ * All predicate misses throw so even earlier no-op writes roll back. Commit
+ * intent before sending. A dispatch fence may keep locks through synchronous
+ * socket enqueue, with no wait for a transport acknowledgement or Incus.
  * Admission without a placed host starts at the sandbox row and never acquires
  * a host lock later. First dispatch pins the chosen host under this same order.
  */
@@ -190,7 +194,7 @@ export async function casSandboxGeneration(
   assertBeforeResultQuota(tx);
   if (!input.pinHost) {
     // A row lock avoids the owner FK recheck caused by updating this tuple
-    // repeatedly in one transaction (dispatch must stay owner-lock-free).
+    // repeatedly in one transaction.
     const rows = await tx.$queryRaw<
       { id: string }[]
     >`SELECT id FROM sandbox_instance WHERE id = ${input.sandboxId} AND "userId" = ${input.userId} AND generation = ${input.generation} FOR UPDATE`;

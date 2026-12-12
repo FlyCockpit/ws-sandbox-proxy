@@ -20,6 +20,7 @@ import {
   authorizeRestoreIntent,
   authorizeServiceAction,
   type RestoreIntentShape,
+  requireTransactionalAuthority,
 } from "../../lib/sdk-key-access";
 import { deploymentWaitMaxMs } from "../capacity-limits";
 import type { CapacityHint } from "../capacity-queue-wake";
@@ -27,7 +28,7 @@ import { OPERATION_DISPATCH_KIND, type Principal, sessionPrincipal } from "../co
 import { digestContextSnapshot, RESTORE_INTENT_DIGEST_DOMAIN } from "../digest-context";
 import { lockOwnerPlacement, selectDirectTarget } from "../direct-placement";
 import { recordedEgressPolicy } from "../egress-policy";
-import { restoreNoAllowedHost, sandboxStateConflict } from "../errors";
+import { PlacementChanged, restoreNoAllowedHost, sandboxStateConflict } from "../errors";
 import { reserveLiveResources, reserveRootResources } from "../host-admission";
 import { privateConfigBinding, requestDigestMetadata } from "../idempotency";
 import { defaultIncusInstanceName } from "../incus-name";
@@ -1089,24 +1090,36 @@ export async function placeRestore(
 /**
  * Destroy or cancel of a sandbox whose restore waits (§8.3c): end the wait
  * CANCELLED and the operation `cancelled`, in the caller's transaction
- * (the `cancelCapacityWaitIfWaiting` pattern). Returns the ended operation
- * id, or null when no restore was waiting.
+ * after locking its exact wait and operation.
  */
 export async function cancelRestoreWaitIfWaiting(
   tx: Tx,
-  ownerId: string,
-  target: { sandboxId: string } | { operationId: string },
-): Promise<{ operationId: string; generation: number } | null> {
-  const row = await tx.sandboxRestoreWait.findFirst({
-    where: { userId: ownerId, state: "WAITING", ...target },
-    select: { operationId: true, sandboxId: true },
-  });
-  if (!row) return null;
-  const wait = await lockWaiting(tx, row.operationId);
-  if (!wait) throw sandboxStateConflict("The restore is being placed. Retry the request.");
+  owner: Principal,
+  target: { sandboxId: string; operationId: string; generation: number },
+  action: "sandboxes.kill" | "operations.cancel",
+): Promise<void> {
+  // Caller holds G, historical H (if present), and hostless S. A busy
+  // promoter owns the wait before S, so skip it and roll back to rediscover.
+  const wait = await lockWaiting(tx, target.operationId);
+  if (
+    !wait ||
+    wait.userId !== owner.ownerId ||
+    wait.sandboxId !== target.sandboxId ||
+    wait.expectedGeneration !== target.generation
+  )
+    throw new PlacementChanged();
+  await tx.$queryRaw`SELECT id FROM sandbox_mutation_operation WHERE id = ${wait.operationId} AND "userId" = ${owner.ownerId} FOR UPDATE`;
   const now = await hostDatabaseNow(tx);
-  if (!(await endRestoreWait(tx, wait, "CANCELLED", "cancelled", null, now))) return null;
-  return { operationId: row.operationId, generation: wait.expectedGeneration };
+  await requireTransactionalAuthority(tx, owner, {
+    action,
+    target:
+      action === "sandboxes.kill"
+        ? { sandboxId: target.sandboxId }
+        : { operationId: wait.operationId },
+    session: action === "sandboxes.kill" ? "protected" : "liveOwner",
+  });
+  if (!(await endRestoreWait(tx, wait, "CANCELLED", "cancelled", null, now)))
+    throw new PlacementChanged();
 }
 
 /** Rows one pass expires or evaluates. */

@@ -1,4 +1,4 @@
-import { seedLaunchHost } from "../testing/resource-fixtures";
+import { seedLaunchHost, seedMintSession } from "../testing/resource-fixtures";
 
 vi.mock("@wssp/api/sandbox/budgets", () => ({
   consumeCreateConnectBudget: async () => {},
@@ -70,10 +70,10 @@ it("C24 killSandbox completes on a single-connection pool (no read escapes the t
       state: "READY",
     },
   });
-  await killSandbox(
-    { kind: "session", ownerId },
-    { id: sandbox.id, idempotencyKey: `kill-${randomUUID()}` },
-  );
+  await killSandbox(await seedMintSession(db.inspect, { kind: "session" as const, ownerId }), {
+    id: sandbox.id,
+    idempotencyKey: `kill-${randomUUID()}`,
+  });
   const operation = await db.inspect.sandboxOperation.findFirstOrThrow({
     where: { sandboxId: sandbox.id, kind: "KILL_SANDBOX" },
   });

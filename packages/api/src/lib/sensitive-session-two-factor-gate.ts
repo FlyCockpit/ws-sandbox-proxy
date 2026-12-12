@@ -50,13 +50,23 @@ type SensitiveSessionRefusal = "inactive" | "password_change_required" | "two_fa
 export async function sensitiveSessionRefusal(
   sessionUserId: string,
   now = new Date(),
+  db?: Pick<Prisma.TransactionClient, "user" | "appSetting">,
 ): Promise<SensitiveSessionRefusal | null> {
-  const user = await loadSensitiveSessionGateUser(sessionUserId);
+  const user = await loadSensitiveSessionGateUser(sessionUserId, db);
   if (!user || user.deletionRequestedAt != null || isUserBanned(user, now)) return "inactive";
   if (user.mustChangePassword) return "password_change_required";
-  return (await isTwoFactorPolicySatisfied(user satisfies TwoFactorPolicyUser & { role?: unknown }))
-    ? null
-    : "two_factor_required";
+  if (user.twoFactorEnabled) return null;
+  const allowed = db
+    ? isTwoFactorRequirementSatisfied(
+        user,
+        isForcedTwoFactorEnabled(
+          forcedTwoFactorSettingKeyForRole(user.role),
+          (await getForcedTwoFactorSettingsRecord(db))[forcedTwoFactorSettingKeyForRole(user.role)],
+        ),
+        now.getTime(),
+      )
+    : await isTwoFactorPolicySatisfied(user);
+  return allowed ? null : "two_factor_required";
 }
 
 /** {@link sensitiveSessionRefusal} as a yes/no, for gates with one refusal shape. */
@@ -131,12 +141,19 @@ export async function isAdminSessionActive(
 export async function isSessionRowLive(
   session: { user: { id: string }; session?: { id?: string } | null },
   db: Pick<Prisma.TransactionClient, "session"> = prisma,
+  now = new Date(),
+  nonImpersonated = false,
 ): Promise<boolean> {
   const id = session.session?.id;
   if (!id) return false;
   return Boolean(
     await db.session.findUnique({
-      where: { id, userId: session.user.id, expiresAt: { gt: new Date() } },
+      where: {
+        id,
+        userId: session.user.id,
+        expiresAt: { gt: now },
+        ...(nonImpersonated ? { impersonatedBy: null } : {}),
+      },
       select: { id: true },
     }),
   );

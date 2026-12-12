@@ -507,33 +507,42 @@ to poll again.
 
 - Keys are owner-wide and retained. Re-sending the same key and input replays
   the original operation; the same key with different input is
-  `sandbox.idempotency_conflict`. Retrying under a **new** key is a new
-  request: after a network error, always retry with the same key.
+  `sandbox.idempotency_conflict`. A new idempotency key starts a new request.
+  After a network error, retry with the original idempotency key.
 - **Unknown outcomes require care.** Work interrupted before the host
   durably recorded its result (daemon crash, lost connection, lost state
   directory) becomes `UNKNOWN_OUTCOME`. For lifecycle work, the host later
   establishes the real VM state from Incus and the sandbox converges. A
   command or file write stays unknown. Guest work may remain alive. There is
-  no command retry; recover through sandbox stop or kill, never an automatic
-  new-key command submission. The SDK reports these as error kind `unknown`
-  carrying the `operationId` and `idempotencyKey`.
+  no command retry. Recover through sandbox stop or kill. The SDK reports
+  these as error kind `unknown` carrying the `operationId` and `idempotencyKey`.
 - A held UNKNOWN create/reconnect may later become FAILED
   with `host_effect_not_issued` when a targeted, ordered host attestation
   proves the VM was never created and no allocation can still run. The sandbox
   becomes ERROR and its capacity is released. This uses the current connection
   and does not close terminals or transfers. Uncertain effects retain their
   holds. See [host recovery](hosts.md).
-- **Teardown recovery is the exception.** The daemon automatically retries an
-  unresolved stop or kill after reconnect and on heartbeat. On a STOPPING
-  sandbox whose current-generation teardown is UNKNOWN, you may send kill
-  (`DELETE /v1/sandboxes/{id}` / SDK `destroy`) with a **new** key: it returns
-  202 and advances the generation. Stop with a new key can retry an UNKNOWN
-  stop; it cannot replace an UNKNOWN kill and retain its disk. An in-flight kill
-  returns 409; kill may supersede an in-flight stop. The same key always replays its original
-  receipt. Capacity remains reserved until positive stop/deletion proof.
+- **Teardown recovery.** The daemon automatically retries unresolved stop or
+  kill after reconnect and on heartbeat. Revoking a credential or withdrawing
+  a required pool grant stops the server from sending a pending stop, destroy,
+  or cancel under that authority. The server may refuse adoption on reconnect
+  if authority has since lapsed. The daemon can still finish a teardown it
+  received while authorized.
+  If a sandbox is `STOPPING` and its current-generation teardown is
+  `UNKNOWN_OUTCOME` or failed before send with `credential_inactive`, an
+  authorized kill with a new idempotency key advances the generation. An
+  authorized stop with a new idempotency key may retry an eligible stop.
+  Kill retains priority over stop. The same idempotency key replays its
+  original receipt. If the sandbox was stopped before that teardown and still
+  holds recoverable login residue, the kill still needs
+  `credentialCapture: "skip"` (otherwise `credential.recovery_required`).
+  Capacity stays reserved until the host proves the sandbox stopped or was
+  deleted.
 - Cancel (`POST /v1/operations/{id}/cancel`) needs `operations:cancel` plus the
-  target's own scope. For a command it kills the command's process group. Only
-  a `CANCELLED` target is a confirmed stop.
+  target's own scope. An authorized cancel with a new idempotency key can
+  enqueue a control for a `CANCEL_REQUESTED` operation if that attempt has
+  no pending cancel control. For a command, a `CANCELLED` target confirms its
+  process group stopped.
 - A command's timeout and cancel outcomes are typed only when the host proves
   that its own stop ended the command. The stop must find the command still
   running, signal it, and then see its process group gone. When the

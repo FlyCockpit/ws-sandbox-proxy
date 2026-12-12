@@ -6,6 +6,22 @@ import {
 } from "@wssp/sandbox-contracts";
 import { RequestInputError } from "../lib/request-input";
 
+export class PlacementChanged extends Error {}
+
+/** Each retry starts AFTER rollback, so no H survives into another selection. */
+export async function retryPlacement<T>(work: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await work();
+    } catch (error) {
+      if (!(error instanceof PlacementChanged)) throw error;
+    }
+  }
+  throw new ORPCError("SERVICE_UNAVAILABLE", {
+    message: "Placement changed. Retry the same request.",
+  });
+}
+
 /**
  * Stable sandbox control-plane error codes. Node daemons, adapters, and clients
  * should key off these strings — not message text.

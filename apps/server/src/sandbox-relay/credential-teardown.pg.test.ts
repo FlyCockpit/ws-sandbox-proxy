@@ -1,6 +1,8 @@
 import {
   acknowledgeFixtureExecutionConfigs,
+  seedAcceptedOperation,
   seedLaunchHost,
+  seedMintSession,
   seedTemplateRevision,
 } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
 
@@ -214,7 +216,7 @@ async function fixture(
       incusFingerprint: FP,
     },
   });
-  const actor = { kind: "session" as const, ownerId };
+  const actor = await seedMintSession(db.inspect, { kind: "session" as const, ownerId });
   const logins: Login[] = [];
   // The logins of one sandbox are path-disjoint (the claim gate refuses an
   // overlapping set): the first keeps `.config/tool`, the others get their own.
@@ -485,6 +487,99 @@ async function inventory(f: Fixture, sandboxId: string, state: "stopped" | "abse
 }
 
 describe("C8b-server teardown settlement (pg)", () => {
+  it("refusal waits for the workload owner before the pool writer seeks the host", async () => {
+    const { requestAccountDeletion } = await import("@wssp/db/account-deletion");
+    const { revalidateSdkKey } = await import("@wssp/api/lib/sdk-key-access");
+    const f = await fixture();
+    const { sandboxId, held } = await readySandbox(f);
+    const leaseId = held[0]!.leaseId;
+    const { id: poolId } = await db.inspect.sandboxPool.create({
+      data: { userId: f.ownerId, slug: "pool", label: "Pool" },
+    });
+    const key = await db.inspect.sdkKey.create({
+      data: {
+        userId: f.ownerId,
+        name: "Stop",
+        lookupPrefix: randomUUID(),
+        secretDigest: randomUUID(),
+        resourceMode: "ALL_OWNED",
+        scopes: ["sandboxes:manage"],
+      },
+    });
+    const principal = await revalidateSdkKey(key.id, f.ownerId);
+    if (!principal) throw new Error("Fixture key is inactive");
+    const stop = await stopSandbox(principal, { id: sandboxId, idempotencyKey: randomUUID() });
+    expect(await leaseRow(leaseId)).toMatchObject({
+      state: "RELEASING",
+      teardownOperationId: stop.operationId,
+    });
+
+    const sending = Promise.withResolvers<void>();
+    const refuse = Promise.withResolvers<void>();
+    relay.dispatchOperation.mockImplementationOnce(async () => {
+      sending.resolve();
+      await refuse.promise;
+      return "refused_before_frame";
+    });
+    const scan = db.run("refusal", () => processSandboxOutboxBatch(clock));
+    // Hold the same G → H suffix as a foreign host's deletion.
+    const graph = db.pauseAt("pool", { after: /^sql:SELECT id FROM sandbox_pool/ });
+    const poolWriter = db.run("pool", () =>
+      db.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM sandbox_pool WHERE id = ${poolId} FOR UPDATE`;
+        await tx.$queryRaw`SELECT id FROM sandbox_host WHERE id = ${f.host.id} FOR UPDATE`;
+      }),
+    );
+    let ownerLock: ReturnType<typeof db.pauseAt> | undefined;
+    try {
+      await Promise.race([
+        sending.promise,
+        scan.then(() => {
+          throw new Error("Expected the stop claim to reach the sender");
+        }),
+      ]);
+      await db.inspect.sdkKey.update({ where: { id: key.id }, data: { revokedAt: new Date() } });
+      ownerLock = db.pauseAt("refusal", { after: /^sql:SELECT id FROM "user".*FOR SHARE$/ });
+      await graph.waitReached();
+      const deleting = db
+        .run("account", () => requestAccountDeletion(f.ownerId))
+        .catch((error: unknown) => error);
+      expect((await db.waitUntilBlocked("account", { by: "pool" })).query).toContain(
+        "sandbox_pool",
+      );
+      refuse.resolve();
+      expect((await db.waitUntilBlocked("refusal", { by: "account" })).query).toMatch(
+        /FROM "user".*FOR SHARE/,
+      );
+      graph.release();
+      expect(await deleting).toMatchObject({ kinds: expect.arrayContaining(["sandboxes"]) });
+    } finally {
+      refuse.resolve();
+      graph.release();
+      ownerLock?.release();
+      await Promise.allSettled([poolWriter, scan]);
+    }
+    await poolWriter;
+    expect(await scan).toBe(0);
+    expect(await latestOp(sandboxId, "STOP_SANDBOX")).toMatchObject({
+      state: "FAILED",
+      errorCode: "credential_inactive",
+    });
+    expect(await leaseRow(leaseId)).toMatchObject({ state: "RECOVERY_REQUIRED" });
+    expect(
+      await db.inspect.credentialEvent.count({
+        where: { leaseId, userId: f.ownerId, type: "recovery_required" },
+      }),
+    ).toBe(1);
+    await stopSandbox(f.actor, { id: sandboxId, idempotencyKey: randomUUID() });
+    const retry = await latestOp(sandboxId, "STOP_SANDBOX");
+    expect(retry).toMatchObject({ userId: f.ownerId, state: "QUEUED" });
+    expect(await leaseRow(leaseId)).toMatchObject({
+      state: "RELEASING",
+      teardownOperationId: retry.id,
+    });
+  });
+
   it("11: a stop at N+1 commits the capture of the binding granted at N; STOPPED releases the lease", async () => {
     const f = await fixture();
     const { sandboxId, held } = await readySandbox(f);
@@ -1259,6 +1354,45 @@ describe("C8c: template capture vs logins, HOST_LOST, UNKNOWN cold reconnect (pg
     expect((await leaseRow(a.leaseId)).state).toBe("RECOVERY_REQUIRED");
     return { sandboxId, a };
   }
+
+  it("destroy retry inherits the stopped-residue skip requirement after first refusal", async () => {
+    const f = await fixture();
+    const { sandboxId, a } = await stoppedWithResidue(f);
+    const stopped = await sandboxRow(sandboxId);
+    const generation = stopped.generation + 1;
+    await seedAcceptedOperation(db.inspect, {
+      data: {
+        userId: f.ownerId,
+        sandboxId,
+        generation,
+        kind: "KILL_SANDBOX",
+        state: "FAILED",
+        errorCode: "credential_inactive",
+        dispatchAttempt: 1,
+        teardownPriorState: "STOPPED",
+        idempotencyKey: randomUUID(),
+        requestBodyHash: "a".repeat(64),
+      },
+    });
+    await db.inspect.sandbox.update({
+      where: { id: sandboxId },
+      data: { generation, state: "STOPPING" },
+    });
+    const input = { id: sandboxId, idempotencyKey: randomUUID() };
+    await expect(killSandbox(f.actor, input)).rejects.toMatchObject({
+      data: { code: "credential.recovery_required" },
+    });
+    expect(await sandboxRow(sandboxId)).toMatchObject({ state: "STOPPING", generation });
+    expect(await residueOf(a.bindingId)).toMatchObject({ clearedAt: null, recoverable: true });
+
+    await killSandbox(f.actor, { ...input, credentialCapture: "skip" });
+    expect(await latestOp(sandboxId, "KILL_SANDBOX")).toMatchObject({
+      state: "QUEUED",
+      generation: generation + 1,
+      teardownPriorState: "STOPPED",
+    });
+    expect(await leaseRow(a.leaseId)).toMatchObject({ state: "RELEASED", endReason: "skipped" });
+  });
 
   it("a capture carries the sandbox's login paths as a scrub-only spec through the chunked transfer", async () => {
     const f = await fixture();

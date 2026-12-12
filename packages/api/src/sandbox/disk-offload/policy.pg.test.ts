@@ -53,7 +53,7 @@ afterAll(() => {
 const { seedOwner } = await import("../../webhooks/testing/fixtures");
 const { seedStoppedOnHost } = await import("../testing/offload-fixtures");
 const { enqueueOffload, offloadCandidates } = await import("./enqueue");
-const { seedLaunchHost, seedSandboxInstance, seedTemplateRevision } = await import(
+const { seedLaunchHost, seedMintSession, seedSandboxInstance, seedTemplateRevision } = await import(
   "../testing/resource-fixtures"
 );
 const { stopSandboxInput, updateSandboxInput } = await import("../contracts");
@@ -253,7 +253,10 @@ describe("setting the policy: stop body and update", () => {
           : {}),
       },
     });
-    return { owner: { kind: "session" as const, ownerId }, sandboxId: sandbox.id };
+    return {
+      owner: await seedMintSession(db.inspect, { kind: "session" as const, ownerId }),
+      sandboxId: sandbox.id,
+    };
   }
   const policyOf = async (id: string) =>
     db.inspect.sandbox.findUniqueOrThrow({

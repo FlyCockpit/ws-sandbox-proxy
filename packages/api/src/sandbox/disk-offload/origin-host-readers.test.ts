@@ -53,7 +53,8 @@ const CLASSIFIED: Record<string, Partial<Record<ReaderClass, number>>> = {
   // Dispatch revalidation contexts (custody re-resolved).
   "apps/server/src/sandbox-relay/outbox-processor.ts": { authorization: 2 },
   "apps/server/src/sandbox-relay/dispatch-gates.ts": { authorization: 2 },
-  "apps/server/src/sandbox-relay/session-manager.ts": { authorization: 2 },
+  // Early and final send contexts both re-resolve current custody.
+  "apps/server/src/sandbox-relay/session-manager.ts": { authorization: 4 },
   "apps/server/src/sandbox-relay/operation-handlers.ts": { authorization: 2 },
   // "Last ran here": the latest retained placement.
   "apps/server/src/sandbox-relay/inventory-reconcile.ts": { remnant: 2 },

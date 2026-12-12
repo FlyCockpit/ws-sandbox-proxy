@@ -17,7 +17,10 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
 import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
-import { seedTemplateRevision } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
+import {
+  seedMintSession,
+  seedTemplateRevision,
+} from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
 
 vi.mock("@wssp/db", async () => {
   const { pgTestDatabase: database } = await import("@wssp/db/testing/pg");
@@ -461,7 +464,7 @@ it("3A dispatch waits on K while H remains free", async () => {
 });
 
 it.each(["root-first", "dispatch-first"] as const)(
-  "3A dispatch/account deletion %s has no owner lock after K/H",
+  "3A dispatch/account deletion %s serializes on the owner before K/H",
   async (order) => {
     const f = await seed();
     const heldRoot = db.pauseAt("root", { before: "$transaction.commit" });
@@ -480,21 +483,29 @@ it.each(["root-first", "dispatch-first"] as const)(
       rooting = root();
       await heldRoot.waitReached();
       dispatching = db.run("dispatch", () => processSandboxOutboxBatch(clock));
-      // This reaches H even though the root's exclusive owner lock is held.
-      await heldDispatch.waitReached();
+      try {
+        expect((await db.waitUntilBlocked("dispatch", { by: "root" })).query).toMatch(
+          /FROM "user".*FOR SHARE/,
+        );
+      } finally {
+        heldRoot.release();
+        heldDispatch.release();
+      }
     } else {
       dispatching = db.run("dispatch", () => processSandboxOutboxBatch(clock));
       await heldDispatch.waitReached();
       rooting = root();
-      await heldRoot.waitReached();
-    }
-    heldDispatch.release();
-    try {
-      expect(await dispatching).toBe(1);
-    } finally {
-      heldRoot.release();
+      try {
+        expect((await db.waitUntilBlocked("root", { by: "dispatch" })).query).toMatch(
+          /FROM "user".*FOR UPDATE/,
+        );
+      } finally {
+        heldDispatch.release();
+        heldRoot.release();
+      }
     }
     await rooting;
+    expect(await dispatching).toBe(1);
   },
 );
 
@@ -519,7 +530,7 @@ it("3A SDK revoke takes K without seeking H after it", async () => {
   ).not.toBeNull();
 });
 
-it("3A refusal/retry dispatch stays owner-lock-free and releases a known pre-effect slot once", async () => {
+it("3A pre-claim refusal waits for the owner and releases a known pre-effect slot once", async () => {
   const f = await seed();
   await db.inspect.sandboxHost.update({
     where: { id: f.hostId },
@@ -532,12 +543,16 @@ it("3A refusal/retry dispatch stays owner-lock-free and releases a known pre-eff
     }),
   );
   await held.waitReached();
+  const dispatch = db.run("dispatch", () => processSandboxOutboxBatch(clock));
   try {
-    expect(await db.run("dispatch", () => processSandboxOutboxBatch(clock))).toBe(0);
+    expect((await db.waitUntilBlocked("dispatch", { by: "root" })).query).toMatch(
+      /FROM "user".*FOR SHARE/,
+    );
   } finally {
     held.release();
   }
   await root;
+  expect(await dispatch).toBe(0);
   expect(
     (await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: f.operationId } })).state,
   ).toBe("FAILED");
@@ -616,8 +631,7 @@ it.each(["root-first", "dispatch-first"] as const)(
   async (order) => {
     const { requestAccountDeletion } = await import("@wssp/db/account-deletion");
     const f = await seed();
-    // Session control has no SDK authority ticket; the root lock excludes owner
-    // admission but dispatch only updates already-owned rows.
+    // A session-attributed launch isolates the owner lock from K contention.
     await db.inspect.sandboxOperation.update({
       where: { id: f.operationId },
       data: { authorizingKeyId: null },
@@ -645,29 +659,43 @@ it.each(["root-first", "dispatch-first"] as const)(
           },
           (error: unknown) => error,
         );
-    let deleting: Promise<unknown>, sending: Promise<number>;
     if (order === "root-first") {
-      deleting = root();
+      const deleting = root();
       await rootGate.waitReached();
-      sending = db.run("dispatch", () => processSandboxOutboxBatch(clock));
-      await dispatchGate.waitReached();
+      const sending = db.run("dispatch", () => processSandboxOutboxBatch(clock));
+      try {
+        expect((await db.waitUntilBlocked("dispatch", { by: "root" })).query).toMatch(
+          /FROM "user".*FOR SHARE/,
+        );
+        rootGate.release();
+        expect(await deleting).toMatchObject({
+          kinds: expect.arrayContaining(["hosts", "sandboxes", "operations"]),
+        });
+      } finally {
+        rootGate.release();
+        dispatchGate.release();
+      }
+      expect(await sending).toBe(1);
     } else {
-      sending = db.run("dispatch", () => processSandboxOutboxBatch(clock));
+      const sending = db.run("dispatch", () => processSandboxOutboxBatch(clock));
       await dispatchGate.waitReached();
-      deleting = root();
-      await rootGate.waitReached();
+      const deleting = root();
+      try {
+        expect((await db.waitUntilBlocked("root", { by: "dispatch" })).query).toMatch(
+          /FROM "user".*FOR UPDATE/,
+        );
+        dispatchGate.release();
+        expect(await sending).toBe(0);
+      } finally {
+        dispatchGate.release();
+        rootGate.release();
+      }
+      expect(await deleting).toMatchObject({
+        kinds: expect.arrayContaining(["hosts", "sandboxes", "operations"]),
+      });
+      expect(await processSandboxOutboxBatch(clock)).toBe(1);
     }
-    dispatchGate.release();
-    try {
-      expect(await sending).toBe(0);
-    } finally {
-      rootGate.release();
-    }
-    expect(await deleting).toMatchObject({
-      kinds: expect.arrayContaining(["hosts", "sandboxes", "operations"]),
-    });
     expect(await db.inspect.user.findUnique({ where: { id: f.ownerId } })).not.toBeNull();
-    expect(await processSandboxOutboxBatch(clock)).toBe(1);
   },
 );
 
@@ -736,6 +764,10 @@ it.each(["stop", "kill"] as const)(
   async (kind) => {
     const f = await seed();
     const { applyOperationResult } = await import("./operation-handlers.js");
+    const owner = await seedMintSession(db.inspect, {
+      kind: "session" as const,
+      ownerId: f.ownerId,
+    });
     const { stopSandbox, killSandbox } = await import(
       "../../../../packages/api/src/sandbox/services/sandboxes"
     );
@@ -754,10 +786,10 @@ it.each(["stop", "kill"] as const)(
         result: { state: "ready", lease: createPayload.lease },
       }),
     ).toEqual({ written: true });
-    await (kind === "stop" ? stopSandbox : killSandbox)(
-      { kind: "session", ownerId: f.ownerId },
-      { id: f.sandboxId, idempotencyKey: `cleanup-${kind}` },
-    );
+    await (kind === "stop" ? stopSandbox : killSandbox)(owner, {
+      id: f.sandboxId,
+      idempotencyKey: `cleanup-${kind}`,
+    });
     const cleanup = await db.inspect.sandboxOperation.findFirstOrThrow({
       where: { sandboxId: f.sandboxId, kind: kind === "stop" ? "STOP_SANDBOX" : "KILL_SANDBOX" },
     });
@@ -767,7 +799,7 @@ it.each(["stop", "kill"] as const)(
     expect(await processSandboxOutboxBatch(clock)).toBe(0);
     expect(
       await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: cleanup.id } }),
-    ).toMatchObject({ state: "QUEUED", dispatchAttempt: 0, dispatchedConnectionEpoch: null });
+    ).toMatchObject({ state: "QUEUED", dispatchAttempt: 1, dispatchedConnectionEpoch: 1 });
     expect(
       await db.inspect.sandbox.findUniqueOrThrow({ where: { id: f.sandboxId } }),
     ).toMatchObject({ state: "STOPPING", liveResourcesHeld: true });
@@ -785,14 +817,14 @@ it.each(["stop", "kill"] as const)(
     expect(await processSandboxOutboxBatch(clock)).toBe(1);
     expect(
       await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: cleanup.id } }),
-    ).toMatchObject({ state: "DISPATCHED", dispatchAttempt: 1, dispatchedConnectionEpoch: 2 });
+    ).toMatchObject({ state: "DISPATCHED", dispatchAttempt: 2, dispatchedConnectionEpoch: 2 });
     expect(
       await applyOperationResult({
         sender: { userId: f.ownerId, hostId: f.hostId, connectionEpoch: 2 },
         operationId: cleanup.id,
         sandboxId: f.sandboxId,
         generation: cleanup.generation,
-        attempt: 1,
+        attempt: 2,
         state: "succeeded",
         result: { state: kind === "stop" ? "stopped" : "deleted" },
       }),
@@ -1293,10 +1325,14 @@ it.each(["stop", "destroy"] as const)(
       data: { memoryMiB: 1024 },
     });
     const { stopSandbox, killSandbox } = await import("@wssp/api/sandbox/services/sandboxes");
-    const receipt = await (action === "stop" ? stopSandbox : killSandbox)(
-      { kind: "session", ownerId: f.ownerId },
-      { id: f.sandboxId, idempotencyKey: randomUUID() },
-    );
+    const owner = await seedMintSession(db.inspect, {
+      kind: "session" as const,
+      ownerId: f.ownerId,
+    });
+    const receipt = await (action === "stop" ? stopSandbox : killSandbox)(owner, {
+      id: f.sandboxId,
+      idempotencyKey: randomUUID(),
+    });
     expect(receipt).toMatchObject({ state: action === "stop" ? "QUEUED" : "STOPPING" });
     expect(await processSandboxOutboxBatch(clock)).toBe(1);
     expect(

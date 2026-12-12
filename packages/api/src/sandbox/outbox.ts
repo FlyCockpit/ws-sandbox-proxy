@@ -224,14 +224,7 @@ function changesDispatchEligibility(model: string, method: string, args: unknown
   if (model === "sandboxOperation") {
     // A proven pre-frame refusal restores the original claim for a later wake
     // or recovery scan. Waking here would immediately repeat the same refusal.
-    if (
-      data.state === "QUEUED" &&
-      data.dispatchAttempt === 0 &&
-      data.dispatchedAt === null &&
-      data.dispatchedHostId === null &&
-      data.dispatchedConnectionEpoch === null
-    )
-      return false;
+    if (data.state === "QUEUED" && data.dispatchedAt === null) return false;
     return (
       ("state" in data && data.state !== "DISPATCHED" && data.state !== "CANCEL_REQUESTED") ||
       ("acceptedAttempt" in data && data.acceptedAttempt !== null)
@@ -370,13 +363,16 @@ export function decodeOutboxPrincipal(
 ): AuthorizingPrincipal | null {
   const value = payload.authorizingPrincipal;
   if (!isRecord(value)) return null;
-  if (
-    value.kind === "sdkKey" &&
-    typeof value.keyId === "string" &&
-    value.keyId.length > 0 &&
-    Object.keys(value).length === 2
-  )
-    return { kind: "sdkKey", keyId: value.keyId };
+  if (value.kind === "sdkKey" && typeof value.keyId === "string" && value.keyId.length > 0) {
+    if (Object.keys(value).length === 2 && !("mcpGrantId" in value))
+      return { kind: "sdkKey", keyId: value.keyId };
+    if (
+      Object.keys(value).length === 3 &&
+      typeof value.mcpGrantId === "string" &&
+      value.mcpGrantId.length > 0
+    )
+      return { kind: "sdkKey", keyId: value.keyId, mcpGrantId: value.mcpGrantId };
+  }
   if ((value.kind === "session" || value.kind === "system") && Object.keys(value).length === 1)
     return { kind: value.kind };
   // Exactly {kind, buildId, keyId}; keyId is the real accepting key or null.

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { ORPCError } from "@orpc/server";
 import { settleOperationCredentials } from "@wssp/api/credentials/relay";
 import { checkAcceptedDispatchAuthority } from "@wssp/api/lib/sdk-key-access";
@@ -435,6 +436,8 @@ async function dispatchClaimedEvent(
   streamSlot: { release(): void } | null,
 ): Promise<boolean> {
   const { payload, operationId, sandboxId, kind, generation, boundAttempt, hostId } = input;
+  const kindClass = classifyRelayDispatchKind(kind);
+  const control = kindClass === "control";
   const claimToken = randomUUID();
   const hostCredential = sandboxRelaySessionManager.captureHostDispatchCredential?.(hostId);
   let pendingConfig:
@@ -452,8 +455,8 @@ async function dispatchClaimedEvent(
       }
     | undefined;
   const prepared = await relayTransaction(async (tx) => {
-    // Locate immutable principal without a lock, then K before H/S/O/outbox.
-    // Dispatch never acquires owner admission, including refusal/retry paths.
+    // Pre-claim validation can settle credentials. Pin their User FK before K/H.
+    if (!control) await lockOwnerForAdmission(tx, event.userId, { allowDeletionRequested: true });
     const binding = await tx.sandboxOperation.findFirst({
       where: { id: operationId },
       select: { userId: true, sandboxId: true, authorizingKeyId: true, resultVersion: true },
@@ -579,7 +582,6 @@ async function dispatchClaimedEvent(
       currentEvent != null &&
         JSON.stringify(currentEvent.payload) === JSON.stringify(event.payload),
     );
-    const control = kind === "process.stdin" || kind === "operation.cancel";
     const malformedPrincipal =
       !principal || (!control && operation.authorizingKeyId !== recordedKeyIdOf(principal));
     const invalidSystem =
@@ -622,9 +624,7 @@ async function dispatchClaimedEvent(
       // recovery transaction below owns that work, after K/H/S are released.
       return null;
     }
-    const staleControl =
-      (control || classifyRelayDispatchKind(kind) !== "allowed") &&
-      boundAttempt !== operation.dispatchAttempt;
+    const staleControl = kindClass !== "allowed" && boundAttempt !== operation.dispatchAttempt;
     if (obsolete || terminal || staleControl) {
       // Lock the CURRENT sandbox, then the old operation. Never rewrite its generation.
       await casSandboxGeneration(tx, {
@@ -817,6 +817,7 @@ async function dispatchClaimedEvent(
       principal,
       malformed: malformedPrincipal || invalidSystem,
       kind,
+      cancelTargetKind: kind === "operation.cancel" ? operation.kind : undefined,
       sandbox,
     });
     if (authority === "indeterminate") return null;
@@ -967,7 +968,6 @@ async function dispatchClaimedEvent(
       hostId,
       states: sandboxStatesForOperation(operation),
     });
-    const kindClass = classifyRelayDispatchKind(kind);
     if (
       invalidConfig ||
       kindClass === "unknown" ||
@@ -1189,6 +1189,7 @@ async function dispatchClaimedEvent(
         attempt: operation.dispatchAttempt,
         epoch: host.connectionEpoch,
         control: true,
+        operationKind: operation.kind,
         digestScheme: undefined,
         digestKeyId: undefined,
         sequence: sequence as number,
@@ -1390,7 +1391,10 @@ async function dispatchClaimedEvent(
         prepared.attempt,
         prepared.epoch,
         prepared.principal,
+        { id: event.id, token: claimToken },
+        onPossibleDispatchFrame,
       );
+      refusedBeforeFrame = !sent;
     } else if (kind === "process.stdin") {
       const raw = typeof payload.stdinBase64 === "string" ? payload.stdinBase64 : "";
       sent = await sandboxRelaySessionManager.sendStdin(
@@ -1555,6 +1559,9 @@ async function dispatchClaimedEvent(
         // Reserved before the claim committed; dispatch adopts it.
         fileStreamSlot: streamSlot ?? undefined,
         lease: LEASE_DISPATCH_KINDS.has(kind) ? leaseWireSchema.parse(payload.lease) : undefined,
+        ...(KEY_FREE_CLEANUP_KINDS.has(kind)
+          ? { cleanupClaim: { id: event.id, token: claimToken } }
+          : {}),
         onPossibleDispatchFrame,
       });
       sent = outcome === "sent";
@@ -1566,7 +1573,22 @@ async function dispatchClaimedEvent(
         "Invalid stored command timeout.",
       );
     else if (isDeterministicDispatchError(error)) deterministicFailure = error;
-    else throw error;
+    else {
+      if (KEY_FREE_CLEANUP_KINDS.has(kind) && !frameMayHaveBeenSent) {
+        refusedBeforeFrame = true;
+        await settleRefusedDispatch({
+          event,
+          hostId,
+          operationId,
+          sandboxId,
+          generation,
+          prepared,
+          claimToken,
+          clock,
+        });
+      }
+      throw error;
+    }
   } finally {
     if (!deterministicFailure && !refusedBeforeFrame) {
       // Confirm only our recorded target. Hello/reclaim may already own recovery.
@@ -1590,7 +1612,7 @@ async function dispatchClaimedEvent(
     }
   }
   if (deterministicFailure) {
-    if (frameMayHaveBeenSent && !prepared.control) {
+    if (frameMayHaveBeenSent) {
       // Encoding/transport failure after a possible frame cannot undo its effect.
       await prisma.outboxEvent.updateMany({
         where: { id: event.id, claimToken, sentConnectionEpoch: prepared.epoch, processedAt: null },
@@ -1657,13 +1679,14 @@ async function dispatchClaimedEvent(
         inactiveHost: hostCredential ? (tx) => hostCredential(prepared.epoch, tx) : undefined,
         filePut: kind === "file.put",
       });
-    } else if (!sent && prepared.control) {
+    } else if (!sent && !frameMayHaveBeenSent && prepared.control) {
       // Controls re-read their own principal; no target-operation authorizer fallback.
       await relayTransaction(async (tx) => {
         const controlKeyId = recordedKeyIdOf(prepared.principal);
         if (controlKeyId !== null)
           await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${controlKeyId} FOR SHARE`;
-        await lockCurrentHostEpoch(tx, hostId);
+        const host = await lockCurrentHostEpoch(tx, hostId);
+        if (kind === "operation.cancel" && host.connectionEpoch !== prepared.epoch) return false;
         const sandbox = await tx.sandbox.findFirst({
           where: { id: sandboxId, userId: event.userId },
         });
@@ -1679,12 +1702,32 @@ async function dispatchClaimedEvent(
               sandboxHostId: sandbox.originHostId,
               templateRevisionId: sandbox.templateRevisionId,
               originPoolId: sandbox.originPoolId,
+              operationKind: prepared.operationKind,
             },
+            operationKind: kind,
           },
           tx,
         );
         if (status === "inactive")
-          await refuseDispatchEvent(tx, event, payload, clock(), "credential_inactive");
+          await refuseDispatchEvent(
+            tx,
+            event,
+            payload,
+            clock(),
+            "credential_inactive",
+            kind === "operation.cancel" ? claimToken : undefined,
+            kind === "operation.cancel" ? prepared.epoch : undefined,
+          );
+        else if (kind === "operation.cancel")
+          await tx.outboxEvent.updateMany({
+            where: {
+              id: event.id,
+              claimToken,
+              sentConnectionEpoch: prepared.epoch,
+              processedAt: null,
+            },
+            data: { claimToken: null, claimedAt: null },
+          });
         return true;
       }, false);
     }
@@ -1868,11 +1911,11 @@ async function terminalizeDeterministicDispatchFailure(input: {
   };
 }): Promise<boolean> {
   return relayTransaction(async (tx) => {
-    if (input.refusal) {
-      await requireRelayWorkload(tx, input.refusal.sender, input.refusal.frame);
-      await lockOwnerForAdmission(tx, input.event.userId);
-      requireRelayFence(input.refusal.sender.isCurrent?.() !== false);
-    }
+    if (input.refusal) await requireRelayWorkload(tx, input.refusal.sender, input.refusal.frame);
+    await lockOwnerForAdmission(tx, input.event.userId, {
+      allowDeletionRequested: input.refusal === undefined,
+    });
+    requireRelayFence(input.refusal?.sender.isCurrent?.() !== false);
     if (typeof input.prepared.authorizingKeyId === "string")
       await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${input.prepared.authorizingKeyId} FOR SHARE`;
     const host = await lockCurrentHostEpoch(tx, input.hostId);
@@ -2056,8 +2099,8 @@ async function terminalizeDeterministicDispatchFailure(input: {
   }, false);
 }
 
-/** The token and exact send identity fence BOTH rows in one transaction.
- * A moved ticket is retryable only when this first claim provably wrote no frame. */
+/** The token and exact send identity fence both rows in one transaction.
+ * A retryable, unsent teardown can requeue at any attempt. */
 async function settleRefusedDispatch(input: {
   event: Event;
   hostId: string;
@@ -2088,7 +2131,8 @@ async function settleRefusedDispatch(input: {
   cancelPutOnly?: true;
   filePut?: boolean;
 }): Promise<void> {
-  await relayTransaction(async (tx) => {
+  const settle = async (tx: Prisma.TransactionClient) => {
+    await lockOwnerForAdmission(tx, input.event.userId, { allowDeletionRequested: true });
     const principal = input.prepared.principal;
     const principalKeyId = recordedKeyIdOf(principal);
     if (principalKeyId !== null)
@@ -2127,6 +2171,7 @@ async function settleRefusedDispatch(input: {
     const operation = await tx.sandboxOperation.findFirst({
       where: { id: input.operationId, userId: input.event.userId },
     });
+    const teardown = operation?.kind === "STOP_SANDBOX" || operation?.kind === "KILL_SANDBOX";
     requireRelayFence(
       operation != null &&
         operation.sandboxId === input.sandboxId &&
@@ -2134,6 +2179,7 @@ async function settleRefusedDispatch(input: {
         operation.dispatchAttempt === input.prepared.attempt &&
         operation.dispatchedHostId === input.hostId &&
         operation.dispatchedConnectionEpoch === input.prepared.epoch &&
+        (!teardown || host.connectionEpoch === input.prepared.epoch) &&
         operation.acceptedAttempt === null &&
         ["DISPATCHED", "CANCEL_REQUESTED", "UNKNOWN_OUTCOME"].includes(operation.state),
     );
@@ -2298,7 +2344,7 @@ async function settleRefusedDispatch(input: {
           ? first
             ? "FAILED"
             : "UNKNOWN_OUTCOME"
-          : first
+          : first || teardown
             ? "QUEUED"
             : operation.state;
     const fence = {
@@ -2327,10 +2373,15 @@ async function settleRefusedDispatch(input: {
       state === "QUEUED"
         ? {
             state,
-            dispatchAttempt: 0,
             dispatchedAt: null,
-            dispatchedHostId: null,
-            dispatchedConnectionEpoch: null,
+            // Retain teardown attempt history for any later inactive refusal.
+            ...(!teardown
+              ? {
+                  dispatchAttempt: 0,
+                  dispatchedHostId: null,
+                  dispatchedConnectionEpoch: null,
+                }
+              : {}),
           }
         : {
             state,
@@ -2430,7 +2481,17 @@ async function settleRefusedDispatch(input: {
     if (!restore) await retireEvent();
     noteTerminalResultRelease(tx, input.event.userId, { operationId: input.operationId });
     return true;
-  }, false);
+  };
+  // A fence miss ends ownership. A thrown transaction can leave this unsent claim live.
+  for (let retry = 0; ; retry++) {
+    try {
+      await relayTransaction(settle, false);
+      return;
+    } catch (error) {
+      if (retry === 2 || error instanceof SandboxIntegrityError) throw error;
+      await delay(25 * 2 ** retry);
+    }
+  }
 }
 
 async function refuseDispatchEvent(
@@ -2440,6 +2501,7 @@ async function refuseDispatchEvent(
   now: Date,
   code: "protocol_error" | "credential_inactive" | "unknown_outcome",
   claimToken?: string,
+  epoch?: number,
 ) {
   const refused = await tx.outboxEvent.updateMany({
     where: {
@@ -2447,7 +2509,8 @@ async function refuseDispatchEvent(
       userId: event.userId,
       processedAt: null,
       sentAt: null,
-      ...(claimToken ? { claimToken } : {}),
+      ...(claimToken ? { claimToken } : payload.kind === "operation.cancel" ? claimable(now) : {}),
+      ...(epoch !== undefined ? { sentConnectionEpoch: epoch } : {}),
     },
     data: {
       processedAt: now,

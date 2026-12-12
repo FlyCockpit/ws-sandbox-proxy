@@ -1098,3 +1098,29 @@ it("holds response bytes while the credential is re-read, and withholds them whe
     await realTransport.close();
   }
 });
+
+it.each(["same", "changed"] as const)(
+  "a committed pool subtraction discards an in-flight comparison against the old baseline (%s)",
+  async (verdict) => {
+    const selected = { ...p, allowedPoolIds: new Set(["deleted", "remaining"]) };
+    const adjusted = { ...p, allowedPoolIds: new Set(["remaining"]) };
+    agent.mockResolvedValue(selected);
+    let resolveOld!: (result: { verdict: "changed"; principal: ServicePrincipal }) => void;
+    const oldRead = new Promise<{ verdict: "changed"; principal: ServicePrincipal }>((resolve) => {
+      resolveOld = resolve;
+    });
+    recheck.mockReturnValueOnce(oldRead).mockResolvedValueOnce({ verdict, principal: adjusted });
+    fetch.mockImplementationOnce(async (_request, options) => {
+      await withAuthorityChange({ credentialId: p.keyId, ownerId: p.ownerId }, async () => {});
+      expect(recheck).toHaveBeenCalledExactlyOnceWith(selected);
+      options.authInfo.extra.onCommittedPoolDelete("deleted");
+      resolveOld({ verdict: "changed", principal: adjusted });
+      return new Response("acknowledgement");
+    });
+    const response = await authenticate(request("Bearer wssp_agent_token"));
+    if (verdict === "same") await expect(response.text()).resolves.toBe("acknowledgement");
+    else await expect(response.text()).rejects.toThrow();
+    expect(recheck.mock.calls).toEqual([[selected], [adjusted]]);
+    expect(selected.allowedPoolIds).toEqual(new Set(["deleted", "remaining"]));
+  },
+);

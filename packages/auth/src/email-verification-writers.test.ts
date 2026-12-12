@@ -100,8 +100,9 @@ const reviewed: Record<string, string> = {
   "apps/web/src/routes/$lang/_app/_auth.tsx":
     "1e1610631d0f0fafef95705f5a297437d46029576cb7eaee9b721d3a7001c5a0",
   // Webhooks: isAdminAccountAuthorized reads the gate snapshot's emailVerified (read only).
+  // Reviewed 12-12 (authz-wssp-1212): session and 2FA policy re-read inside the effect transaction on the DB clock; the emailVerified read is unchanged, read only.
   "packages/api/src/lib/sensitive-session-two-factor-gate.ts":
-    "758109045ddfc928e23e74f8d5a50c363f8cd127e87f3c9f2def426c1bd44140",
+    "2525771a11bc84064f2790678604acc52c646d06b2501fda6188a676e47b7077",
   // Webhook disable notice: selects emailVerified to skip unverified addresses (read only).
   "apps/worker/src/handlers/deliver-webhook.ts":
     "2aa4705a8815f360e7fe7cdbec2f67887ba88ef0cfe8a86c80507cf739fbb48e",

@@ -225,11 +225,12 @@ export const listPoolMembers = serviceProcedure(
 async function ownSharingAuthorityChange<T>(
   ids: readonly string[],
   change: (holds: readonly AuthorityChangeHold[]) => Promise<T>,
+  deletedPoolId?: () => string | undefined,
 ): Promise<T> {
   try {
     return await withSharingAuthorityChange(ids, change);
   } finally {
-    await renewServiceTicketAfterOwnChange();
+    await renewServiceTicketAfterOwnChange(deletedPoolId?.());
   }
 }
 
@@ -265,24 +266,39 @@ async function poolWrite<T>(
   work: (tx: Prisma.TransactionClient) => Promise<T>,
   poolId?: string,
   receipt?: WriteReceipt<T>,
+  onCommittedPoolDelete?: (poolId: string) => void,
 ) {
   await consumeSandboxWriteBudget(owner.ownerId, "pool");
   try {
-    const result = await ownSharingAuthorityChange([owner.ownerId], (holds) =>
-      prisma.$transaction(async (tx) => {
-        // Lock order: policy(shared) → owner → credential key → placement(31) → pool graph.
-        await lockServiceWritePolicy(owner, tx);
-        await lockOwnerForAdmission(tx, owner.ownerId);
-        const stillAuthorized = await lockServiceCredential(owner, action, tx, holds);
-        await lockOwnerPlacement(tx, owner.ownerId);
-        // The target's graph lock is the body's last wait: take it before the
-        // final credential check (the body re-takes it, a no-op in this tx).
-        if (poolId) await lockPoolGraph(tx, [poolId]);
-        return receipted(tx, owner, receipt, stillAuthorized, work);
-      }),
+    let deletedPoolId: string | undefined;
+    return await ownSharingAuthorityChange(
+      [owner.ownerId],
+      async (holds) => {
+        const result = await prisma.$transaction(async (tx) => {
+          // Lock order: policy(shared) → owner → credential key → placement(31) → pool graph.
+          await lockServiceWritePolicy(owner, tx);
+          await lockOwnerForAdmission(tx, owner.ownerId);
+          const stillAuthorized = await lockServiceCredential(owner, action, tx, holds);
+          await lockOwnerPlacement(tx, owner.ownerId);
+          // The target's graph lock is the body's last wait: take it before the
+          // final credential check (the body re-takes it, a no-op in this tx).
+          if (poolId) await lockPoolGraph(tx, [poolId]);
+          return receipted(tx, owner, receipt, stillAuthorized, work);
+        });
+        if (poolId) {
+          // The SQL transaction and setup receipt committed. Report the exact
+          // subtraction before settling the request's authority hold.
+          const pools = viewerOf(owner).allowedPoolIds;
+          if (action === "pools.delete" && pools !== "allUsable" && pools.has(poolId)) {
+            deletedPoolId = poolId;
+            onCommittedPoolDelete?.(poolId);
+          }
+          notifySharingAccessChanged(poolId);
+        }
+        return result;
+      },
+      () => deletedPoolId,
     );
-    if (poolId) notifySharingAccessChanged(poolId);
-    return result;
   } catch (error) {
     if (isPrismaUniqueViolation(error))
       throw new ORPCError("CONFLICT", { message: "Pool slug is already reserved." });
@@ -392,7 +408,11 @@ export const deletePool = serviceProcedure(
     action: "pools.delete",
     target: (input: z.infer<typeof poolIdInput>) => ({ poolId: input.id }),
   },
-  async (owner: Principal, input: z.infer<typeof poolIdInput>, options?: SetupWriteOptions) => {
+  async (
+    owner: Principal,
+    input: z.infer<typeof poolIdInput>,
+    options?: SetupWriteOptions & { onCommittedPoolDelete?: (poolId: string) => void },
+  ) => {
     requireSetupActor(owner);
     await visiblePool(prisma, owner, input.id);
     return poolWrite(
@@ -404,6 +424,7 @@ export const deletePool = serviceProcedure(
         request: options?.receipt,
         outcome: () => ({ poolId: input.id }),
       },
+      options?.onCommittedPoolDelete,
     );
   },
 );

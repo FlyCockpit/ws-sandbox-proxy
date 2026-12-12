@@ -52,9 +52,9 @@ afterAll(() => db.close());
 const FP = `sha256:${"a".repeat(64)}`;
 bindHostImageVerifier(async () => ({ incusFingerprint: FP, architecture: "x86_64" }));
 
-/** The shared owner lock every admission transaction takes first (C21-13). */
+/** Shared owner lock before admission writes (C21-13). */
 const OWNER_SHARE_LOCK = /^sql:SELECT id FROM "user" WHERE id = \? FOR SHARE$/;
-/** The exclusive owner lock account finalization takes first. */
+/** Exclusive owner lock under account finalization's governance lock. */
 const OWNER_UPDATE_LOCK = /^sql:SELECT id FROM "user" WHERE id = \? FOR UPDATE$/;
 
 type Seeded = {
@@ -137,6 +137,8 @@ type Site = {
   prepare?: (seeded: Seeded) => Promise<void>;
   /** The domain CONFLICT a losing admission reports on an empty account. */
   conflict?: string;
+  /** Scoped writes lock shared governance ahead of User. */
+  governance?: true;
   /**
    * SDK-plane principals also carry an owner authority ticket, which every
    * finalization attempt holds open (`withAuthorityChange`), refused or not.
@@ -168,6 +170,7 @@ const sites: Site[] = [
   },
   {
     name: "SDK key create",
+    governance: true,
     seed: "none",
     // Credentials are not deletion blockers: they cascade with the user (C21-3).
     blocker: null,
@@ -193,6 +196,7 @@ const sites: Site[] = [
   },
   {
     name: "sandbox stop",
+    governance: true,
     seed: "host+template+sandbox",
     blocker: "sandboxes",
     run: ({ ownerId, sandboxId }) =>
@@ -204,6 +208,7 @@ const sites: Site[] = [
   },
   {
     name: "sandbox kill",
+    governance: true,
     seed: "host+template+sandbox",
     blocker: "sandboxes",
     run: ({ ownerId, sandboxId }) =>
@@ -394,8 +399,12 @@ describe("C21-ACCTDEL-RACE (real PostgreSQL): account finalization vs concurrent
       // waits on a lock held by the finalizer's backend. Nothing was inserted.
       const blocked = await db.waitUntilBlocked("admission", { by: "deletion" });
       expect(blocked.waitEventType).toBe("Lock");
-      // Blocked on the owner lock itself, before any insert was attempted.
-      expect(blocked.query).toMatch(/SELECT id FROM "user" WHERE id = \$1 FOR SHARE/);
+      // Check the exact first lock for this admission path.
+      expect(blocked.query).toMatch(
+        site.governance
+          ? /^SELECT pg_advisory_xact_lock_shared\(490049::bigint\)::text$/
+          : /^SELECT id FROM "user" WHERE id = \$1 FOR SHARE$/,
+      );
       expect(await site.admitted(seeded.ownerId)).toBe(before);
       parked.release();
 

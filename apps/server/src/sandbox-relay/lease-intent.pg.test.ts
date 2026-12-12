@@ -3,6 +3,7 @@ import {
   acknowledgeFixtureExecutionConfigs,
   seedAcceptedOperation,
   seedLaunchHost,
+  seedMintSession,
 } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
 
 vi.mock("@wssp/api/sandbox/budgets", () => ({
@@ -102,7 +103,7 @@ async function fixture(options: { timeoutMs?: number; onTimeout?: "kill" | "stop
       incusFingerprint: FP,
     },
   });
-  const owner = { kind: "session" as const, ownerId };
+  const owner = await seedMintSession(db.inspect, { kind: "session" as const, ownerId });
   let now = Date.now();
   const clock = () => new Date(now);
   const input = {

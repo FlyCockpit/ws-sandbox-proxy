@@ -2,6 +2,7 @@ import {
   seedAcceptedOperation,
   seedDispatchEvent,
   seedLaunchHost,
+  seedMintSession,
 } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
 import { capacityFixture, helloFixture } from "./capacity-fixtures";
 
@@ -351,7 +352,10 @@ async function seedControl(f: Fixture, kind: "process.stdin" | "operation.cancel
       userId: f.ownerId,
       aggregateType: "sandbox",
       aggregateId: f.sandbox.id,
-      eventType: "sandbox.control_requested",
+      eventType:
+        kind === "operation.cancel"
+          ? "sandbox.operation_cancel_requested"
+          : "sandbox.stdin_requested",
       payload: {
         sandboxId: f.sandbox.id,
         sandboxHostId: f.host.id,
@@ -371,6 +375,17 @@ async function seedControl(f: Fixture, kind: "process.stdin" | "operation.cancel
     },
   });
 }
+
+async function claimCancelControl(f: Fixture) {
+  const event = await seedControl(f, "operation.cancel", f.key.id);
+  const token = randomUUID();
+  await db.inspect.outboxEvent.update({
+    where: { id: event.id },
+    data: { claimToken: token, claimedAt: new Date(), sentConnectionEpoch: 1 },
+  });
+  return { id: event.id, token };
+}
+
 function assertStdin(f: Fixture, sequence: number, bytes: Uint8Array) {
   const frame = parseBinaryFrame(new Uint8Array(f.socket.binary.at(-1)!).buffer);
   expect(frame).toMatchObject({
@@ -421,7 +436,10 @@ it.each(
     else if (reason === "missing-pool")
       await db.inspect.sdkKeyPoolAllowlist.deleteMany({ where: { sdkKeyId: f.key.id } });
     else await db.inspect.sdkKeyRevisionAllowlist.deleteMany({ where: { sdkKeyId: f.key.id } });
-    const owner = { kind: "session" as const, ownerId: f.ownerId };
+    const owner = await seedMintSession(db.inspect, {
+      kind: "session" as const,
+      ownerId: f.ownerId,
+    });
     await services.writeStdin(owner, {
       operationId: f.operation.id,
       contentBase64: Buffer.from("browser bytes").toString("base64"),
@@ -442,7 +460,12 @@ it.each(
     expect(f.socket.messages.at(-1)).toMatchObject({
       type: "operation.cancel",
       operationId: f.operation.id,
+      generation: 1,
+      attempt: 1,
     });
+    expect(
+      await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: f.operation.id } }),
+    ).toMatchObject({ state: "CANCEL_REQUESTED", authorizingKeyId: f.key.id });
   },
 );
 
@@ -488,6 +511,7 @@ it.each(["malformed", "inactive", "system"] as const)(
 
 it("3B socket authorization locks K before H and holds no owner admission", async () => {
   const f = await seed();
+  const claim = await claimCancelControl(f);
   const held = db.pauseAt("holder", { before: "$transaction.commit" });
   const holder = db.run("holder", () =>
     db.prisma.$transaction(async (tx) => {
@@ -496,10 +520,15 @@ it("3B socket authorization locks K before H and holds no owner admission", asyn
   );
   await held.waitReached();
   const sending = db.run("sender", () =>
-    manager.cancelOperation(f.host.id, f.operation.id, 1, 1, 1, {
-      kind: "sdkKey",
-      keyId: f.key.id,
-    }),
+    manager.cancelOperation(
+      f.host.id,
+      f.operation.id,
+      1,
+      1,
+      1,
+      { kind: "sdkKey", keyId: f.key.id },
+      claim,
+    ),
   );
   expect((await db.waitUntilBlocked("sender", { by: "holder" })).query).toMatch(
     /sdk_key.*FOR SHARE/,
@@ -565,25 +594,29 @@ it("post_frame_authority_loss_keeps_dispatched on the actual socket during initi
 
 it("creating key socket send retains accepted work after revision-grant loss", async () => {
   const f = await seed();
+  const claim = await claimCancelControl(f);
   const principal = { kind: "sdkKey" as const, keyId: f.key.id };
-  expect(await manager.cancelOperation(f.host.id, f.operation.id, 1, 1, 1, principal)).toBe(true);
+  const send = () => manager.cancelOperation(f.host.id, f.operation.id, 1, 1, 1, principal, claim);
+  expect(await send()).toBe(true);
   await db.inspect.sdkKeyRevisionAllowlist.deleteMany({ where: { sdkKeyId: f.key.id } });
   const before = f.socket.messages.length;
-  expect(await manager.cancelOperation(f.host.id, f.operation.id, 1, 1, 1, principal)).toBe(true);
+  expect(await send()).toBe(true);
   expect(f.socket.messages).toHaveLength(before + 1);
   await db.inspect.sdkKeyRevisionAllowlist.create({
     data: { userId: f.ownerId, sdkKeyId: f.key.id, templateRevisionId: f.revision.id },
   });
-  expect(await manager.cancelOperation(f.host.id, f.operation.id, 1, 1, 1, principal)).toBe(true);
+  expect(await send()).toBe(true);
 });
 
 it("creating key socket send survives future origin-pool grant removal", async () => {
   const f = await seed(true, true);
+  const claim = await claimCancelControl(f);
   const principal = { kind: "sdkKey" as const, keyId: f.key.id };
-  expect(await manager.cancelOperation(f.host.id, f.operation.id, 1, 1, 1, principal)).toBe(true);
+  const send = () => manager.cancelOperation(f.host.id, f.operation.id, 1, 1, 1, principal, claim);
+  expect(await send()).toBe(true);
   await db.inspect.sdkKeyPoolAllowlist.deleteMany({ where: { sdkKeyId: f.key.id } });
   const before = f.socket.messages.length;
-  expect(await manager.cancelOperation(f.host.id, f.operation.id, 1, 1, 1, principal)).toBe(true);
+  expect(await send()).toBe(true);
   expect(f.socket.messages).toHaveLength(before + 1);
   await db.inspect.sdkKeyPoolAllowlist.create({
     data: {
@@ -593,7 +626,7 @@ it("creating key socket send survives future origin-pool grant removal", async (
       poolId: f.pool!.id,
     },
   });
-  expect(await manager.cancelOperation(f.host.id, f.operation.id, 1, 1, 1, principal)).toBe(true);
+  expect(await send()).toBe(true);
 });
 
 async function controller(f: Fixture) {
@@ -723,7 +756,10 @@ it.each(
     const { writeStdinReceipt, cancelOperationReceipt } = await import(
       "@wssp/api/sandbox/sdk-mutations"
     );
-    const owner = { kind: "session" as const, ownerId: f.ownerId };
+    const owner = await seedMintSession(db.inspect, {
+      kind: "session" as const,
+      ownerId: f.ownerId,
+    });
     const receipt =
       kind === "stdin"
         ? await writeStdinReceipt(owner, {
@@ -813,7 +849,13 @@ it.each(
       where: { id: f.operation.id },
     });
     const slotBefore = await db.inspect.sandbox.findUniqueOrThrow({ where: { id: f.sandbox.id } });
+    const receiptWhere = { id: receipt.operationId };
+    const receiptBefore = await db.inspect.sandboxActionReceipt.findUniqueOrThrow({
+      where: receiptWhere,
+    });
+    expect(receiptBefore.state).toBe(kind === "stdin" ? "SUCCEEDED" : "CANCEL_REQUESTED");
     receiver.messages.length = 0;
+    const originalMessages = [...f.socket.messages];
     expect(await processSandboxOutboxBatch()).toBe(0);
     const events = await db.inspect.outboxEvent.findMany({
       where: {
@@ -830,6 +872,7 @@ it.each(
     expect(receiver.binary).toHaveLength(0);
     expect(receiver.messages).toHaveLength(0);
     expect(f.socket.binary).toHaveLength(0);
+    expect(f.socket.messages).toEqual(originalMessages);
     expect(
       await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: f.operation.id } }),
     ).toEqual(targetBefore);
@@ -838,10 +881,8 @@ it.each(
     );
     expect(slotBefore.liveResourcesHeld).toBe(true);
     expect(
-      await db.inspect.sandboxActionReceipt.findUniqueOrThrow({
-        where: { id: receipt.operationId },
-      }),
-    ).toMatchObject({ state: kind === "stdin" ? "SUCCEEDED" : "CANCEL_REQUESTED" });
+      await db.inspect.sandboxActionReceipt.findUniqueOrThrow({ where: receiptWhere }),
+    ).toEqual(receiptBefore);
   },
 );
 

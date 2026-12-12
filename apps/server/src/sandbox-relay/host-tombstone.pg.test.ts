@@ -1,6 +1,7 @@
 import {
   acknowledgeFixtureExecutionConfigs,
   seedLaunchHost,
+  seedMintSession,
 } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
 
 vi.mock("@wssp/api/sandbox/budgets", () => ({
@@ -83,7 +84,11 @@ async function seedHost() {
       incusFingerprint: FP,
     },
   });
-  return { owner: { kind: "session" as const, ownerId }, hostId: host.id, templateId: template.id };
+  return {
+    owner: await seedMintSession(db.inspect, { kind: "session" as const, ownerId }),
+    hostId: host.id,
+    templateId: template.id,
+  };
 }
 
 async function reportSucceeded(operationId: string, state: "ready" | "deleted") {

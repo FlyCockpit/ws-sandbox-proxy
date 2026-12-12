@@ -13,6 +13,8 @@ import { parseRequestInput, requestInputRefusal } from "../lib/request-input";
 import {
   authorizeServiceAction,
   authorizeServiceIntent,
+  readSandboxCustody,
+  requireTransactionalAuthority,
   type ServiceAction,
   serviceProcedure,
 } from "../lib/sdk-key-access";
@@ -22,8 +24,15 @@ import { cancelCapacityWaitIfWaiting } from "./capacity-queue";
 import { idempotencyKey, type Principal } from "./contracts";
 import { ACTION_DIGEST_DOMAIN, digestContextSnapshot, parseDigestContext } from "./digest-context";
 import { cancelRestoreWaitIfWaiting } from "./disk-offload/restore-admit";
-import { idempotencyConflict, operationNotFound, sandboxStateConflict } from "./errors";
+import {
+  idempotencyConflict,
+  operationNotFound,
+  PlacementChanged,
+  retryPlacement,
+  sandboxStateConflict,
+} from "./errors";
 import { lockHostForSandboxOperation } from "./host-admission";
+import { requireFsProcessHost } from "./host-protocol";
 import {
   hashRequestBody,
   reconcileIdempotency,
@@ -33,7 +42,13 @@ import {
 import { leaseNow, leaseTransactionNow } from "./lease";
 import { ownerKeyTransaction, requireReplayPrincipal } from "./operation-transaction";
 import { createSandboxOutboxEvent } from "./outbox";
-import { attributionOf, budgetSubjectOf, recordedKeyIdOf } from "./principal-kinds";
+import { lockPoolGraphShared } from "./pool-locks";
+import {
+  attributionOf,
+  budgetSubjectOf,
+  isBrowserSession,
+  recordedKeyIdOf,
+} from "./principal-kinds";
 import { cancelQueuedOperation, operationActiveFenceWhere, requireRelayFence } from "./relay-fence";
 import { CANCELLABLE_OPERATION_KINDS } from "./state-transitions";
 
@@ -155,8 +170,8 @@ function terminalCommandCancel(
   );
 }
 
-/** owner → idempotency → K (authorization) → H → S → O, then DB time.
- * Locate before locks, but make every mutable decision from the locked reread. */
+/** Locate before G/H/S/O. Write authority uses the locked reread. Connect
+ * keeps its read authorization and runs without the write-policy prefix. */
 export async function resolveLockedControl(
   tx: Prisma.TransactionClient,
   owner: Principal,
@@ -164,25 +179,37 @@ export async function resolveLockedControl(
   input: ControlTarget,
 ) {
   const located = await locateControlTarget(tx, owner, input);
-  await authorizeServiceAction(owner, action, { operationId: located.id }, tx);
+  const reading = action === "processes.connect";
+  if (reading) await authorizeServiceAction(owner, action, { operationId: located.id }, tx);
   if (input.process) validateControlRef(located, input.process);
-  // Terminal command states are immutable. Authorize first, then enter the
-  // retained no-op under S → O without acquiring a current host lock.
   const retained = terminalCommandCancel(action, located);
-  const placement = retained
-    ? null
-    : await tx.sandbox.findFirst({
-        where: { id: located.sandboxId, userId: owner.ownerId },
-        select: { sandboxHostId: true },
-      });
-  if (!retained && !placement) throw operationNotFound();
-  if (placement?.sandboxHostId)
+  // A terminal browser receipt uses the locked target and session alone.
+  const pinCustody = !reading && !(retained && isBrowserSession(owner));
+  const placement = await tx.sandbox.findFirst({
+    where: { id: located.sandboxId, userId: owner.ownerId },
+    select: { sandboxHostId: true, hostOwnerId: true, originPoolId: true },
+  });
+  if (!placement) throw operationNotFound();
+  const custody = pinCustody
+    ? await readSandboxCustody(tx, owner.ownerId, located.sandboxId)
+    : null;
+  if (pinCustody)
+    await lockPoolGraphShared(
+      tx,
+      [custody?.poolId, placement.originPoolId].filter((id): id is string => id != null),
+    );
+  if (!retained && placement.sandboxHostId) {
     await lockHostForSandboxOperation(
       tx,
       placement.sandboxHostId,
       owner.ownerId,
       located.sandboxId,
     );
+    if (action === "processes.signal" && placement.hostOwnerId)
+      await requireFsProcessHost(tx, placement.hostOwnerId, placement.sandboxHostId);
+  } else if (custody?.hostId) {
+    await tx.$queryRaw`SELECT id FROM sandbox_host WHERE id = ${custody.hostId} FOR SHARE`;
+  }
   await tx.$queryRaw`SELECT id FROM sandbox_instance WHERE id=${located.sandboxId} AND "userId"=${owner.ownerId} FOR NO KEY UPDATE`;
   await tx.$queryRaw`SELECT id FROM sandbox_mutation_operation WHERE id=${located.id} AND "userId"=${owner.ownerId} FOR UPDATE`;
   const row = await locateControlTarget(tx, owner, input);
@@ -200,8 +227,23 @@ export async function resolveLockedControl(
     },
   });
   if (!sandbox) throw sandboxStateConflict();
+  const lockedRetained = terminalCommandCancel(action, row);
+  // A live reread needs the live lock set in a fresh transaction.
+  if (retained && !lockedRetained) throw new PlacementChanged();
+  if (pinCustody) {
+    const locked = await readSandboxCustody(tx, owner.ownerId, row.sandboxId);
+    if (
+      sandbox.sandboxHostId !== placement.sandboxHostId ||
+      sandbox.originPoolId !== placement.originPoolId ||
+      locked?.hostId !== custody?.hostId ||
+      locked?.poolId !== custody?.poolId
+    )
+      throw new PlacementChanged();
+  } else if (reading) {
+    await authorizeServiceAction(owner, action, { operationId: row.id }, tx);
+  }
   const now = await leaseTransactionNow(tx, leaseNow);
-  if (terminalCommandCancel(action, row)) {
+  if (lockedRetained) {
     const snapshot = row.digestContext;
     const retainedHostId =
       snapshot &&
@@ -219,7 +261,12 @@ export async function resolveLockedControl(
         : "";
     return { row, sandbox: { ...sandbox, originHostId: retainedHostId }, now, retainedHostOwnerId };
   }
-  if (!placement || sandbox.sandboxHostId !== placement.sandboxHostId) throw sandboxStateConflict();
+  if (sandbox.sandboxHostId !== placement.sandboxHostId) throw sandboxStateConflict();
+  if (action === "processes.signal" && (!placement.sandboxHostId || !placement.hostOwnerId))
+    throw new ORPCError("BAD_REQUEST", {
+      data: { code: "UNSUPPORTED_CAPABILITY" },
+      message: "Capability is unsupported.",
+    });
   // A never-placed (capacity-waiting) sandbox has no process to control.
   // Offload §8.10 / §5a: the control's transport is the CURRENT host (a
   // restore moves it; `Sandbox.originHostId` stays the first host's).
@@ -308,7 +355,7 @@ function controlReceipt(action: "commands.writeStdin" | "operations.cancel") {
           });
       }
       const lookup = async (tx: Prisma.TransactionClient) => {
-        await authorizeServiceIntent(owner, action, tx);
+        if (tx === prisma) await authorizeServiceIntent(owner, action, tx);
         const prior = await tx.sandboxActionReceipt.findUnique({
           where: {
             userId_idempotencyKey: { userId: owner.ownerId, idempotencyKey: input.idempotencyKey },
@@ -329,6 +376,7 @@ function controlReceipt(action: "commands.writeStdin" | "operations.cancel") {
             throw idempotencyConflict();
           return null;
         }
+        if (tx !== prisma) await authorizeServiceIntent(owner, action, tx);
         requireReplayPrincipal(prior.authorizingKeyId, owner);
         if (!prior.targetOperationId) throw idempotencyConflict();
         // A cancel replay is the same key's history (recorded key checked
@@ -389,123 +437,164 @@ function controlReceipt(action: "commands.writeStdin" | "operations.cancel") {
       const admission = await preflight(prisma);
       const budgetOwner = budgetSubjectOf(owner)?.ownerId;
       if (admission && budgetOwner) await consumeSandboxWriteBudget(budgetOwner, admission);
-      return ownerKeyTransaction(owner, input.idempotencyKey, lookup, async (tx) => {
-        if (!admission) throw idempotencyConflict();
-        if (action === "operations.cancel") {
-          const target = await locateControlTarget(tx, owner, input);
-          if (target.kind === "CREATE_SANDBOX")
-            return cancelWaitingCreate(tx, owner, input as ControlInput, target);
-          if (target.kind === "RECONNECT_SANDBOX")
-            return cancelWaitingRestore(tx, owner, input as ControlInput, target);
-        }
-        const resolved = await resolveLockedControl(tx, owner, action, input);
-        const { row, sandbox, now } = resolved;
-        let state: OperationState = "SUCCEEDED";
-        if (action === "commands.writeStdin") {
-          const stdin = input as StdinInput;
-          await requireLiveControl(tx, owner, resolved);
-          if (row.stdinClosed) processError("sandbox.process_stdin_closed");
-          // Preserve max as the exhausted next-sequence sentinel.
-          if (row.nextStdinSequence >= 2_147_483_647) throw sandboxStateConflict();
-          await tx.sandboxOperation.update({
-            where: { id: row.id },
-            data: { nextStdinSequence: row.nextStdinSequence + 1, stdinClosed: stdin.eof === true },
-          });
-          await createSandboxOutboxEvent(tx, {
-            userId: owner.ownerId,
-            aggregateId: row.sandboxId,
-            eventType: "sandbox.stdin_requested",
-            authorizingPrincipal: attributionOf(owner),
-            payload: {
-              sandboxId: row.sandboxId,
-              sandboxHostId: row.dispatchedHostId,
-              operationId: row.id,
-              kind: "process.stdin",
-              generation: row.generation,
-              dispatchAttempt: row.dispatchAttempt,
-              connectionEpoch: row.dispatchedConnectionEpoch,
-              stdinSequence: row.nextStdinSequence,
-              stdinBase64: stdin.contentBase64,
-              eof: stdin.eof === true,
-            },
-          });
-        } else {
-          if (!CANCELLABLE_OPERATION_KINDS.has(row.kind))
-            throw sandboxStateConflict("lifecycle operations cannot be cancelled; use kill");
-          state = row.state;
-          const fence = {
-            operationId: row.id,
-            sandboxId: row.sandboxId,
-            userId: owner.ownerId,
-            generation: row.generation,
-            attempt: row.dispatchAttempt,
-            hostId: row.dispatchedHostId,
-            kind: row.kind,
-          };
-          if (row.state === "QUEUED") {
-            await cancelQueuedOperation(tx, fence, now);
-            state = "CANCELLED";
-          } else if (["DISPATCHED", "ACCEPTED", "RUNNING"].includes(row.state)) {
-            const changed = await tx.sandboxOperation.updateMany({
-              where: { ...operationActiveFenceWhere(fence), state: row.state },
-              data: { state: "CANCEL_REQUESTED" },
-            });
-            requireRelayFence(changed.count === 1);
-            state = "CANCEL_REQUESTED";
-            await createSandboxOutboxEvent(tx, {
-              userId: owner.ownerId,
-              aggregateId: row.sandboxId,
-              eventType: "sandbox.operation_cancel_requested",
-              authorizingPrincipal: attributionOf(owner),
-              payload: {
-                sandboxId: row.sandboxId,
-                sandboxHostId: row.dispatchedHostId ?? sandbox.sandboxHostId,
+      const accept = () =>
+        ownerKeyTransaction(
+          owner,
+          input.idempotencyKey,
+          lookup,
+          async (tx) => {
+            if (!admission) throw idempotencyConflict();
+            if (action === "operations.cancel") {
+              const target = await locateControlTarget(tx, owner, input);
+              if (target.kind === "CREATE_SANDBOX")
+                return cancelWaitingCreate(tx, owner, input as ControlInput, target);
+              if (target.kind === "RECONNECT_SANDBOX")
+                return cancelWaitingRestore(tx, owner, input as ControlInput, target);
+            }
+            const resolved = await resolveLockedControl(tx, owner, action, input);
+            const { row, sandbox, now } = resolved;
+            const authority = {
+              action,
+              target: { operationId: row.id },
+              session: "liveOwner",
+            } as const;
+            let state: OperationState = "SUCCEEDED";
+            if (action === "commands.writeStdin") {
+              const stdin = input as StdinInput;
+              await requireLiveControl(tx, owner, resolved);
+              if (row.stdinClosed) processError("sandbox.process_stdin_closed");
+              // Preserve max as the exhausted next-sequence sentinel.
+              if (row.nextStdinSequence >= 2_147_483_647) throw sandboxStateConflict();
+              await requireTransactionalAuthority(tx, owner, authority);
+              await tx.sandboxOperation.update({
+                where: { id: row.id },
+                data: {
+                  nextStdinSequence: row.nextStdinSequence + 1,
+                  stdinClosed: stdin.eof === true,
+                },
+              });
+              await createSandboxOutboxEvent(tx, {
+                userId: owner.ownerId,
+                aggregateId: row.sandboxId,
+                eventType: "sandbox.stdin_requested",
+                authorizingPrincipal: attributionOf(owner),
+                payload: {
+                  sandboxId: row.sandboxId,
+                  sandboxHostId: row.dispatchedHostId,
+                  operationId: row.id,
+                  kind: "process.stdin",
+                  generation: row.generation,
+                  dispatchAttempt: row.dispatchAttempt,
+                  connectionEpoch: row.dispatchedConnectionEpoch,
+                  stdinSequence: row.nextStdinSequence,
+                  stdinBase64: stdin.contentBase64,
+                  eof: stdin.eof === true,
+                },
+              });
+            } else {
+              if (!CANCELLABLE_OPERATION_KINDS.has(row.kind))
+                throw sandboxStateConflict("lifecycle operations cannot be cancelled; use kill");
+              state = row.state;
+              const fence = {
                 operationId: row.id,
-                kind: "operation.cancel",
+                sandboxId: row.sandboxId,
+                userId: owner.ownerId,
                 generation: row.generation,
-                dispatchAttempt: row.dispatchAttempt,
-                connectionEpoch: row.dispatchedConnectionEpoch,
+                attempt: row.dispatchAttempt,
+                hostId: row.dispatchedHostId,
+                kind: row.kind,
+              };
+              await requireTransactionalAuthority(tx, owner, authority);
+              if (row.state === "QUEUED") {
+                await cancelQueuedOperation(tx, fence, now);
+                state = "CANCELLED";
+              }
+              const firstCancel = ["DISPATCHED", "ACCEPTED", "RUNNING"].includes(row.state);
+              if (firstCancel) {
+                const changed = await tx.sandboxOperation.updateMany({
+                  where: { ...operationActiveFenceWhere(fence), state: row.state },
+                  data: { state: "CANCEL_REQUESTED" },
+                });
+                requireRelayFence(changed.count === 1);
+                state = "CANCEL_REQUESTED";
+              }
+              // O serializes fresh cancels. The daemon handles repeated cancellation
+              // of the same attempt, and a pending control already owns delivery.
+              if (
+                firstCancel ||
+                (row.state === "CANCEL_REQUESTED" &&
+                  !(await tx.outboxEvent.findFirst({
+                    where: {
+                      userId: owner.ownerId,
+                      aggregateType: "sandbox",
+                      aggregateId: row.sandboxId,
+                      operationId: row.id,
+                      eventType: "sandbox.operation_cancel_requested",
+                      processedAt: null,
+                      payload: { path: ["dispatchAttempt"], equals: row.dispatchAttempt },
+                    },
+                    select: { id: true },
+                  })))
+              ) {
+                await createSandboxOutboxEvent(tx, {
+                  userId: owner.ownerId,
+                  aggregateId: row.sandboxId,
+                  eventType: "sandbox.operation_cancel_requested",
+                  authorizingPrincipal: attributionOf(owner, true),
+                  payload: {
+                    sandboxId: row.sandboxId,
+                    sandboxHostId: row.dispatchedHostId ?? sandbox.sandboxHostId,
+                    operationId: row.id,
+                    kind: "operation.cancel",
+                    generation: row.generation,
+                    dispatchAttempt: row.dispatchAttempt,
+                    connectionEpoch: row.dispatchedConnectionEpoch,
+                  },
+                });
+              }
+            }
+            // Receipt, stream counter/state and outbox share this commit. No public
+            // receipt can survive a rollback at ANY of these statements.
+            const hostOwnerId =
+              resolved.retainedHostOwnerId ??
+              (await requestTransportIdentity(tx, owner.ownerId, sandbox.originHostId, sandbox.id))
+                .hostOwnerId;
+            const receipt = await tx.sandboxActionReceipt.create({
+              data: {
+                userId: owner.ownerId,
+                idempotencyKey: input.idempotencyKey,
+                authorizingKeyId: recordedKeyIdOf(owner),
+                requestBodyHash: intentHash(
+                  owner,
+                  action,
+                  row.id,
+                  sandbox.originHostId,
+                  hostOwnerId,
+                  input,
+                ),
+                digestContext: digestContextSnapshot(
+                  { domain: ACTION_DIGEST_DOMAIN, hostId: sandbox.originHostId, hostOwnerId },
+                  { generation: row.generation },
+                ),
+                ...requestDigestMetadata(),
+                action,
+                sandboxId: sandbox.id,
+                hostId: sandbox.originHostId,
+                templateRevisionId: sandbox.templateRevisionId,
+                originPoolId: sandbox.originPoolId,
+                targetOperationId: row.id,
+                generation: row.generation,
+                state,
+                createdAt: now,
               },
             });
-          }
-        }
-        // Receipt, stream counter/state and outbox share this commit. No public
-        // receipt can survive a rollback at ANY of these statements.
-        const hostOwnerId =
-          resolved.retainedHostOwnerId ??
-          (await requestTransportIdentity(tx, owner.ownerId, sandbox.originHostId, sandbox.id))
-            .hostOwnerId;
-        const receipt = await tx.sandboxActionReceipt.create({
-          data: {
-            userId: owner.ownerId,
-            idempotencyKey: input.idempotencyKey,
-            authorizingKeyId: recordedKeyIdOf(owner),
-            requestBodyHash: intentHash(
-              owner,
-              action,
-              row.id,
-              sandbox.originHostId,
-              hostOwnerId,
-              input,
-            ),
-            digestContext: digestContextSnapshot(
-              { domain: ACTION_DIGEST_DOMAIN, hostId: sandbox.originHostId, hostOwnerId },
-              { generation: row.generation },
-            ),
-            ...requestDigestMetadata(),
-            action,
-            sandboxId: sandbox.id,
-            hostId: sandbox.originHostId,
-            templateRevisionId: sandbox.templateRevisionId,
-            originPoolId: sandbox.originPoolId,
-            targetOperationId: row.id,
-            generation: row.generation,
-            state,
-            createdAt: now,
+            return { operationId: receipt.id, state: receipt.state };
           },
-        });
-        return { operationId: receipt.id, state: receipt.state };
-      });
+          "operation",
+          undefined,
+          true,
+        );
+      return retryPlacement(accept);
     },
   );
 }
@@ -545,15 +634,38 @@ async function cancelWaitingRestore(
   input: ControlInput,
   target: { id: string; sandboxId: string; generation: number },
 ) {
-  await authorizeServiceAction(owner, "operations.cancel", { operationId: target.id }, tx);
-  const cancelled = await cancelRestoreWaitIfWaiting(tx, owner.ownerId, {
-    operationId: target.id,
-  });
-  if (!cancelled) throw sandboxStateConflict("lifecycle operations cannot be cancelled; use kill");
+  if (!(await waitingRestore(tx, owner, target.id)))
+    throw sandboxStateConflict("lifecycle operations cannot be cancelled; use kill");
+  const custody = await readSandboxCustody(tx, owner.ownerId, target.sandboxId);
+  await lockPoolGraphShared(tx, custody?.poolId ? [custody.poolId] : []);
+  if (custody?.hostId)
+    await tx.$queryRaw`SELECT id FROM sandbox_host WHERE id = ${custody.hostId} FOR SHARE`;
+  await tx.$queryRaw`SELECT id FROM sandbox_instance WHERE id = ${target.sandboxId} AND "userId" = ${owner.ownerId} FOR NO KEY UPDATE`;
   const sandbox = await tx.sandbox.findFirstOrThrow({
     where: { id: target.sandboxId, userId: owner.ownerId },
-    select: { templateRevisionId: true, originPoolId: true },
+    select: {
+      templateRevisionId: true,
+      originPoolId: true,
+      state: true,
+      generation: true,
+      sandboxHostId: true,
+    },
   });
+  const locked = await readSandboxCustody(tx, owner.ownerId, target.sandboxId);
+  if (
+    sandbox.state !== "OFFLOADED" ||
+    sandbox.sandboxHostId !== null ||
+    sandbox.generation !== target.generation ||
+    locked?.hostId !== custody?.hostId ||
+    locked?.poolId !== custody?.poolId
+  )
+    throw new PlacementChanged();
+  await cancelRestoreWaitIfWaiting(
+    tx,
+    owner,
+    { sandboxId: target.sandboxId, operationId: target.id, generation: target.generation },
+    "operations.cancel",
+  );
   const receipt = await tx.sandboxActionReceipt.create({
     data: {
       userId: owner.ownerId,
@@ -588,8 +700,12 @@ async function cancelWaitingCreate(
   input: ControlInput,
   target: { id: string; sandboxId: string; generation: number },
 ) {
-  await authorizeServiceAction(owner, "operations.cancel", { operationId: target.id }, tx);
-  const cancelled = await cancelCapacityWaitIfWaiting(tx, owner.ownerId, target.sandboxId);
+  const cancelled = await cancelCapacityWaitIfWaiting(
+    tx,
+    owner,
+    { sandboxId: target.sandboxId, operationId: target.id },
+    "operations.cancel",
+  );
   if (!cancelled) throw sandboxStateConflict("lifecycle operations cannot be cancelled; use kill");
   const sandbox = await tx.sandbox.findFirstOrThrow({
     where: { id: target.sandboxId, userId: owner.ownerId },

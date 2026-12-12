@@ -83,7 +83,10 @@ export function createMcpTransport(options?: { keepAliveMs?: number }): McpHttpH
         { name: "wssp", version: SERVER_VERSION },
         { capabilities: { tools: { listChanged: false } } },
       );
-      registerMcpTools(server, principal, ctx.requestInfo?.signal);
+      const onCommittedPoolDelete = ctx.authInfo?.extra?.onCommittedPoolDelete as
+        | ((poolId: string) => void)
+        | undefined;
+      registerMcpTools(server, principal, ctx.requestInfo?.signal, onCommittedPoolDelete);
       return server;
     },
     {

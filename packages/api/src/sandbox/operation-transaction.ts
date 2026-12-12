@@ -5,6 +5,8 @@ import { isPrismaUniqueViolation } from "../lib/prisma-errors";
 import {
   authorizeServiceAction,
   authorizeServiceIntent,
+  lockServiceCredentialRow,
+  lockServiceWritePolicy,
   type ServiceAction,
   type ServiceActionContext,
   serviceActionForOperationKind,
@@ -21,7 +23,7 @@ import {
   REQUEST_DIGEST_DOMAIN,
   RESTORE_INTENT_DIGEST_DOMAIN,
 } from "./digest-context";
-import { idempotencyConflict, sandboxNameTaken } from "./errors";
+import { idempotencyConflict, retryPlacement, sandboxNameTaken } from "./errors";
 import { requireFsProcessHost } from "./host-protocol";
 import {
   hashOperationRequestBody,
@@ -41,7 +43,9 @@ import { lockPlacementPrincipals } from "./sharing-authority";
 /** The single owner/key serialization and P2002 recovery boundary for both
  * dispatch operations and non-dispatch action receipts. Lock order is owner,
  * key, placement(31), template, build, host, sandbox, operation; the sandbox
- * name is picked under placement(31). No network IO belongs in these callbacks. */
+ * name is picked under placement(31). Scoped effects also pin the shared
+ * policy and credential/session prefix before discovering the effect rows.
+ * No network IO belongs in these callbacks. */
 export async function ownerKeyTransaction<T>(
   owner: Principal,
   key: string,
@@ -49,14 +53,20 @@ export async function ownerKeyTransaction<T>(
   work: (tx: Prisma.TransactionClient) => Promise<T>,
   namespace: "operation" | "transfer" = "operation",
   admissionPrincipals?: (tx: Prisma.TransactionClient) => Promise<string[]>,
+  transactionalAuthority = false,
 ): Promise<T> {
+  const lockedLookup = async (tx: Prisma.TransactionClient) => {
+    assertBeforeResultQuota(tx);
+    if (transactionalAuthority) await lockServiceWritePolicy(owner, tx, true);
+    if (admissionPrincipals) await lockPlacementPrincipals(tx, await admissionPrincipals(tx));
+    else await lockOwnerForAdmission(tx, owner.ownerId);
+    await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(${JSON.stringify([owner.ownerId, key])}, 0))`;
+    if (transactionalAuthority) await lockServiceCredentialRow(tx, owner);
+    return lookup(tx);
+  };
   try {
     return await sandboxOutboxTransaction(async (tx) => {
-      assertBeforeResultQuota(tx);
-      if (admissionPrincipals) await lockPlacementPrincipals(tx, await admissionPrincipals(tx));
-      else await lockOwnerForAdmission(tx, owner.ownerId);
-      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(${JSON.stringify([owner.ownerId, key])}, 0))`;
-      const prior = await lookup(tx);
+      const prior = await lockedLookup(tx);
       if (
         namespace !== "transfer" &&
         (await tx.sandboxTransfer.findUnique({
@@ -71,11 +81,7 @@ export async function ownerKeyTransaction<T>(
     // Recover AFTER rollback, never query an aborted PostgreSQL transaction.
     if (!isPrismaUniqueViolation(error)) throw error;
     return prisma.$transaction(async (tx) => {
-      assertBeforeResultQuota(tx);
-      if (admissionPrincipals) await lockPlacementPrincipals(tx, await admissionPrincipals(tx));
-      else await lockOwnerForAdmission(tx, owner.ownerId);
-      await tx.$queryRaw`SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtextextended(${JSON.stringify([owner.ownerId, key])}, 0))`;
-      const prior = await lookup(tx);
+      const prior = await lockedLookup(tx);
       // A create that lost a name race to another key (backstop for the
       // pick under placement(31)) is a typed conflict, never a raw P2002.
       if (!prior) throw isSandboxNameViolation(error) ? sandboxNameTaken() : error;
@@ -119,6 +125,8 @@ export async function operationTransaction<T>(
 ): Promise<T> {
   if (request.action !== serviceActionForOperationKind(request.kind))
     throw new ORPCError("CONFLICT", { message: "Unsupported operation authority." });
+  const signal = request.kind === "SIGNAL_PROCESS";
+  const transactionalAuthority = envFreeKind(request.kind) || signal;
   const family = fsProcessBudgetFamily(request.action);
   let charged = true;
   if (family) {
@@ -140,7 +148,8 @@ export async function operationTransaction<T>(
         );
         return true;
       }
-      const target = request.resolveTarget ? await request.resolveTarget(tx) : request.target;
+      const target =
+        request.resolveTarget && !signal ? await request.resolveTarget(tx) : request.target;
       await authorizeServiceAction(owner, request.action, target, tx);
       return false;
     };
@@ -151,121 +160,133 @@ export async function operationTransaction<T>(
     const budgetOwner = budgetSubjectOf(owner)?.ownerId;
     if (budgetOwner && charged) await consumeSandboxWriteBudget(budgetOwner, family);
   }
-  return ownerKeyTransaction(
-    owner,
-    request.key,
-    async (tx) => {
-      await authorizeServiceIntent(
-        owner,
-        request.kind === "CREATE_SANDBOX" ? "sandboxes.createIntent" : request.action,
-        tx,
-      );
-      const other = await tx.sandboxActionReceipt.findUnique({
-        where: { userId_idempotencyKey: { userId: owner.ownerId, idempotencyKey: request.key } },
-        select: { id: true },
-      });
-      if (other) throw idempotencyConflict();
-      const prior = await tx.sandboxOperation.findFirst({
-        where: {
-          userId: owner.ownerId,
-          idempotencyKey: request.key,
-          Sandbox: { userId: owner.ownerId },
-        },
-        select: {
-          id: true,
-          sandboxId: true,
-          state: true,
-          kind: true,
-          authorizingKeyId: true,
-          requestBodyHash: true,
-          requestDigestScheme: true,
-          requestDigestKeyId: true,
-          generation: true,
-          digestContext: true,
-        },
-      });
-      if (!prior) return null;
-      requireReplayPrincipal(prior.authorizingKeyId, owner);
-      await authorizeServiceAction(
-        owner,
-        prior.kind === "CREATE_SANDBOX" ? "sandboxes.replayCreate" : request.action,
-        { operationId: prior.id, retainedReplay: true },
-        tx,
-      );
-      requireRequestDigestMetadata(prior, requestDigestMetadata(prior.kind));
-      if (prior.kind !== request.kind) throw idempotencyConflict();
-      const transport = parseDigestContext(prior.digestContext);
-      reconcileIdempotency(
-        prior,
-        () =>
-          hashOperationRequestBody(
-            digestBody(request.intent, transport),
-            request.kind,
-            digestFields(owner, transport),
-          ),
-        requestDigestMetadata(request.kind),
-      );
-      return { value: await replay(tx, prior) };
-    },
-    async (tx) => {
-      if (!charged) throw idempotencyConflict();
-      const target = request.resolveTarget ? await request.resolveTarget(tx) : request.target;
-      const context = await authorizeServiceAction(owner, request.action, target, tx);
-      const queuedCreate = request.kind === "CREATE_SANDBOX" && request.queuedDigest?.() === true;
-      const transport = await acceptanceDigestTransport(
-        tx,
-        owner,
-        request.kind,
-        context,
-        request.target.sandboxId,
-        queuedCreate,
-      );
-      if (request.fsProcess) {
-        const sandboxId = context.sandboxId ?? request.target.sandboxId;
-        const sandbox = sandboxId
-          ? await tx.sandbox.findFirst({
-              where: { id: sandboxId, userId: owner.ownerId },
-              select: { id: true, sandboxHostId: true, hostOwnerId: true },
-            })
-          : null;
-        if (!sandbox?.sandboxHostId || !sandbox.hostOwnerId)
-          throw new ORPCError("BAD_REQUEST", {
-            data: { code: "UNSUPPORTED_CAPABILITY" },
-            message: "Capability is unsupported.",
-          });
-        await requireFsProcessHost(tx, sandbox.hostOwnerId, sandbox.sandboxHostId);
-        if (request.kind === "RUN_COMMAND") {
-          // Every caller, including direct operation writers, must check the
-          // current key. Read the immutable execution snapshot only after S.
-          await tx.$queryRaw`SELECT id FROM sandbox_instance WHERE id = ${sandbox.id} AND "userId" = ${owner.ownerId} FOR NO KEY UPDATE`;
-          const config = await tx.sandboxExecutionConfig.findFirst({
-            where: { sandboxId: sandbox.id, userId: owner.ownerId },
-            select: { id: true },
-          });
-          if (config || request.fsProcess.commandEnvironment)
-            await requireHostJournalKeyAck(tx, sandbox.sandboxHostId, sandbox.hostOwnerId);
+  const accept = () =>
+    ownerKeyTransaction(
+      owner,
+      request.key,
+      async (tx) => {
+        if (!transactionalAuthority)
+          await authorizeServiceIntent(
+            owner,
+            request.kind === "CREATE_SANDBOX" ? "sandboxes.createIntent" : request.action,
+            tx,
+          );
+        const other = await tx.sandboxActionReceipt.findUnique({
+          where: { userId_idempotencyKey: { userId: owner.ownerId, idempotencyKey: request.key } },
+          select: { id: true },
+        });
+        if (other) {
+          if (transactionalAuthority) await authorizeServiceIntent(owner, request.action, tx);
+          throw idempotencyConflict();
         }
-      }
-      bindOperationDigestContext(
-        tx,
-        digestContextSnapshot(transport, { generation: transport.generation }),
-      );
-      const result = await work(
-        tx,
-        () =>
-          hashOperationRequestBody(
-            digestBody(request.intent, transport),
-            request.kind,
-            digestFields(owner, transport),
-          ),
-        context,
-      );
-      await recordDigestContext(tx, owner.ownerId, request.key, transport);
-      return result;
-    },
-    "operation",
-    request.admissionPrincipals,
-  );
+        const prior = await tx.sandboxOperation.findFirst({
+          where: {
+            userId: owner.ownerId,
+            idempotencyKey: request.key,
+            Sandbox: { userId: owner.ownerId },
+          },
+          select: {
+            id: true,
+            sandboxId: true,
+            state: true,
+            kind: true,
+            authorizingKeyId: true,
+            requestBodyHash: true,
+            requestDigestScheme: true,
+            requestDigestKeyId: true,
+            generation: true,
+            digestContext: true,
+          },
+        });
+        if (!prior) return null;
+        if (transactionalAuthority) await authorizeServiceIntent(owner, request.action, tx);
+        requireReplayPrincipal(prior.authorizingKeyId, owner);
+        await authorizeServiceAction(
+          owner,
+          prior.kind === "CREATE_SANDBOX" ? "sandboxes.replayCreate" : request.action,
+          { operationId: prior.id, retainedReplay: true },
+          tx,
+        );
+        requireRequestDigestMetadata(prior, requestDigestMetadata(prior.kind));
+        if (prior.kind !== request.kind) throw idempotencyConflict();
+        const transport = parseDigestContext(prior.digestContext);
+        reconcileIdempotency(
+          prior,
+          () =>
+            hashOperationRequestBody(
+              digestBody(request.intent, transport),
+              request.kind,
+              digestFields(owner, transport),
+            ),
+          requestDigestMetadata(request.kind),
+        );
+        return { value: await replay(tx, prior) };
+      },
+      async (tx) => {
+        if (!charged) throw idempotencyConflict();
+        const target = request.resolveTarget ? await request.resolveTarget(tx) : request.target;
+        const context = transactionalAuthority
+          ? target
+          : await authorizeServiceAction(owner, request.action, target, tx);
+        const queuedCreate = request.kind === "CREATE_SANDBOX" && request.queuedDigest?.() === true;
+        const transport = await acceptanceDigestTransport(
+          tx,
+          owner,
+          request.kind,
+          context,
+          request.target.sandboxId,
+          queuedCreate,
+        );
+        if (request.fsProcess) {
+          const sandboxId = context.sandboxId ?? request.target.sandboxId;
+          const sandbox = sandboxId
+            ? await tx.sandbox.findFirst({
+                where: { id: sandboxId, userId: owner.ownerId },
+                select: { id: true, sandboxHostId: true, hostOwnerId: true },
+              })
+            : null;
+          if (!sandbox?.sandboxHostId || !sandbox.hostOwnerId)
+            throw new ORPCError("BAD_REQUEST", {
+              data: { code: "UNSUPPORTED_CAPABILITY" },
+              message: "Capability is unsupported.",
+            });
+          await requireFsProcessHost(tx, sandbox.hostOwnerId, sandbox.sandboxHostId);
+          if (request.kind === "RUN_COMMAND") {
+            // Every caller, including direct operation writers, must check the
+            // current key. Read the immutable execution snapshot only after S.
+            await tx.$queryRaw`SELECT id FROM sandbox_instance WHERE id = ${sandbox.id} AND "userId" = ${owner.ownerId} FOR NO KEY UPDATE`;
+            const config = await tx.sandboxExecutionConfig.findFirst({
+              where: { sandboxId: sandbox.id, userId: owner.ownerId },
+              select: { id: true },
+            });
+            if (config || request.fsProcess.commandEnvironment)
+              await requireHostJournalKeyAck(tx, sandbox.sandboxHostId, sandbox.hostOwnerId);
+          }
+        }
+        bindOperationDigestContext(
+          tx,
+          digestContextSnapshot(transport, { generation: transport.generation }),
+        );
+        const result = await work(
+          tx,
+          () =>
+            hashOperationRequestBody(
+              digestBody(request.intent, transport),
+              request.kind,
+              digestFields(owner, transport),
+            ),
+          context,
+        );
+        await recordDigestContext(tx, owner.ownerId, request.key, transport);
+        return result;
+      },
+      "operation",
+      request.admissionPrincipals,
+      transactionalAuthority,
+    );
+  // Only retry the database acceptance. Fresh requests pay the preflight
+  // charge once, and retained replays stay free.
+  return signal ? retryPlacement(accept) : accept();
 }
 
 /** Scalar binding is checked before ANY request digest work, including P2002. */

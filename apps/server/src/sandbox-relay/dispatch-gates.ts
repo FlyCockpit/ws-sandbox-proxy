@@ -6,7 +6,7 @@ import { missingHostCapability } from "@wssp/api/sandbox/host-capabilities";
 import { hostAdmitsNestedVirt } from "@wssp/api/sandbox/nested-virt";
 import { decodeOutboxPrincipal, systemDispatchAllowed } from "@wssp/api/sandbox/outbox";
 import { dispatchClassOf, recordedKeyIdOf } from "@wssp/api/sandbox/principal-kinds";
-import type { Prisma } from "@wssp/db";
+import type { Prisma, SandboxOperationKind } from "@wssp/db";
 import {
   buildCopyV11Schema,
   buildIdOfContextPath,
@@ -35,8 +35,7 @@ type SandboxContext = {
 export type ReclaimAuthority = "active" | "inactive" | "indeterminate";
 
 /** Authorizing-key/session authority of a dispatch principal. A malformed or
- * invalid-system principal is inactive without a lookup. Cleanup kinds and
- * cancellation are key-free (C21-9). */
+ * invalid-system principal is inactive without a lookup. */
 export async function reclaimAuthorityVerdict(
   tx: Prisma.TransactionClient,
   input: {
@@ -44,6 +43,7 @@ export async function reclaimAuthorityVerdict(
     principal: AuthorizingPrincipal | null;
     malformed: boolean;
     kind: string;
+    cancelTargetKind?: SandboxOperationKind;
     sandbox: SandboxContext;
   },
 ): Promise<ReclaimAuthority> {
@@ -59,6 +59,7 @@ export async function reclaimAuthorityVerdict(
         sandboxHostId: input.sandbox.originHostId,
         templateRevisionId: input.sandbox.templateRevisionId,
         originPoolId: input.sandbox.originPoolId,
+        operationKind: input.cancelTargetKind,
       },
     },
     tx,

@@ -12,7 +12,10 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
 import { randomUUID } from "node:crypto";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
-import { seedTemplateRevision } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
+import {
+  seedMintSession,
+  seedTemplateRevision,
+} from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
 
 vi.mock("@wssp/db", async () => ({
   default: (await (await import("@wssp/db/testing/pg")).pgTestDatabase()).prisma,
@@ -389,7 +392,7 @@ it("stale_claim_token_cannot_reset", async () => {
   expect(row.host.liveCount).toBe(1);
 });
 
-it("3B K-before-H revoke barrier observes inactive row without owner lock acquisition", async () => {
+it("3B K-before-H revoke barrier observes the inactive row", async () => {
   const f = await seed();
   const held = db.pauseAt("revoke", { before: "$transaction.commit" });
   const revoking = db.run("revoke", () =>
@@ -430,6 +433,7 @@ it.each(["owner", "global"] as const)(
 
 it("cancel_during_pre_frame_refusal_is_not_reverted", async () => {
   const f = await seed();
+  const owner = await seedMintSession(db.inspect, { kind: "session" as const, ownerId: f.ownerId });
   await preserveCreation(f);
   // Convert the accepted fixture to a cancellable command with its own held sandbox slot.
   await db.inspect.sandbox.update({ where: { id: f.sandbox.id }, data: { state: "READY" } });
@@ -448,10 +452,7 @@ it("cancel_during_pre_frame_refusal_is_not_reverted", async () => {
     },
   });
   vi.mocked(manager.dispatchOperation).mockImplementationOnce(async () => {
-    await services.cancelOperation(
-      { kind: "session", ownerId: f.ownerId },
-      { operationId: f.operation.id },
-    );
+    await services.cancelOperation(owner, { operationId: f.operation.id });
     return "refused_before_frame";
   });
   await processSandboxOutboxBatch(clock);
@@ -683,7 +684,7 @@ it.each([
 );
 
 it.each(["inactive", "indeterminate"] as const)(
-  "3B refusal terminalizer %s commits while the owner row is exclusively held",
+  "3B refusal settlement %s waits for the exclusive owner lock",
   async (status) => {
     const f = await seed();
     const ownerGate = db.pauseAt("owner-holder", { before: "$transaction.commit" });
@@ -708,6 +709,10 @@ it.each(["inactive", "indeterminate"] as const)(
     const pending = db.run("dispatch", () => processSandboxOutboxBatch(clock));
     await prepared;
     try {
+      expect((await db.waitUntilBlocked("dispatch", { by: "owner-holder" })).query).toMatch(
+        /FROM "user".*FOR SHARE/,
+      );
+      ownerGate.release();
       await terminalGate!.waitReached();
       terminalGate!.release();
       expect(await pending).toBe(0);

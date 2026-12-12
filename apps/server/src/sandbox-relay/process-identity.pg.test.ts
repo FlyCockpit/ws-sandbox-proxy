@@ -6,6 +6,7 @@ import {
   seedAcceptedOperation,
   seedDispatchEvent,
   seedLaunchHost,
+  seedMintSession,
   seedSandboxInstance,
   seedTemplateRevision,
 } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
@@ -952,7 +953,7 @@ it.each(["stop", "kill"] as const)(
       where: { id: f.host.id },
       data: { liveCount: 1, memoryReservedMiB: vmLiveMemoryChargeMiB(1024), vcpuReserved: 1 },
     });
-    const owner = sessionPrincipal(f.userId);
+    const owner = await seedMintSession(db.inspect, sessionPrincipal(f.userId));
     const args = { id: f.sandbox.id, idempotencyKey: randomUUID() };
     await (action === "stop" ? stopSandbox(owner, args) : killSandbox(owner, args));
     await processSandboxOutboxBatch();

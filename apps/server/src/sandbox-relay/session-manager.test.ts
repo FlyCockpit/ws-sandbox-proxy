@@ -15,6 +15,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ORPCError } from "@orpc/server";
 import { revalidateSandboxHostIdentity } from "@wssp/api/lib/host-token-access";
 import * as sdkAccess from "@wssp/api/lib/sdk-key-access";
+import { sessionPrincipal } from "@wssp/api/sandbox/contracts";
 import { SandboxIntegrityError } from "@wssp/api/sandbox/sensitive-errors";
 import { markHostQuiescing, settleHostQuiesce } from "@wssp/api/template-builds/quiesce-hold";
 import { holdAuthorityChange, withAuthorityChange } from "@wssp/db/authority";
@@ -55,6 +56,7 @@ import {
   prismaPromise,
   relayStore,
   runningCensusFrames,
+  seedCleanupClaim,
   storedCommandOutput,
 } from "./fenced-prisma-harness.js";
 import {
@@ -1122,6 +1124,7 @@ describe("ordered socket authority", () => {
       const { writeStdin, cancelOperation } = await import(
         "../../../../packages/api/src/sandbox/services/sandboxes"
       );
+      const owner = sessionPrincipal("user-1", "auth-session");
       Object.assign(store.operations.get("op-1")!, {
         kind: "RUN_COMMAND",
         state: "QUEUED",
@@ -1199,16 +1202,9 @@ describe("ordered socket authority", () => {
         if (control === "stdin") {
           for (const contentBase64 of ["QQ==", "Qg=="])
             await expect(
-              writeStdin(
-                { kind: "session" as const, ownerId: "user-1" },
-                { operationId: "op-1", contentBase64 },
-              ),
+              writeStdin(owner, { operationId: "op-1", contentBase64 }),
             ).rejects.toMatchObject({ data: { code: "sandbox.process_not_started" } });
-        } else
-          await cancelOperation(
-            { kind: "session" as const, ownerId: "user-1" },
-            { operationId: "op-1" },
-          );
+        } else await cancelOperation(owner, { operationId: "op-1" });
         await processSandboxOutboxBatch();
         expect(host.sends).toEqual([]);
         expect(host.binarySends).toEqual([]);
@@ -2093,16 +2089,29 @@ describe("canonical dispatch producer parity", () => {
     "rejects a noncanonical dispatch hash %s before any socket effect",
     async (bodyHash) => {
       const host = await registered();
-      const before = [...host.sends];
+      store.sandboxes.get(expiryStop.sandboxId)!.state = "STOPPING";
+      const operation = store.operations.get("op-1")!;
+      Object.assign(operation, {
+        kind: "STOP_SANDBOX",
+        state: "DISPATCHED",
+        acceptedAttempt: null,
+        idempotencyKey: expiryStop.idempotencyKey,
+        requestBodyHash: expiryStop.bodyHash,
+      });
+      const cleanupClaim = seedCleanupClaim(store, operation.id, "sandbox.stop");
+      const before = structuredClone([host.sends, host.binarySends, host.closes]);
       await expect(
         manager.dispatchOperation("host-1", {
           authorizingPrincipal: { kind: "session" },
           ...expiryStop,
+          operationId: operation.id,
+          generation: operation.generation,
           connectionEpoch: 1,
+          cleanupClaim,
           bodyHash,
         }),
       ).rejects.toThrow("bodyHash must be a canonical lowercase SHA-256 hash");
-      expect(host.sends).toEqual(before);
+      expect([host.sends, host.binarySends, host.closes]).toEqual(before);
     },
   );
 });
@@ -2554,13 +2563,10 @@ describe("C21-CANCELKEY cancel control key fence", () => {
       .spyOn(sdkAccess, "checkAcceptedDispatchAuthority")
       .mockResolvedValue("active");
     const full = vi.spyOn(sdkAccess, "authorizeServiceAction");
+    const principal = { kind: "sdkKey" as const, keyId: "sdk-1" };
+    const claim = seedCleanupClaim(store, "op-1", "operation.cancel", principal);
     try {
-      expect(
-        await manager.cancelOperation("host-1", "op-1", 1, 1, 1, {
-          kind: "sdkKey",
-          keyId: "sdk-1",
-        }),
-      ).toBe(true);
+      expect(await manager.cancelOperation("host-1", "op-1", 1, 1, 1, principal, claim)).toBe(true);
       expect(narrow).toHaveBeenCalledWith(
         expect.objectContaining({
           ownerId: "user-1",
@@ -2587,8 +2593,9 @@ describe("C21-CANCELKEY cancel control key fence", () => {
         .spyOn(sdkAccess, "checkAcceptedDispatchAuthority")
         .mockResolvedValue("active");
       const build = { kind: "build" as const, buildId: "build-1", keyId };
+      const claim = seedCleanupClaim(store, "op-1", "operation.cancel", build);
       try {
-        expect(await manager.cancelOperation("host-1", "op-1", 1, 1, 1, build)).toBe(false);
+        expect(await manager.cancelOperation("host-1", "op-1", 1, 1, 1, build, claim)).toBe(false);
         expect(
           await manager.sendStdin("host-1", "op-1", 1, 1, new Uint8Array(), true, 1, 0, build),
         ).toBe(false);
@@ -2606,13 +2613,12 @@ describe("C21-CANCELKEY cancel control key fence", () => {
     const narrow = vi
       .spyOn(sdkAccess, "checkAcceptedDispatchAuthority")
       .mockResolvedValue("inactive");
+    const principal = { kind: "sdkKey" as const, keyId: "sdk-1" };
+    const claim = seedCleanupClaim(store, "op-1", "operation.cancel", principal);
     try {
-      expect(
-        await manager.cancelOperation("host-1", "op-1", 1, 1, 1, {
-          kind: "sdkKey",
-          keyId: "sdk-1",
-        }),
-      ).toBe(false);
+      expect(await manager.cancelOperation("host-1", "op-1", 1, 1, 1, principal, claim)).toBe(
+        false,
+      );
       expect(host.sends).toEqual(before);
       expect(host.closes).toEqual([]);
     } finally {
@@ -2719,12 +2725,19 @@ it("C29 a stalled upload stream never blocks dispatch or cancellation of other w
     }),
   ).toBe("sent");
   await vi.waitFor(() => expect(host.binarySends).toHaveLength(1));
+  // Unrelated cancellation and teardown can proceed while the upload is stalled.
+  const cancelClaim = seedCleanupClaim(store, "op-put", "operation.cancel");
+  expect(
+    await manager.cancelOperation("host-1", "op-put", 1, 1, 1, { kind: "session" }, cancelClaim),
+  ).toBe(true);
+  store.sandboxes.get("sbx-1")!.state = "STOPPING";
   store.operations.set("op-2", {
     ...store.operations.get("op-put")!,
     id: "op-2",
     kind: "STOP_SANDBOX",
+    state: "DISPATCHED",
+    acceptedAttempt: null,
   });
-  // Unrelated dispatch and cancellation proceed while the upload is stalled.
   expect(
     await manager.dispatchOperation("host-1", {
       authorizingPrincipal: { kind: "session" },
@@ -2737,11 +2750,9 @@ it("C29 a stalled upload stream never blocks dispatch or cancellation of other w
       bodyHash: "a".repeat(64),
       generation: 1,
       attempt: 1,
+      cleanupClaim: seedCleanupClaim(store, "op-2", "sandbox.stop"),
     }),
   ).toBe("sent");
-  expect(await manager.cancelOperation("host-1", "op-put", 1, 1, 1, { kind: "session" })).toBe(
-    true,
-  );
   manager.removeSession(host);
   await manager.settledFileStreams();
 });

@@ -1,9 +1,14 @@
 import prisma from "@wssp/db";
 import { type ProcessRef, processSignalSchema } from "@wssp/sandbox-contracts";
 import { parseRequestInput } from "../lib/request-input";
-import { authorizeServiceAction, serviceProcedure } from "../lib/sdk-key-access";
+import {
+  authorizeServiceAction,
+  requireTransactionalAuthority,
+  serviceProcedure,
+} from "../lib/sdk-key-access";
 import type { Principal } from "./contracts";
 import { operationDigestContext } from "./digest-context";
+import { sandboxStateConflict } from "./errors";
 import { requestDigestMetadata } from "./idempotency";
 import { initialResultFields } from "./operation-results";
 import { operationTransaction } from "./operation-transaction";
@@ -34,6 +39,7 @@ export const signalProcessAction = serviceProcedure(
     const target = await locateControlTarget(prisma, owner, input);
     await authorizeServiceAction(owner, "processes.signal", { operationId: target.id });
     validateControlRef(target, input.process);
+    let resolved: Awaited<ReturnType<typeof resolveLockedControl>> | undefined;
     return operationTransaction(
       owner,
       {
@@ -42,12 +48,20 @@ export const signalProcessAction = serviceProcedure(
         kind: "SIGNAL_PROCESS",
         action: "processes.signal",
         target: { sandboxId: target.sandboxId },
-        fsProcess: {},
+        resolveTarget: async (tx) => {
+          resolved = await resolveLockedControl(tx, owner, "processes.signal", input);
+          await requireLiveControl(tx, owner, resolved);
+          return { sandboxId: resolved.sandbox.id };
+        },
       },
       async (tx, digest) => {
-        const resolved = await resolveLockedControl(tx, owner, "processes.signal", input);
-        await requireLiveControl(tx, owner, resolved);
+        if (!resolved) throw sandboxStateConflict();
         const { row, sandbox, now } = resolved;
+        await requireTransactionalAuthority(tx, owner, {
+          action: "processes.signal",
+          target: { operationId: row.id },
+          session: "liveOwner",
+        });
         const control = await tx.sandboxOperation.create({
           data: {
             userId: owner.ownerId,

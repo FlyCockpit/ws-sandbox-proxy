@@ -1,6 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ORPCError } from "@orpc/server";
 import {
+  PASSWORD_CHANGE_REQUIRED_ERROR_CODE,
+  TWO_FACTOR_REQUIRED_ERROR_CODE,
+} from "@wssp/auth/two-factor-policy";
+import {
   AGENT_TOKEN_NO_EXPIRY_BLOCKED_CODE,
   agentTokenBlockedByPolicy,
 } from "@wssp/config/agent-token-limits";
@@ -29,8 +33,14 @@ import {
   templateNotFound,
 } from "../sandbox/errors";
 import { guardManagedSandboxTarget } from "../sandbox/managed-sandbox";
-import { assertNever, isBrowserSession, recordedKeyIdOf } from "../sandbox/principal-kinds";
-import { RelayFenceRejected } from "../sandbox/relay-fence";
+import {
+  assertNever,
+  isBrowserSession,
+  managedFlowOf,
+  recordedKeyIdOf,
+  sessionIdOf,
+} from "../sandbox/principal-kinds";
+import { hostDatabaseNow, RelayFenceRejected } from "../sandbox/relay-fence";
 import { rethrowSensitiveSandboxError } from "../sandbox/sensitive-errors";
 import { requireCurrentHostUsability } from "../sandbox/sharing-access";
 import { requirePoolUse } from "../sandbox/sharing-authority";
@@ -54,6 +64,7 @@ import {
 } from "./owner-credential-policy";
 import { isPrismaForeignKeyViolation } from "./prisma-errors";
 import { requestInputRefusal } from "./request-input";
+import { isSessionRowLive, sensitiveSessionRefusal } from "./sensitive-session-two-factor-gate";
 import {
   mutationScopeForOperationKind,
   parseStoredSdkKeyScopeSet,
@@ -592,7 +603,7 @@ type ResultGuard = {
    */
   currents?: (() => boolean)[];
   /** Set by `serviceProcedure`: see {@link renewServiceTicketAfterOwnChange}. */
-  renewTicket?: () => Promise<void>;
+  renewTicket?: (deletedPoolId?: string) => Promise<void>;
   /**
    * Set by `serviceProcedure`: the body's own authorizations that refused
    * (403/404), re-run from the committed rows when a failed body's exit is
@@ -607,16 +618,17 @@ const resultGuards = new AsyncLocalStorage<ResultGuard>();
  * graph writes hold the owner's sharing authority) calls this once that hold
  * settles. The credential is re-authorized from the database (a revocation or
  * ban committed meanwhile refuses) and must carry the same grant it entered
- * with; only then are the request's read ticket and its entry result checks
+ * with, accounting for its own committed selected-pool deletion. The read
+ * ticket and entry result checks are then
  * replaced, so the body's own change is not mistaken for a revocation. Only
  * for bodies that verify their target under their own locks and bind no other
  * result check before the change. Sessions and builds hold no ticket.
  */
-export async function renewServiceTicketAfterOwnChange(): Promise<void> {
+export async function renewServiceTicketAfterOwnChange(deletedPoolId?: string): Promise<void> {
   const guard = resultGuards.getStore();
   if (!guard?.renewTicket)
     throw new Error("renewServiceTicketAfterOwnChange outside a service procedure.");
-  await guard.renewTicket();
+  await guard.renewTicket(deletedPoolId);
 }
 
 /**
@@ -627,22 +639,38 @@ export async function renewServiceTicketAfterOwnChange(): Promise<void> {
  * (required 2FA, a ban, a role change) commits before this returns, and one
  * that starts later waits for this transaction; so the policy
  * {@link lockServiceCredential} reads is the policy the write commits under.
- * Sessions and builds hold no service credential and take nothing here.
+ * Scoped browser effects and recorded SDK cleanup also pin this policy.
  */
 export async function lockServiceWritePolicy(
-  principal: Principal,
+  principal: Principal | AuthorizingPrincipal,
   tx: Prisma.TransactionClient,
+  scopedSession = false,
 ): Promise<void> {
   switch (principal.kind) {
     case "session":
-    case "build":
-      return;
+      if (!scopedSession) return;
+      break;
     case "sdkKey":
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock_shared(490049::bigint)::text`;
+      break;
+    case "build":
+    case "system":
       return;
     default:
       return assertNever(principal, forbidden());
   }
+  await tx.$queryRaw`SELECT pg_advisory_xact_lock_shared(490049::bigint)::text`;
+}
+
+/** Pin the write credential after owner and applicable idempotency locks. */
+export async function lockServiceCredentialRow(
+  tx: Prisma.TransactionClient,
+  principal: Principal,
+): Promise<string | null> {
+  const keyId = recordedKeyIdOf(principal);
+  const sessionId = sessionIdOf(principal);
+  if (keyId !== null) await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${keyId} FOR SHARE`;
+  else if (sessionId) await tx.$queryRaw`SELECT id FROM session WHERE id = ${sessionId} FOR SHARE`;
+  return keyId;
 }
 
 /**
@@ -729,17 +757,29 @@ async function requireMcpGrantGeneration(
   principal: ServicePrincipal,
   client: Prisma.TransactionClient,
 ): Promise<void> {
-  if (principal.mcpGrantId === undefined) return;
+  if (
+    principal.mcpGrantId !== undefined &&
+    !(await mcpGrantGenerationActive(
+      client,
+      principal.mcpGrantId,
+      principal.ownerId,
+      principal.keyId,
+    ))
+  )
+    throw forbidden("Credential is inactive.");
+}
+
+async function mcpGrantGenerationActive(
+  client: Prisma.TransactionClient,
+  grantId: string,
+  ownerId: string,
+  keyId: string,
+): Promise<boolean> {
   const grant = await client.mcpGrant.findFirst({
-    where: {
-      id: principal.mcpGrantId,
-      userId: principal.ownerId,
-      sdkKeyId: principal.keyId,
-      revokedAt: null,
-    },
+    where: { id: grantId, userId: ownerId, sdkKeyId: keyId, revokedAt: null },
     select: { id: true },
   });
-  if (!grant) throw forbidden("Credential is inactive.");
+  return grant !== null;
 }
 
 /**
@@ -882,6 +922,7 @@ async function requireGuestAccess(
   creatorId: string,
   action: ServiceAction,
   target: ServiceActionContext,
+  transactional = false,
 ): Promise<() => boolean> {
   if (
     target.retainedReplay ||
@@ -909,7 +950,7 @@ async function requireGuestAccess(
     sandbox.hostOwnerId != null &&
     (sandbox.hostOwnerId !== creatorId || sandbox.usagePoolId || sandbox.accessGraceUntil)
   )
-    return requireCurrentHostUsability(client, creatorId, sandbox.id);
+    return requireCurrentHostUsability(client, creatorId, sandbox.id, transactional);
   return () => true;
 }
 
@@ -946,8 +987,9 @@ async function authorizeActionOnce(
   target: ServiceActionContext,
   client: Prisma.TransactionClient,
   intentOnly: boolean,
+  transactional = false,
 ): Promise<ServiceActionContext> {
-  if (client !== prisma) {
+  if (client !== prisma && !transactional) {
     // C21-13: every service transaction serializes with account finalization.
     await lockOwnerForAdmission(client, principal.ownerId);
   }
@@ -956,7 +998,16 @@ async function authorizeActionOnce(
   if (!intentOnly) await guardManagedSandboxTarget(client, principal, action, target);
   switch (principal.kind) {
     case "session":
-      return authorizeCredential(principal, principal, action, target, client, intentOnly, null);
+      return authorizeCredential(
+        principal,
+        principal,
+        action,
+        target,
+        client,
+        intentOnly,
+        null,
+        transactional,
+      );
     case "sdkKey":
       // A moved answer from any step (usability and sharing paths included)
       // is decided after expiry: a key that expired meanwhile is refused.
@@ -968,6 +1019,7 @@ async function authorizeActionOnce(
         client,
         intentOnly,
         null,
+        transactional,
       ).catch((error: unknown) => {
         if (isAuthorityMoved(error)) refuseExpired(principal.expiresAt);
         throw error;
@@ -1122,11 +1174,18 @@ async function authorizeCredential(
   client: Prisma.TransactionClient,
   intentOnly: boolean,
   buildGrant: ReadonlySet<ServiceScope> | null,
+  transactional = false,
 ): Promise<ServiceActionContext> {
   switch (principal.kind) {
     case "session": {
       if (!intentOnly) {
-        const pathCurrent = await requireGuestAccess(client, principal.ownerId, action, target);
+        const pathCurrent = await requireGuestAccess(
+          client,
+          principal.ownerId,
+          action,
+          target,
+          transactional,
+        );
         if (HOST_USABILITY_ACTIONS.has(action) && (target.sandboxId || target.operationId))
           bindResolvedResultGuard(bindAs, action, target, pathCurrent);
       }
@@ -1137,15 +1196,24 @@ async function authorizeCredential(
     default:
       return assertNever(principal, forbidden());
   }
-  const current = authorityTicket({ ownerId: principal.ownerId, credentialId: principal.keyId });
-  if (client !== prisma) {
+  const current = transactional
+    ? () => true
+    : authorityTicket({ ownerId: principal.ownerId, credentialId: principal.keyId });
+  if (client !== prisma && !transactional) {
     await client.$queryRaw`SELECT id FROM sdk_key WHERE id = ${principal.keyId} FOR SHARE`;
   }
+  let validAt: (now: Date) => boolean = () => false;
   const outcome = await revalidateSdkKeyOutcome(
     principal.keyId,
     principal.ownerId,
     client,
     current,
+    transactional
+      ? (check) => {
+          validAt = check;
+        }
+      : undefined,
+    transactional,
   );
   if (!outcome || outcome === POLICY_BLOCKED) throw forbidden("Credential is inactive.");
   // A moved ticket is decided last: every durable refusal below still wins,
@@ -1241,9 +1309,10 @@ async function authorizeCredential(
     });
     if (member) foreignPoolContexts.add(context);
   }
-  const hostFence = context.sandboxHostId
-    ? authorityTicket({ ownerId: principal.ownerId, hostId: context.sandboxHostId })
-    : null;
+  const hostFence =
+    context.sandboxHostId && !transactional
+      ? authorityTicket({ ownerId: principal.ownerId, hostId: context.sandboxHostId })
+      : null;
   grantedLogicalTemplateContexts.delete(context);
   if (context.logicalTemplateId) {
     // A whole-template action (no revision named, e.g. retire) is held to the
@@ -1343,7 +1412,8 @@ async function authorizeCredential(
   }
   if (!retained && context.originPoolId)
     await requirePoolUse(client, principal, context.originPoolId);
-  if (isExpired(fresh.expiresAt, new Date())) throw forbidden("Credential is inactive.");
+  if (!transactional && isExpired(fresh.expiresAt, new Date()))
+    throw forbidden("Credential is inactive.");
   if (!current() || (hostFence !== null && !hostFence())) moved = true;
   if (
     context.sandboxId &&
@@ -1361,9 +1431,18 @@ async function authorizeCredential(
     await requireCurrentSandboxUsability(client, principal, context.sandboxId);
     if (!current() || (hostFence !== null && !hostFence())) moved = true;
   }
-  const pathCurrent = await requireGuestAccess(client, principal.ownerId, action, context);
-  if (moved || !current() || !pathCurrent() || (hostFence !== null && !hostFence()))
+  const pathCurrent = await requireGuestAccess(
+    client,
+    principal.ownerId,
+    action,
+    context,
+    transactional,
+  );
+  if (transactional) {
+    if (!validAt(await hostDatabaseNow(client))) throw forbidden("Credential is inactive.");
+  } else if (moved || !current() || !pathCurrent() || (hostFence !== null && !hostFence())) {
     throw authorityMoved();
+  }
   bindResolvedResultGuard(bindAs, action, context, pathCurrent);
   return context;
 }
@@ -1384,6 +1463,75 @@ export function authorizeServiceAction(
       refused.push(() => authorizeAction(principal, action, { ...again }));
     throw error;
   });
+}
+
+/**
+ * The effect decision uses durable rows under the caller's locks. Scoped order:
+ * shared governance → sorted User → idempotency → K or session → placement
+ * advisory → sorted G → H → S → O → outbox/receipt. Request and result tickets
+ * still fence disclosure independently of the transaction winner.
+ */
+export async function requireTransactionalAuthority(
+  tx: Prisma.TransactionClient,
+  principal: Principal,
+  request: {
+    action: ServiceAction;
+    target: ServiceActionContext;
+    session: "protected" | "liveOwner";
+  },
+): Promise<ServiceActionContext>;
+export async function requireTransactionalAuthority(
+  tx: Prisma.TransactionClient,
+  principal: Principal,
+  request: { mintCredential: true },
+): Promise<undefined>;
+export async function requireTransactionalAuthority(
+  tx: Prisma.TransactionClient,
+  principal: Principal,
+  request:
+    | { action: ServiceAction; target: ServiceActionContext; session: "protected" | "liveOwner" }
+    | { mintCredential: true },
+): Promise<ServiceActionContext | undefined> {
+  const mint = "mintCredential" in request;
+  const context = mint
+    ? undefined
+    : await authorizeActionOnce(principal, request.action, request.target, tx, false, true).catch(
+        (error: unknown) => {
+          if (isDurableRefusal(error))
+            resultGuards
+              .getStore()
+              ?.refused?.push(() =>
+                authorizeAction(principal, request.action, { ...request.target }),
+              );
+          throw error;
+        },
+      );
+  if (mint || (isBrowserSession(principal) && !managedFlowOf(principal))) {
+    const sessionId = sessionIdOf(principal);
+    if (!sessionId) throw new ORPCError("UNAUTHORIZED");
+    const now = await hostDatabaseNow(tx);
+    const refusal = await sensitiveSessionRefusal(principal.ownerId, now, tx);
+    if (
+      !(await isSessionRowLive(
+        { user: { id: principal.ownerId }, session: { id: sessionId } },
+        tx,
+        now,
+        mint || request.session === "liveOwner",
+      ))
+    )
+      throw new ORPCError("UNAUTHORIZED");
+    if (refusal === "password_change_required")
+      throw new ORPCError("FORBIDDEN", {
+        message: "Choose a new password first.",
+        data: { code: PASSWORD_CHANGE_REQUIRED_ERROR_CODE },
+      });
+    if (refusal)
+      throw new ORPCError("FORBIDDEN", {
+        message: "Two-factor authentication setup is required.",
+        data: { code: TWO_FACTOR_REQUIRED_ERROR_CODE },
+      });
+  }
+  return context;
 }
 
 /** A credential past its expiry is refused (403), never answered as moved. */
@@ -1571,7 +1719,7 @@ function retainedKeyWork(
 
 /** A result must not disclose data fetched using grants that changed while it awaited IO. */
 /** What an SDK principal may do: a change of any part mid-request refuses it. */
-function grantSignature(principal: ServicePrincipal): string {
+function grantSignature(principal: ServicePrincipal, deletedPoolId?: string): string {
   return JSON.stringify([
     principal.ownSandboxesOnly,
     principal.credentialKind,
@@ -1579,7 +1727,7 @@ function grantSignature(principal: ServicePrincipal): string {
     [...principal.scopes].sort(),
     principal.allowedPoolIds === "allUsable"
       ? "allUsable"
-      : [...(principal.allowedPoolIds ?? [])].sort(),
+      : [...(principal.allowedPoolIds ?? [])].filter((id) => id !== deletedPoolId).sort(),
     principal.allowedHostIds === "allOwned" ? "allOwned" : [...principal.allowedHostIds].sort(),
     principal.allowedRevisionIds === "allOwned"
       ? "allOwned"
@@ -1592,6 +1740,7 @@ async function renewServiceReadTicket(
   principal: Principal,
   action: ServiceAction,
   scope: { hostId?: string },
+  deletedPoolId?: string,
 ): Promise<() => void> {
   switch (principal.kind) {
     case "session":
@@ -1602,7 +1751,7 @@ async function renewServiceReadTicket(
     default:
       return assertNever(principal);
   }
-  const before = grantSignature(principal);
+  const before = grantSignature(principal, deletedPoolId);
   await authorizeServiceIntent(principal, action);
   if (grantSignature(principal) !== before) throw forbidden("Authority changed during request.");
   return serviceReadTicket(principal, scope);
@@ -1719,9 +1868,9 @@ export function serviceProcedure<
       // The entry authorization's own result checks (sampled before the body).
       const entryChecks = [...guard.checks.keys()];
       // A browser-only entry holds a session, whose ticket is a no-op.
-      guard.renewTicket = async () => {
+      guard.renewTicket = async (deletedPoolId) => {
         if ("sessionOnly" in entry) return;
-        ticket = await renewServiceReadTicket(principal, entry.action, ticketScope);
+        ticket = await renewServiceReadTicket(principal, entry.action, ticketScope, deletedPoolId);
         // The body re-verified its target under its own locks (a deleted pool
         // could never re-authorize); the credential was re-authorized above.
         for (const key of entryChecks) guard.checks.delete(key);
@@ -2086,12 +2235,13 @@ async function revalidateSdkKeyOutcome(
   /** Receives the clock-only validity of the returned principal (expiry and
    * the owner policy at a later instant, from the rows read here). */
   onValidity?: (validAt: (now: Date) => boolean) => void,
+  transactional = false,
 ): Promise<ServicePrincipal | typeof POLICY_BLOCKED | MovedOutcome | null> {
   const row = await client.sdkKey.findUnique({
     where: { id: keyId },
     select: sdkKeyCredentialSelect,
   });
-  const now = new Date();
+  const now = transactional ? await hostDatabaseNow(client) : new Date();
   const settings = client === prisma ? undefined : await getForcedTwoFactorSettingsRecord(client);
   if (
     !row ||
@@ -2118,7 +2268,7 @@ async function revalidateSdkKeyOutcome(
         !isExpired(twoFactorGraceEndsAt, at) &&
         (!settings || isOwnerCredentialPolicySatisfiedWith(row.User, at, settings)),
     );
-    const finalNow = new Date();
+    const finalNow = transactional ? now : new Date();
     if (isExpired(row.expiresAt, finalNow) || isExpired(twoFactorGraceEndsAt, finalNow))
       return null;
     return current() ? principal : { moved: principal };
@@ -2136,8 +2286,8 @@ export async function revalidateSdkKey(
   return outcome === POLICY_BLOCKED || isMovedOutcome(outcome) ? null : outcome;
 }
 
-/** Caller locks SDK K before H/S. No owner admission, mutation, scheduling or
- * scope check belongs here. Ticket movement/read failures never prove revocation. */
+/** Caller locks SDK K before H/S. OAuth cleanup uses its recorded generation
+ * and action scopes. Ticket movement/read failures never prove revocation. */
 export async function checkAcceptedDispatchAuthority(
   input: {
     ownerId: string;
@@ -2153,6 +2303,13 @@ export async function checkAcceptedDispatchAuthority(
   client: Prisma.TransactionClient = prisma,
 ): Promise<"active" | "inactive" | "indeterminate"> {
   const { ownerId, principal, context } = input;
+  const cleanupAction = !input.cleanup
+    ? undefined
+    : input.operationKind === "operation.cancel"
+      ? "operations.cancel"
+      : input.operationKind === "STOP_SANDBOX" || input.operationKind === "sandbox.stop"
+        ? "sandboxes.stop"
+        : "sandboxes.kill";
   const credentialId = recordedKeyIdOf(principal);
   const principalCurrent = authorityTicket({
     ownerId,
@@ -2263,6 +2420,7 @@ export async function checkAcceptedDispatchAuthority(
       }
     }
     let keyId: string;
+    let mcpGrantId: string | undefined;
     let buildScope = false;
     switch (principal.kind) {
       case "session":
@@ -2271,6 +2429,7 @@ export async function checkAcceptedDispatchAuthority(
         return "active";
       case "sdkKey":
         keyId = principal.keyId;
+        mcpGrantId = principal.mcpGrantId;
         break;
       // A keyless build step has its owner's session rules (checked above); a
       // keyed one needs the accepting key, its grants and `templates:build`.
@@ -2346,6 +2505,25 @@ export async function checkAcceptedDispatchAuthority(
         (await isOwnerCredentialPolicySatisfied(row.User, new Date(), settings)),
     );
     if (row && active) {
+      const oauthCleanup = cleanupAction !== undefined && row.kind === "OAUTH_GRANT";
+      if (oauthCleanup && !mcpGrantId) return current() ? "inactive" : "indeterminate";
+      const credential = principalFromRow(
+        row,
+        oauthCleanup ? new Set(parseStoredSdkKeyScopeSet(row.scopes, row)) : new Set(),
+      );
+      if (oauthCleanup && mcpGrantId) {
+        const mutationScope =
+          cleanupAction === "operations.cancel" && context.operationKind
+            ? mutationScopeForOperationKind(context.operationKind)
+            : null;
+        if (
+          !hasScopes(credential, SERVICE_ACTION_REQUIREMENTS[cleanupAction].scopes) ||
+          (cleanupAction === "operations.cancel" &&
+            (!mutationScope || !credential.scopes.has(mutationScope))) ||
+          !(await mcpGrantGenerationActive(client, mcpGrantId, ownerId, keyId))
+        )
+          return current() ? "inactive" : "indeterminate";
+      }
       const creation = context.sandboxId
         ? await client.sandboxOperation.findFirst({
             where: { sandboxId: context.sandboxId, userId: ownerId, kind: "CREATE_SANDBOX" },
@@ -2357,13 +2535,12 @@ export async function checkAcceptedDispatchAuthority(
       if (custody) custodies.set(retainedContext, custody);
       storedContexts.add(retainedContext);
       active = storedGrantsAllowed(
-        principalFromRow(row, new Set()),
+        credential,
         retainedContext,
-        input.cleanup
-          ? "sandboxes.kill"
-          : input.operationKind === "CREATE_SANDBOX" || input.operationKind === "sandbox.create"
+        cleanupAction ??
+          (input.operationKind === "CREATE_SANDBOX" || input.operationKind === "sandbox.create"
             ? "createDispatch"
-            : "dispatch",
+            : "dispatch"),
       );
       if (active) {
         // `storedGrantsAllowed` above admitted this work (the creating key's
@@ -2402,7 +2579,9 @@ export async function checkAcceptedDispatchAuthority(
     // Final verdict after every read: expiry and the no-expiry policy are judged here, so a
     // policy read never precedes an await that the verdict then trusts.
     const policyBlocked = () =>
-      row !== null && agentTokenBlockedByPolicy(row, env.WSSP_AGENT_TOKEN_ALLOW_NO_EXPIRY);
+      row !== null &&
+      (agentTokenBlockedByPolicy(row, env.WSSP_AGENT_TOKEN_ALLOW_NO_EXPIRY) ||
+        (!!input.cleanup && !isOwnerCredentialPolicySatisfiedWith(row.User, new Date(), settings)));
     if (active && row && (isExpired(row.expiresAt, new Date()) || policyBlocked())) active = false;
     if (!current()) return "indeterminate";
     if (active) {

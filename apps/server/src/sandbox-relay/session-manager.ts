@@ -2,7 +2,10 @@ import { ORPCError } from "@orpc/server";
 import { readCredentialsAvailability } from "@wssp/api/credentials/availability";
 import { registerCredentialFrameSink } from "@wssp/api/credentials/relay";
 import { revalidateSandboxHostIdentity } from "@wssp/api/lib/host-token-access";
-import { checkAcceptedDispatchAuthority } from "@wssp/api/lib/sdk-key-access";
+import {
+  checkAcceptedDispatchAuthority,
+  lockServiceWritePolicy,
+} from "@wssp/api/lib/sdk-key-access";
 import {
   type AuthorizingPrincipal,
   KEY_FREE_CLEANUP_KINDS,
@@ -24,7 +27,11 @@ import { fsProcessHostSupported } from "@wssp/api/sandbox/host-protocol";
 import { applyHostUpdateProgress, storeHostUpdateState } from "@wssp/api/sandbox/host-updates";
 import { hostJournalKey, hostJournalKeyAcknowledged } from "@wssp/api/sandbox/idempotency";
 import type { HostLease } from "@wssp/api/sandbox/lease-wire";
-import { notifySandboxDispatchPending, systemDispatchAllowed } from "@wssp/api/sandbox/outbox";
+import {
+  decodeOutboxPrincipal,
+  notifySandboxDispatchPending,
+  systemDispatchAllowed,
+} from "@wssp/api/sandbox/outbox";
 import { outboxOperationWhere } from "@wssp/api/sandbox/outbox-operation";
 import {
   controlAllowed,
@@ -33,9 +40,11 @@ import {
 } from "@wssp/api/sandbox/principal-kinds";
 import {
   lockHostByEpoch,
+  lockPoolGraphShared,
   relayTransaction,
   requireRelayFence,
   requireRelayWorkload,
+  sandboxStatesForOperation,
 } from "@wssp/api/sandbox/relay-fence";
 import {
   SandboxIntegrityError,
@@ -419,6 +428,8 @@ type SessionState = {
   authorized: () => boolean;
 };
 
+type CleanupClaim = { id: string; token: string };
+
 export type DispatchOperationInput = {
   allocation?: import("zod").z.infer<typeof pinnedAllocationV11Schema>;
   /** Internal staged contract fence; never serialized into an old dispatch. */
@@ -433,6 +444,8 @@ export type DispatchOperationInput = {
   >;
   /** Internal evidence: called before frame IO or when an earlier send may exist. */
   onPossibleDispatchFrame?: () => void;
+  /** Internal delivery claim for STOP/KILL. */
+  cleanupClaim?: CleanupClaim;
   authorizingPrincipal: AuthorizingPrincipal;
   connectionEpoch: number;
   operationId: string;
@@ -1122,12 +1135,13 @@ export class SandboxRelaySessionManager {
               control === "cancel" ||
               KEY_FREE_CLEANUP_KINDS.has(operation.kind) ||
               ["STOP_SANDBOX", "KILL_SANDBOX"].includes(operation.kind),
-            operationKind: operation.kind,
+            operationKind: control === "cancel" ? "operation.cancel" : operation.kind,
             context: {
               sandboxId: operation.Sandbox.id,
               sandboxHostId: operation.Sandbox.originHostId,
               templateRevisionId: operation.Sandbox.templateRevisionId,
               originPoolId: operation.Sandbox.originPoolId,
+              operationKind: control === "cancel" ? operation.kind : undefined,
             },
             onActiveAuthority: (current) => {
               pathCurrent = current;
@@ -1714,13 +1728,15 @@ export class SandboxRelaySessionManager {
     hostId: string,
     input: DispatchOperationInput,
   ): Promise<"sent" | "refused_before_frame" | "sent_then_lost_authority"> {
+    const { cleanupClaim, ...dispatch } = input;
     const dispatchKeyId = recordedKeyIdOf(input.authorizingPrincipal);
     if (
       dispatchClassOf(input.authorizingPrincipal, input.kind) === "system" &&
-      !systemDispatchAllowed(input.kind, input as unknown as Record<string, unknown>, true)
+      !systemDispatchAllowed(input.kind, dispatch as Record<string, unknown>, true)
     )
       return "refused_before_frame";
     if (classifyRelayDispatchKind(input.kind) !== "allowed") return "refused_before_frame";
+    if (KEY_FREE_CLEANUP_KINDS.has(input.kind) && !cleanupClaim) return "refused_before_frame";
     // Image plans and captures require the corresponding runtime feature.
     // Build fields likewise go only to daemons advertising `image.build` (the
     // daemon that journals build ids and accepts guest-root build steps).
@@ -2100,6 +2116,17 @@ export class SandboxRelaySessionManager {
     }
     const encoded = frameToSend;
     if (encoded === undefined) throw new Error("Missing dispatch frame");
+    if (cleanupClaim && KEY_FREE_CLEANUP_KINDS.has(input.kind)) {
+      const sent = await this.sendClaimedCleanup(
+        session,
+        input,
+        input.authorizingPrincipal,
+        cleanupClaim,
+        encoded,
+        input.onPossibleDispatchFrame,
+      );
+      return !sent ? "refused_before_frame" : current() ? "sent" : "sent_then_lost_authority";
+    }
     if (input.kind === "sandbox.create" || input.kind === "sandbox.reconnect") {
       const sent = await relayTransaction(async (tx) => {
         // Match the dispatcher's K -> H order; keep H until socket enqueue.
@@ -2410,15 +2437,179 @@ export class SandboxRelaySessionManager {
     }
   }
 
-  /** Last stored-incarnation check for BOTH browser and SDK controls. No
-   * target creator credential participates. Order: control K → H → S → O. */
-  private async authorizeControlIncarnation(
+  /** Pin the exact delivery claim and its authority through enqueue. */
+  private async sendClaimedCleanup(
+    session: SessionState,
+    target: {
+      operationId: string;
+      sandboxId?: string;
+      generation: number;
+      attempt: number;
+      kind: string;
+    },
+    principal: AuthorizingPrincipal,
+    claim: CleanupClaim,
+    frame: string,
+    onPossibleFrame?: () => void,
+  ): Promise<boolean> {
+    const { operationId, generation, attempt, kind } = target;
+    const { socket, connectionEpoch, identity } = session;
+    const { hostId } = identity;
+    const cancel = kind === "operation.cancel";
+    const eventType = cancel ? "sandbox.operation_cancel_requested" : `${kind}_requested`;
+    const principalKeyId = recordedKeyIdOf(principal);
+    let possibleFrame = false;
+    const sent = await relayTransaction(async (tx) => {
+      const located = await tx.sandboxOperation.findFirst({
+        where: {
+          id: operationId,
+          ...(target.sandboxId !== undefined ? { sandboxId: target.sandboxId } : {}),
+        },
+        select: { sandboxId: true, userId: true },
+      });
+      if (!located) return false;
+      const { sandboxId, userId: ownerId } = located;
+      const sandboxWhere = { id: sandboxId, userId: ownerId, sandboxHostId: hostId, generation };
+      const discovered = await tx.sandbox.findFirst({
+        where: sandboxWhere,
+        select: { originPoolId: true, usagePoolId: true },
+      });
+      if (!discovered) return false;
+      await lockServiceWritePolicy(principal, tx);
+      if (principalKeyId !== null) {
+        await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${principalKeyId} FOR SHARE`;
+        // A pool/share change can delete allowlist children without locking K.
+        await lockPoolGraphShared(
+          tx,
+          [discovered.originPoolId, discovered.usagePoolId].filter(
+            (id): id is string => typeof id === "string",
+          ),
+        );
+      }
+      await lockHostByEpoch(tx, hostId, connectionEpoch, identity.userId);
+      const [lockedSandbox] = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM sandbox_instance WHERE id = ${sandboxId} AND "userId" = ${ownerId} FOR SHARE`;
+      if (!lockedSandbox) return false;
+      const sandbox = await tx.sandbox.findFirst({
+        where: sandboxWhere,
+        select: {
+          state: true,
+          originHostId: true,
+          originPoolId: true,
+          usagePoolId: true,
+          templateRevisionId: true,
+        },
+      });
+      if (
+        !sandbox ||
+        sandbox.originPoolId !== discovered.originPoolId ||
+        sandbox.usagePoolId !== discovered.usagePoolId
+      )
+        return false;
+      await requireRelayWorkload(tx, identity, { operationId, sandboxId, sandboxOwnerId: ownerId });
+      const [lockedOperation] = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM sandbox_mutation_operation WHERE id = ${operationId} AND "userId" = ${ownerId} FOR SHARE`;
+      if (!lockedOperation) return false;
+      const operation = await tx.sandboxOperation.findFirst({
+        where: {
+          id: operationId,
+          userId: ownerId,
+          sandboxId,
+          generation,
+          dispatchAttempt: attempt,
+          dispatchedHostId: hostId,
+          dispatchedConnectionEpoch: connectionEpoch,
+        },
+        select: {
+          state: true,
+          kind: true,
+          launchMode: true,
+          authorizingKeyId: true,
+          acceptedAttempt: true,
+        },
+      });
+      if (
+        !operation ||
+        !sandboxStatesForOperation(operation).includes(sandbox.state) ||
+        (cancel
+          ? operation.state !== "CANCEL_REQUESTED" || operation.acceptedAttempt !== attempt
+          : operation.state !== "DISPATCHED" ||
+            operation.acceptedAttempt !== null ||
+            operation.authorizingKeyId !== principalKeyId ||
+            relayDispatchKind(operation.kind) !== kind)
+      )
+        return false;
+      const [event] = await tx.$queryRaw<{ payload: Record<string, unknown> }[]>`
+        SELECT payload FROM sandbox_dispatch_outbox WHERE id = ${claim.id}
+          AND "userId" = ${ownerId} AND "aggregateId" = ${sandboxId}
+          AND "operationId" = ${operationId}
+          AND "claimToken" = ${claim.token} AND "sentConnectionEpoch" = ${connectionEpoch}
+          AND "aggregateType" = 'sandbox' AND "eventType" = ${eventType}
+          AND "processedAt" IS NULL AND "sentAt" IS NULL FOR SHARE`;
+      if (
+        !event ||
+        event.payload.kind !== kind ||
+        event.payload.operationId !== operationId ||
+        event.payload.sandboxId !== sandboxId ||
+        (event.payload.sandboxHostId !== null && event.payload.sandboxHostId !== hostId) ||
+        event.payload.generation !== generation ||
+        (cancel &&
+          (event.payload.dispatchAttempt !== attempt ||
+            (event.payload.connectionEpoch !== undefined &&
+              event.payload.connectionEpoch !== connectionEpoch))) ||
+        JSON.stringify(decodeOutboxPrincipal(event.payload)) !== JSON.stringify(principal) ||
+        (dispatchClassOf(principal, kind) === "system" &&
+          !systemDispatchAllowed(kind, event.payload))
+      )
+        return false;
+      let current = () => true;
+      let unexpired = () => true;
+      const authority = await checkAcceptedDispatchAuthority(
+        {
+          ownerId,
+          principal,
+          cleanup: true,
+          operationKind: kind,
+          context: {
+            sandboxId,
+            sandboxHostId: sandbox.originHostId,
+            originPoolId: sandbox.originPoolId,
+            templateRevisionId: sandbox.templateRevisionId,
+            operationKind: cancel ? operation.kind : undefined,
+          },
+          onActiveAuthority: (check) => {
+            current = check;
+          },
+          onActive: (deadline) => {
+            unexpired = () => deadline === null || deadline.getTime() > Date.now();
+          },
+        },
+        tx,
+      );
+      if (
+        authority !== "active" ||
+        !current() ||
+        !session.authorized() ||
+        !this.isCurrentRegistered(session, socket) ||
+        socket.readyState !== WS_READY_STATE_OPEN ||
+        !unexpired()
+      )
+        return false;
+      possibleFrame = true;
+      onPossibleFrame?.();
+      socket.send(frame);
+      return true;
+    }, false);
+    if (!sent && possibleFrame) throw new Error("Cleanup enqueue was not confirmed.");
+    return sent;
+  }
+
+  private async authorizeStdinIncarnation(
     session: SessionState,
     operationId: string,
     generation: number,
     attempt: number,
     principal: AuthorizingPrincipal,
-    control: "stdin" | "cancel",
   ): Promise<boolean> {
     if (!controlAllowed(principal)) return false;
     const principalKeyId = recordedKeyIdOf(principal);
@@ -2444,13 +2635,8 @@ export class SandboxRelaySessionManager {
           dispatchAttempt: attempt,
           dispatchedHostId: session.identity.hostId,
           dispatchedConnectionEpoch: session.connectionEpoch,
-          state: {
-            in:
-              control === "cancel"
-                ? ["ACCEPTED", "RUNNING", "CANCEL_REQUESTED"]
-                : ["ACCEPTED", "RUNNING"],
-          },
-          ...(control === "stdin" ? { kind: "RUN_COMMAND" as const } : {}),
+          state: { in: ["ACCEPTED", "RUNNING"] },
+          kind: "RUN_COMMAND",
           Sandbox: { userId: binding.sandboxOwnerId, generation },
         },
         select: { id: true },
@@ -2486,13 +2672,12 @@ export class SandboxRelaySessionManager {
         (await this.authorizeOperation(session, operationId, principal, "stdin")) ?? (() => false);
       return (
         current() &&
-        (await this.authorizeControlIncarnation(
+        (await this.authorizeStdinIncarnation(
           session,
           operationId,
           generation,
           attempt,
           principal,
-          "stdin",
         )) &&
         current()
       );
@@ -2523,28 +2708,22 @@ export class SandboxRelaySessionManager {
     attempt: number,
     connectionEpoch: number,
     principal: AuthorizingPrincipal,
+    claim?: CleanupClaim,
+    onPossibleFrame?: () => void,
   ): Promise<boolean> {
     const socket = this.socketByHostId.get(hostId);
     if (!socket || socket.readyState !== WS_READY_STATE_OPEN) return false;
     if (!this.isHostConnected(hostId, connectionEpoch)) return false;
     const session = this.sessionsBySocket.get(socket);
-    if (!session) return false;
+    if (!session || !claim) return false;
     const current =
       (await this.authorizeOperation(session, operationId, principal, "cancel")) ?? (() => false);
-    if (
-      !current() ||
-      !(await this.authorizeControlIncarnation(
-        session,
-        operationId,
-        generation,
-        attempt,
-        principal,
-        "cancel",
-      )) ||
-      !current()
-    )
-      return false;
-    socket.send(
+    if (!current()) return false;
+    return this.sendClaimedCleanup(
+      session,
+      { operationId, generation, attempt, kind: "operation.cancel" },
+      principal,
+      claim,
       encodeServerControlMessage(
         {
           type: "operation.cancel",
@@ -2555,8 +2734,8 @@ export class SandboxRelaySessionManager {
         },
         session.protocolVersion,
       ),
+      onPossibleFrame,
     );
-    return true;
   }
 
   /**

@@ -12,6 +12,7 @@ import { requestInputRefusal } from "../lib/request-input";
 import {
   digestSdkKeySecret,
   type generateSdkKeySecret,
+  requireTransactionalAuthority,
   sdkKeyListSelect,
 } from "../lib/sdk-key-access";
 import {
@@ -28,7 +29,7 @@ import {
 } from "../lib/sdk-key-rules";
 import { encodeStoredSdkKeyScopes, type ServiceScope } from "../lib/service-scopes";
 import { notifyCapacityChanged } from "./capacity-queue-wake";
-import { sessionPrincipal } from "./contracts";
+import { type Principal, sessionPrincipal } from "./contracts";
 import { lockOwnerPlacement } from "./direct-placement";
 import { lockPoolGraph } from "./pool-locks";
 import { lockSharingPrincipals, requirePoolUse } from "./sharing-authority";
@@ -40,9 +41,7 @@ import { launchableRevisionWhere } from "./template-resolution";
  * /v1/key`). Callers authorize first; nothing here is a service entry point.
  */
 
-/** Call with the owner lock held, before any credential write. The session
- * share lock also serializes with Better Auth deleting sessions between reset
- * sweeps. The signed cookie cache supplies identity, never mint authority. */
+/** Pin and verify a live session for the existing device and host flows. */
 export async function requireCredentialMintSession(
   tx: Prisma.TransactionClient,
   userId: string,
@@ -265,18 +264,20 @@ export async function selectedPoolOwnerIds(poolIds: readonly string[]): Promise<
 }
 
 /**
- * The mint's first locks, in this order: every sharing principal (the owner
- * and the selected pools' owners, sorted; each `lockOwnerForAdmission` plus a
- * ban check), then the owner's placement lock. Active-key caps are counted
+ * After shared governance for browser mint, lock every sharing principal
+ * (owner and selected pool owners, sorted), then the browser session when
+ * present, then the owner's placement lock. Active-key caps are counted
  * after these and before `insertSdkKey`.
  */
 export async function lockSdkKeyMint(
   tx: Prisma.TransactionClient,
   ownerId: string,
   poolOwnerIds: readonly string[],
+  sessionId?: string,
 ): Promise<void> {
   // C21-13: owner lock precedes the owner-row INSERT.
   await lockSharingPrincipals(tx, [ownerId, ...poolOwnerIds]);
+  if (sessionId) await tx.$queryRaw`SELECT id FROM session WHERE id = ${sessionId} FOR SHARE`;
   await lockOwnerPlacement(tx, ownerId);
 }
 
@@ -310,6 +311,7 @@ export async function insertSdkKey(
   tx: Prisma.TransactionClient,
   ownerId: string,
   plan: SdkKeyMintPlan,
+  browser?: Principal,
 ) {
   const allowlists = await resolveOwnedAllowlists(
     tx,
@@ -322,6 +324,7 @@ export async function insertSdkKey(
   const credentialMode =
     plan.credentialMode ?? (plan.resourceMode === "ALL_OWNED" ? "ALL_OWNED" : "SELECTED");
   const credentialIds = await resolveOwnedCredentials(tx, ownerId, plan.credentialIds);
+  if (browser) await requireTransactionalAuthority(tx, browser, { mintCredential: true });
   return tx.sdkKey.create({
     data: {
       userId: ownerId,

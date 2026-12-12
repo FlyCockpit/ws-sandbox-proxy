@@ -21,6 +21,7 @@ vi.mock("@wssp/db/instance-heartbeat", () => ({
 }));
 
 import { readFileSync } from "node:fs";
+import { sessionPrincipal } from "@wssp/api/sandbox/contracts";
 import {
   commandRunDispatchBuildInputForEnqueueGuard,
   commandRunDispatchFitsControlLimit,
@@ -976,6 +977,7 @@ describe("production dispatcher wake boundaries", () => {
       const { cancelOperation, writeStdin } = await import(
         "../../../../packages/api/src/sandbox/services/sandboxes"
       );
+      const owner = sessionPrincipal("user-1", "auth-session");
       db.sandboxOperation.findFirst.mockImplementation(() =>
         Object.assign(prismaPromise(Promise.resolve(store.operations.get("op-1")! as never)), {
           User: vi.fn(),
@@ -992,10 +994,7 @@ describe("production dispatcher wake boundaries", () => {
       // Stdin requires the attested process identity before acceptance.
       await frame(socket, commandResultFixture(store).birth);
       // Stdin and cancel have different state gates; exercise them independently.
-      await writeStdin(
-        { kind: "session" as const, ownerId: "user-1" },
-        { operationId: "op-1", contentBase64: "eA==", eof: true },
-      );
+      await writeStdin(owner, { operationId: "op-1", contentBase64: "eA==", eof: true });
       await tick();
       expect(socket.binary).toHaveLength(0);
       await frame(socket, { ...result, result: undefined, type: "operation.progress", state });
@@ -1003,10 +1002,7 @@ describe("production dispatcher wake boundaries", () => {
       expect(socket.binary).toHaveLength(1);
       // Simulate a second unaccepted dispatch for cancellation's acceptance gate.
       Object.assign(store.operations.get("op-1")!, { state: "DISPATCHED", acceptedAttempt: null });
-      await cancelOperation(
-        { kind: "session" as const, ownerId: "user-1" },
-        { operationId: "op-1" },
-      );
+      await cancelOperation(owner, { operationId: "op-1" });
       await tick();
       expect(socket.messages.filter((message) => message.type === "operation.cancel")).toHaveLength(
         0,

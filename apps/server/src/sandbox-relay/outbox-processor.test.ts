@@ -5,7 +5,7 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
   consumeSandboxWriteBudget: async () => {},
 }));
 
-import { OPERATION_DISPATCH_KIND } from "@wssp/api/sandbox/contracts";
+import { OPERATION_DISPATCH_KIND, sessionPrincipal } from "@wssp/api/sandbox/contracts";
 import {
   buildCommandRunOperationDispatchMessage,
   commandRunDispatchBuildInputFromOutboxPayload,
@@ -76,6 +76,7 @@ const { processSandboxOutboxBatch, createSandboxOutboxDrain, SANDBOX_OUTBOX_FULL
 const { applyOperationResult, applyOperationProgress, finishHostReconciliation } = await import(
   "./operation-handlers.js"
 );
+const browser = sessionPrincipal("user-1", "auth-session");
 const sender = { hostId: "host-1", userId: "user-1", connectionEpoch: 1 };
 const result = () =>
   applyOperationResult({
@@ -200,10 +201,7 @@ describe("durable outbound fences", () => {
       let receipt: Awaited<ReturnType<typeof cancelOperation>> | undefined;
       try {
         // Commit cancel before progress acquires H; progress then rereads the intent.
-        receipt = await cancelOperation(
-          { kind: "session" as const, ownerId: "user-1" },
-          { operationId: "op-1" },
-        );
+        receipt = await cancelOperation(browser, { operationId: "op-1" });
         expect(receipt.state).toBe("CANCEL_REQUESTED");
         expect(store.operations.get("op-1")!.acceptedAttempt).toBeNull();
       } finally {
@@ -214,12 +212,7 @@ describe("durable outbound fences", () => {
         state: "CANCEL_REQUESTED",
         acceptedAttempt: 1,
       });
-      expect(
-        await cancelOperation(
-          { kind: "session" as const, ownerId: "user-1" },
-          { operationId: "op-1" },
-        ),
-      ).toEqual(receipt);
+      expect(await cancelOperation(browser, { operationId: "op-1" })).toEqual(receipt);
       expect([...store.outbox.values()]).toHaveLength(1);
       await processSandboxOutboxBatch();
       await processSandboxOutboxBatch();
@@ -244,9 +237,7 @@ describe("durable outbound fences", () => {
       mockOwnedOperation();
       for (const operationState of ["QUEUED", "DISPATCHED", "ACCEPTED", "RUNNING"]) {
         store.operations.get("op-1")!.state = operationState;
-        await expect(
-          cancelOperation({ kind: "session" as const, ownerId: "user-1" }, { operationId: "op-1" }),
-        ).rejects.toMatchObject({
+        await expect(cancelOperation(browser, { operationId: "op-1" })).rejects.toMatchObject({
           code: "CONFLICT",
           data: { code: "sandbox.state_conflict" },
           message: "lifecycle operations cannot be cancelled; use kill",
@@ -426,12 +417,7 @@ describe("durable outbound fences", () => {
       );
       store.operations.get("op-1")!.kind = kind;
       mockOwnedOperation();
-      expect(
-        await cancelOperation(
-          { kind: "session" as const, ownerId: "user-1" },
-          { operationId: "op-1" },
-        ),
-      ).toEqual({
+      expect(await cancelOperation(browser, { operationId: "op-1" })).toEqual({
         operationId: "op-1",
         state: "CANCELLED",
       });
@@ -684,10 +670,7 @@ describe("durable outbound fences", () => {
       entered.resolve();
       await resume.promise;
     };
-    const cancellation = cancelOperation(
-      { kind: "session" as const, ownerId: "user-1" },
-      { operationId: "op-1" },
-    );
+    const cancellation = cancelOperation(browser, { operationId: "op-1" });
     await entered.promise;
     expect(store.operations.get("op-1")!.state).toBe("QUEUED");
     expect(store.outbox.get("evt-1")!.processedAt).toBeNull();
@@ -759,10 +742,7 @@ describe("durable outbound fences", () => {
         "../../../../packages/api/src/sandbox/services/sandboxes"
       );
       await expect(
-        writeStdin(
-          { kind: "session" as const, ownerId: "user-1" },
-          { operationId: "op-1", contentBase64: "", eof },
-        ),
+        writeStdin(browser, { operationId: "op-1", contentBase64: "", eof }),
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       expect(store.operations.get("op-1")!.nextStdinSequence).toBe(0);
       expect(store.writes).toEqual([]);
@@ -798,7 +778,6 @@ describe("durable outbound fences", () => {
         },
       ),
     );
-    const owner = { kind: "session" as const, ownerId: "user-1" };
     const entered = gate(),
       resume = gate();
     store.barriers.beforeOperationWrite = async () => {
@@ -806,14 +785,14 @@ describe("durable outbound fences", () => {
       entered.resolve();
       await resume.promise;
     };
-    const first = writeStdin(owner, { operationId: "op-1", contentBase64: "QQ==", eof: false });
+    const first = writeStdin(browser, { operationId: "op-1", contentBase64: "QQ==", eof: false });
     await entered.promise;
     const waiting = gate();
     store.barriers.beforeHostLock = async () => {
       store.barriers.beforeHostLock = undefined;
       waiting.resolve();
     };
-    const second = writeStdin(owner, { operationId: "op-1", contentBase64: "Qg==", eof: true });
+    const second = writeStdin(browser, { operationId: "op-1", contentBase64: "Qg==", eof: true });
     await waiting.promise;
     resume.resolve();
     await Promise.all([first, second]);
@@ -862,18 +841,17 @@ describe("durable outbound fences", () => {
         },
       ),
     );
-    const owner = { kind: "session" as const, ownerId: "user-1" };
     await expect(
-      writeStdin(owner, {
+      writeStdin(browser, {
         operationId: "op-1",
         contentBase64: Buffer.alloc(32 * 1024 + 1).toString("base64"),
       }),
     ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-    await writeStdin(owner, {
+    await writeStdin(browser, {
       operationId: "op-1",
       contentBase64: Buffer.alloc(32 * 1024).toString("base64"),
     });
-    await writeStdin(owner, { operationId: "op-1", contentBase64: "", eof: true });
+    await writeStdin(browser, { operationId: "op-1", contentBase64: "", eof: true });
     expect([...store.outbox.values()].map((row) => row.payload.stdinSequence)).toEqual([0, 1]);
     expect(store.operations.get("op-1")!.nextStdinSequence).toBe(2);
     const entered = gate(),
@@ -883,7 +861,7 @@ describe("durable outbound fences", () => {
       entered.resolve();
       await resume.promise;
     };
-    const pending = writeStdin(owner, { operationId: "op-1", contentBase64: "QQ==" });
+    const pending = writeStdin(browser, { operationId: "op-1", contentBase64: "QQ==" });
     await entered.promise;
     await result();
     resume.resolve();
@@ -1413,9 +1391,9 @@ describe("durable outbound fences", () => {
     db.sandboxOperation.findFirst.mockResolvedValue(stop as never);
     const before = structuredClone([store.operations, store.sandboxes, store.outbox]);
     store.writes.length = 0;
-    await expect(
-      cancelOperation({ kind: "session" as const, ownerId: "user-1" }, { operationId: stop.id }),
-    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(cancelOperation(browser, { operationId: stop.id })).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
     expect(store.writes).toEqual([]);
     expect([store.operations, store.sandboxes, store.outbox]).toEqual(before);
   });
@@ -1437,12 +1415,7 @@ describe("durable outbound fences", () => {
       "../../../../packages/api/src/sandbox/services/sandboxes"
     );
     mockOwnedOperation();
-    expect(
-      await cancelOperation(
-        { kind: "session" as const, ownerId: "user-1" },
-        { operationId: "op-1" },
-      ),
-    ).toEqual({
+    expect(await cancelOperation(browser, { operationId: "op-1" })).toEqual({
       operationId: "op-1",
       state: "CANCELLED",
     });
@@ -1459,23 +1432,35 @@ describe("durable outbound fences", () => {
     expect(store.operations.get("op-1")!.state).toBe("CANCEL_REQUESTED");
     expect(store.operations.get("op-1")!.errorCode).toBe("superseded");
   });
-  it("C10: duplicate cancel is idempotent at CANCEL_REQUESTED", async () => {
+  it("C10: fresh cancels at CANCEL_REQUESTED share one pending control", async () => {
     const { cancelOperation } = await import(
       "../../../../packages/api/src/sandbox/services/sandboxes"
     );
     running("command.run");
     store.operations.get("op-1")!.state = "CANCEL_REQUESTED";
     mockOwnedOperation();
-    expect(
-      await cancelOperation(
-        { kind: "session" as const, ownerId: "user-1" },
-        { operationId: "op-1" },
-      ),
-    ).toEqual({
-      operationId: "op-1",
-      state: "CANCEL_REQUESTED",
-    });
-    expect(store.outbox.size).toBe(1);
+    const target = structuredClone(store.operations.get("op-1"));
+    const dispatch = structuredClone(store.outbox.get("evt-1"));
+    const receipt = { operationId: "op-1", state: "CANCEL_REQUESTED" };
+    expect(await cancelOperation(browser, { operationId: "op-1" })).toEqual(receipt);
+    expect([...store.outbox.values()]).toEqual([
+      dispatch,
+      expect.objectContaining({
+        eventType: "sandbox.operation_cancel_requested",
+        processedAt: null,
+        payload: expect.objectContaining({
+          kind: "operation.cancel",
+          operationId: "op-1",
+          generation: 1,
+          dispatchAttempt: 1,
+          connectionEpoch: 1,
+        }),
+      }),
+    ]);
+    const pending = structuredClone(store.outbox);
+    expect(await cancelOperation(browser, { operationId: "op-1" })).toEqual(receipt);
+    expect(store.outbox).toEqual(pending);
+    expect(store.operations.get("op-1")).toEqual(target);
   });
   it.each(["ACCEPTED", "RUNNING", "DISPATCHED"])(
     "C10-1 API %s cancel delivers once accepted and retries until result",
@@ -1488,16 +1473,8 @@ describe("durable outbound fences", () => {
       store.operations.get("op-1")!.acceptedAttempt = state === "DISPATCHED" ? null : 1;
       store.outbox.clear();
       mockOwnedOperation();
-      const receipt = await cancelOperation(
-        { kind: "session" as const, ownerId: "user-1" },
-        { operationId: "op-1" },
-      );
-      expect(
-        await cancelOperation(
-          { kind: "session" as const, ownerId: "user-1" },
-          { operationId: "op-1" },
-        ),
-      ).toEqual(receipt);
+      const receipt = await cancelOperation(browser, { operationId: "op-1" });
+      expect(await cancelOperation(browser, { operationId: "op-1" })).toEqual(receipt);
       expect(store.operations.get("op-1")!.state).toBe("CANCEL_REQUESTED");
       expect(store.outbox.size).toBe(1);
       if (state === "DISPATCHED") {
@@ -1824,6 +1801,27 @@ describe("C21 revoked authorizing key (credential_inactive)", () => {
     expect(store.outbox.get("evt-1")!.processedAt).toEqual(expect.any(Date));
   });
 
+  it("C21-16c: a sender refusal retires only its claimed cancel and preserves the target", async () => {
+    running("operation.cancel");
+    authorizedBy();
+    vi.mocked(checkAcceptedDispatchAuthority)
+      .mockResolvedValueOnce("active")
+      .mockResolvedValue("inactive");
+    vi.mocked(manager.cancelOperation).mockResolvedValueOnce(false);
+    await processSandboxOutboxBatch();
+    expect(manager.cancelOperation).toHaveBeenCalledOnce();
+    expect(store.operations.get("op-1")).toMatchObject({
+      state: "CANCEL_REQUESTED",
+      dispatchAttempt: 1,
+    });
+    expect(store.outbox.get("evt-1")).toMatchObject({
+      processedAt: expect.any(Date),
+      claimToken: null,
+      sentAt: null,
+      payload: { dispatchRefusal: "credential_inactive" },
+    });
+  });
+
   it("C21-16c: a cancel control for a valid key carries authorizingKeyId to the session fence", async () => {
     running("operation.cancel");
     authorizedBy();
@@ -1836,6 +1834,8 @@ describe("C21 revoked authorizing key (credential_inactive)", () => {
       1,
       expect.any(Number),
       { kind: "sdkKey", keyId: "key-1" },
+      { id: "evt-1", token: expect.any(String) },
+      expect.any(Function),
     );
   });
 });

@@ -453,9 +453,9 @@ describe("sandbox updates authorize the locked custody", () => {
       const f = await poolFixture(db);
       const allowedHosts = outcome === "outside" ? [f.host.id] : [f.host.id, f.other.id];
       const minted = await mintPoolKey(f, [f.pool.id], allowedHosts);
-      const expiresAt = new Date(Date.now() + 60_000);
       if (outcome === "expired")
-        await db.inspect.sdkKey.update({ where: { id: minted.key.id }, data: { expiresAt } });
+        await db.inspect
+          .$executeRaw`UPDATE sdk_key SET "expiresAt" = clock_timestamp() AT TIME ZONE 'UTC' + interval '3 seconds' WHERE id = ${minted.key.id}`;
       const principal = await key(Promise.resolve(minted));
       const before = {
         name: "before-move",
@@ -510,7 +510,7 @@ describe("sandbox updates authorize the locked custody", () => {
         expect(observed).toMatchObject({
           query: expect.stringContaining("hashtextextended($1, 31)"),
         });
-        if (outcome === "expired") vi.setSystemTime(expiresAt.getTime() + 1);
+        if (outcome === "expired") await db.inspect.$queryRaw`SELECT 1 FROM pg_sleep(3.1)`;
         gate.release();
         await move;
 
@@ -531,7 +531,6 @@ describe("sandbox updates authorize the locked custody", () => {
       } finally {
         gate.release();
         await move;
-        vi.useRealTimers();
       }
     },
   );

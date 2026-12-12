@@ -134,6 +134,7 @@ export async function currentHostUsability(
   sandboxId: string,
   onActiveAuthority?: (current: () => boolean) => void,
   onMoved?: () => void,
+  transactional = false,
 ) {
   const row = await tx.sandbox.findFirst({
     where: { id: sandboxId, userId: creatorId },
@@ -173,7 +174,7 @@ export async function currentHostUsability(
   if (!host || !(await isOwnerCredentialPolicySatisfied(host.User, clock!.now, settings)))
     return false;
   if (row.hostOwnerId === creatorId) {
-    if (!current()) {
+    if (!transactional && !current()) {
       onMoved?.();
       return false;
     }
@@ -191,7 +192,7 @@ export async function currentHostUsability(
   const path = paths.find((p) => p.id === row.usageMemberId);
   const durable =
     path != null && (await isOwnerCredentialPolicySatisfied(path.Pool.User, clock!.now, settings));
-  const allowed = durable && current() && poolCurrent();
+  const allowed = durable && (transactional || (current() && poolCurrent()));
   if (allowed) onActiveAuthority?.(() => current() && poolCurrent());
   else if (durable) onMoved?.();
   return allowed;
@@ -200,6 +201,7 @@ export async function requireCurrentHostUsability(
   tx: Prisma.TransactionClient,
   creatorId: string,
   sandboxId: string,
+  transactional = false,
 ) {
   let current = () => false;
   let moved = false;
@@ -214,6 +216,7 @@ export async function requireCurrentHostUsability(
       () => {
         moved = true;
       },
+      transactional,
     ))
   ) {
     // The durable path allowed but its authority moved during the reads: no

@@ -141,6 +141,7 @@ vi.mock("@wssp/queue", () => ({
 }));
 const { default: prisma } = await import("@wssp/db");
 const db = vi.mocked(prisma, true);
+const owner = { kind: "session" as const, ownerId: "user-1", sessionId: "auth-session" };
 let store = relayStore();
 let dir = "";
 let host: ChildProcess | undefined;
@@ -812,7 +813,7 @@ it("relay drop: a cancel requested while the host is away is delivered after ado
     () => store.hosts.get("host-1")!.connectionEpoch > epoch,
     "disconnect revoked the old epoch",
   );
-  await cancelOperation({ kind: "session" as const, ownerId: "user-1" }, { operationId: "op-1" });
+  await cancelOperation(owner, { operationId: "op-1" });
   expect(store.operations.get("op-1")!.state).toBe("CANCEL_REQUESTED");
   const cancel = () =>
     [...store.outbox.values()].find(
@@ -1440,16 +1441,8 @@ it.each(["normal", "blocked", "failed"])(
     await until(() => exists("armed"), "controlled writer armed");
     await writeFile(join(dir, "write-before"), "");
     await until(() => exists("write-before-done"), "writer produced initial byte");
-    const request = await cancelOperation(
-      { kind: "session" as const, ownerId: "user-1" },
-      { operationId: "op-1" },
-    );
-    expect(
-      await cancelOperation(
-        { kind: "session" as const, ownerId: "user-1" },
-        { operationId: "op-1" },
-      ),
-    ).toEqual(request);
+    const request = await cancelOperation(owner, { operationId: "op-1" });
+    expect(await cancelOperation(owner, { operationId: "op-1" })).toEqual(request);
     expect(
       [...store.outbox.values()].filter((e) => e.payload.kind === "operation.cancel"),
     ).toHaveLength(1);
@@ -2094,7 +2087,7 @@ it("keyed 1.0 command env reaches the guest and retains separate private receipt
 it("C10 wire: complete natural EXIT before cancel retains exit 0", async () => {
   await setup("natural");
   await until(() => exists("natural-exit"), "nonce-bound natural EXIT emitted");
-  await cancelOperation({ kind: "session" as const, ownerId: "user-1" }, { operationId: "op-1" });
+  await cancelOperation(owner, { operationId: "op-1" });
   await processSandboxOutboxBatch();
   await writeFile(join(dir, "release-natural"), "");
   await until(() => store.operations.get("op-1")!.state === "SUCCEEDED", "natural result");
@@ -2157,7 +2150,7 @@ it.each(["natural-during-cleanup", "natural-after-retry", "natural-cleanup-relea
   async (mode) => {
     await setup(mode, false, undefined, undefined, HELD_HELPER_COMMAND_TIMEOUT_MS);
     await until(() => exists("armed"), "writer armed");
-    await cancelOperation({ kind: "session" as const, ownerId: "user-1" }, { operationId: "op-1" });
+    await cancelOperation(owner, { operationId: "op-1" });
     await processSandboxOutboxBatch();
     await until(() => exists("cleanup-entered"), "helper blocked before any signal");
     if (mode === "natural-after-retry") {
@@ -2196,7 +2189,7 @@ it.each(["natural-late-output", "natural-late-reframed"])(
     await setup(mode, false, undefined, undefined, HELD_HELPER_COMMAND_TIMEOUT_MS);
     await until(() => exists("armed"), "writer armed");
     await until(() => exists("holder-pid"), "independent descriptor holder started");
-    await cancelOperation({ kind: "session" as const, ownerId: "user-1" }, { operationId: "op-1" });
+    await cancelOperation(owner, { operationId: "op-1" });
     await processSandboxOutboxBatch();
     await until(() => exists("cleanup-entered"), "helper blocked before signal");
     await writeFile(join(dir, "release-natural"), "");
@@ -2306,7 +2299,7 @@ it.each(["exit", "setup"])(
       const result = frame.result as { payload: { items: { operationId: string }[] } };
       return result.payload.items.some((process) => process.operationId === "op-1");
     }, "wait owner observed the initial completion snapshot");
-    await cancelOperation({ kind: "session" as const, ownerId: "user-1" }, { operationId: "op-1" });
+    await cancelOperation(owner, { operationId: "op-1" });
     await processSandboxOutboxBatch();
     await until(
       async () => (await receipt())?.cancelRequested === true,
@@ -2373,10 +2366,7 @@ it.each(["exit", "setup"])(
           `\nWSSP_${kind === "exit" ? "EXIT" : "SETUP_FAILED"} ${nonce} ${kind === "exit" ? 0 : 1}\n`,
         ),
       ).toBe(true);
-      await cancelOperation(
-        { kind: "session" as const, ownerId: "user-1" },
-        { operationId: "op-1" },
-      );
+      await cancelOperation(owner, { operationId: "op-1" });
       await processSandboxOutboxBatch();
       await writeFile(join(dir, "release-pipe"), "");
       await until(() => exists("late-done"), "completion and tail buffered before host resumes");
@@ -2423,7 +2413,7 @@ it("C10 wire: held pipe has bounded drain and never supplies cancellation eviden
   await setup("held-pipe");
   await until(() => exists("armed"), "writer armed");
   await until(() => exists("holder-pid"), "independent pipe holder acquired descriptor");
-  await cancelOperation({ kind: "session" as const, ownerId: "user-1" }, { operationId: "op-1" });
+  await cancelOperation(owner, { operationId: "op-1" });
   await processSandboxOutboxBatch();
   await until(
     () => store.operations.get("op-1")!.state === "UNKNOWN_OUTCOME",

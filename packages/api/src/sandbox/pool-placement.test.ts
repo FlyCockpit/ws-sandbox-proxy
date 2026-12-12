@@ -20,11 +20,12 @@ import {
   hostCapacityConflict,
   hostDrainingConflict,
   hostUnavailable,
+  retryPlacement,
   templateImageRejected,
   unsupportedCapability,
   vmSizeUnsupported,
 } from "./errors";
-import { poolHostRecheck, retryPlacement } from "./pool-placement";
+import { poolHostRecheck } from "./pool-placement";
 import { viewerOf } from "./principal-kinds";
 
 it.each([

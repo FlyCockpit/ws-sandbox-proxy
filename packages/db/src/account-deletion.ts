@@ -43,17 +43,19 @@ export class AccountDeletionConflictError extends Error {
   }
 }
 
-/** Serializes owner-row creation with account finalization; rejects in-progress deletion. */
+/** Serializes owner-scoped writes with account finalization. Already-owned work
+ * can settle while a deletion marker is present. */
 export async function lockOwnerForAdmission(
   tx: Prisma.TransactionClient,
   ownerId: string,
+  options: { allowDeletionRequested?: boolean } = {},
 ): Promise<void> {
   await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${ownerId} FOR SHARE`;
   const user = await tx.user.findUnique({
     where: { id: ownerId },
     select: { deletionRequestedAt: true },
   });
-  if (!user || user.deletionRequestedAt != null) {
+  if (!user || (user.deletionRequestedAt != null && !options.allowDeletionRequested)) {
     throw new AccountDeletionConflictError([]);
   }
 }

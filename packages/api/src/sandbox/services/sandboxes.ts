@@ -44,10 +44,12 @@ import { parseRequestInput, requestInputRefusal } from "../../lib/request-input"
 import {
   authorizeServiceAction,
   buildRoleOf,
-  currentCustodyAllowed,
   insufficientScope,
+  lockServiceCredentialRow,
+  lockServiceWritePolicy,
   queuedPoolContext,
   readSandboxCustody,
+  requireTransactionalAuthority,
   serviceActionForOperationKind,
   serviceAdmissionError,
   serviceProcedure,
@@ -137,6 +139,8 @@ import {
   captureBusy,
   diskEvicting,
   diskUnavailable,
+  PlacementChanged,
+  retryPlacement,
   sandboxNameInvalid,
   sandboxNameTaken,
   sandboxRestoring,
@@ -196,17 +200,11 @@ import {
   materializePlacement,
 } from "../placement-materialize";
 import { lockPoolGraph, lockPoolGraphShared } from "../pool-locks";
-import {
-  buildTargetCapabilities,
-  type PlacedResult,
-  resolvePlacement,
-  retryPlacement,
-} from "../pool-placement";
+import { buildTargetCapabilities, type PlacedResult, resolvePlacement } from "../pool-placement";
 import {
   attributionOf,
   budgetSubjectOf,
   buildIdOf,
-  callingKeyOf,
   isBrowserSession,
   managedFlowOf,
   recordedKeyIdOf,
@@ -374,8 +372,10 @@ async function casExistingSandboxState(
 }
 
 /** STOPPING retains its slot on uncertainty. Kill may also supersede an
- * in-flight stop: destroy intent wins. Stop can only retry an UNKNOWN stop.
- * Call only under the existing owner/host admission locks. */
+ * in-flight stop: destroy intent wins. A first dispatch refusal leaves
+ * FAILED/credential_inactive and STOPPING. A host-reported teardown failure
+ * leaves ERROR (or re-arms only on credential_capture_failed).
+ * Call under the sandbox write lock. */
 async function hasSupersedableTeardown(
   tx: Prisma.TransactionClient,
   sandbox: { id: string; state: SandboxState; generation: number },
@@ -393,6 +393,7 @@ async function hasSupersedableTeardown(
         kind: { in: kinds },
         OR: [
           { state: "UNKNOWN_OUTCOME" },
+          { state: "FAILED", errorCode: "credential_inactive" },
           ...(includeActiveStops
             ? [{ kind: "STOP_SANDBOX" as const, state: { in: [...ACTIVE_OPERATION_STATES] } }]
             : []),
@@ -459,7 +460,12 @@ async function enqueueOwnedOperation(
         // Stop of a create still waiting for capacity ends it (no disk exists,
         // like "stop before instance → DELETED"); completed server-side.
         if (spec.kind === "STOP_SANDBOX") {
-          const cancelled = await cancelCapacityWaitIfWaiting(tx, owner.ownerId, sandboxId);
+          const cancelled = await cancelCapacityWaitIfWaiting(
+            tx,
+            owner,
+            { sandboxId },
+            "sandboxes.stop",
+          );
           if (cancelled)
             return recordWaitingTeardown(tx, owner, sandboxId, idempotencyKeyValue, bodyHash, {
               kind: "STOP_SANDBOX",
@@ -488,12 +494,16 @@ async function enqueueOwnedOperation(
             clock: spec.restore.clock,
           });
         }
-        // §8.4: an owner stop is refused while a restore attempt is active.
-        if (
-          spec.kind === "STOP_SANDBOX" &&
-          (await currentlyRestoring(tx, { ...located, userId: owner.ownerId }))
-        )
-          throw sandboxRestoring();
+        const stopping = spec.kind === "STOP_SANDBOX";
+        const custody = stopping ? await readSandboxCustody(tx, owner.ownerId, sandboxId) : null;
+        if (stopping) {
+          await lockPoolGraphShared(
+            tx,
+            [custody?.poolId, located.originPoolId].filter((id): id is string => id != null),
+          );
+          if (!located.sandboxHostId && custody?.hostId)
+            await tx.$queryRaw`SELECT id FROM sandbox_host WHERE id = ${custody.hostId} FOR SHARE`;
+        }
         const cold = spec.kind === "RECONNECT_SANDBOX" && located.state === "STOPPED";
         let resumeCredentials = false;
         let coldPool: Awaited<ReturnType<typeof requirePoolShareAcquisition>> | null = null;
@@ -528,14 +538,14 @@ async function enqueueOwnedOperation(
           await lockPoolGraphShared(tx, leasePools);
         }
         await lockHostForSandboxOperation(tx, located.sandboxHostId, owner.ownerId, sandboxId);
-        const pinned = located.sandboxHostId
-          ? await requireOwnedSandboxPlacement(
-              tx,
-              owner.ownerId,
-              sandboxId,
-              cold || spec.kind === "STOP_SANDBOX",
-            )
-          : null;
+        // STOP decisions use the row after its state-write lock. Non-STOP
+        // callers retain the existing placement/capability sequence.
+        if (stopping)
+          await tx.$queryRaw`SELECT id FROM sandbox_instance WHERE id = ${sandboxId} AND "userId" = ${owner.ownerId} FOR NO KEY UPDATE`;
+        const pinned =
+          !stopping && located.sandboxHostId
+            ? await requireOwnedSandboxPlacement(tx, owner.ownerId, sandboxId, cold)
+            : null;
         if (
           cold &&
           located.hostOwnerId !== owner.ownerId &&
@@ -559,6 +569,26 @@ async function enqueueOwnedOperation(
           select: sandboxSelect,
         });
         if (!sandbox) throw new ORPCError("NOT_FOUND");
+        if (stopping) {
+          const locked = await readSandboxCustody(tx, owner.ownerId, sandboxId);
+          if (
+            sandbox.sandboxHostId !== located.sandboxHostId ||
+            sandbox.originPoolId !== located.originPoolId ||
+            locked?.hostId !== custody?.hostId ||
+            locked?.poolId !== custody?.poolId ||
+            sandbox.state === "WAITING_FOR_CAPACITY"
+          )
+            throw new PlacementChanged();
+          await requireTransactionalAuthority(tx, owner, {
+            action: "sandboxes.stop",
+            target: { sandboxId },
+            session: "protected",
+          });
+          if (await currentlyRestoring(tx, { ...sandbox, userId: owner.ownerId }))
+            throw sandboxRestoring();
+          if (sandbox.sandboxHostId)
+            await requireOwnedSandboxPlacement(tx, owner.ownerId, sandboxId, true);
+        }
         if (
           spec.kind === "RECONNECT_SANDBOX" &&
           (sandbox.state !== located.state ||
@@ -573,7 +603,8 @@ async function enqueueOwnedOperation(
           throw sandboxStateConflict("Reconnect placement changed. Retry the request.");
         // Preserve the existing state-write lock strength: FK KEY SHARE for
         // a concurrent idempotency winner remains compatible (real PG proof).
-        await tx.$queryRaw`SELECT id FROM sandbox_instance WHERE id = ${sandboxId} AND "userId" = ${owner.ownerId} FOR NO KEY UPDATE`;
+        if (!stopping)
+          await tx.$queryRaw`SELECT id FROM sandbox_instance WHERE id = ${sandboxId} AND "userId" = ${owner.ownerId} FOR NO KEY UPDATE`;
         if (cold && sandbox.hostOwnerId === owner.ownerId && sandbox.usagePoolId) {
           await tx.sandbox.update({
             where: { id: sandbox.id },
@@ -957,7 +988,7 @@ async function enqueueOwnedOperation(
           : null;
 
         await createSandboxOutboxEvent(tx, {
-          authorizingPrincipal: attributionOf(owner),
+          authorizingPrincipal: attributionOf(owner, spec.kind === "STOP_SANDBOX"),
           userId: owner.ownerId,
           aggregateId: sandbox.id,
           eventType: spec.eventType,
@@ -1010,7 +1041,7 @@ async function enqueueOwnedOperation(
   let operation: Awaited<ReturnType<typeof accept>> | undefined;
   for (let attempt = 0; operation === undefined; attempt++) {
     try {
-      operation = await accept();
+      operation = await (spec.kind === "STOP_SANDBOX" ? retryPlacement(accept) : accept());
     } catch (error: unknown) {
       // A cold reconnect found its predecessor's launch leases unsettled:
       // settle them in their own transaction, then accept again (bounded).
@@ -1501,166 +1532,221 @@ export const killSandbox = serviceProcedure(
     target: (input: KillSandboxInput) => ({ sandboxId: input.id }),
   },
   async (owner: Principal, input: KillSandboxInput) => {
-    return operationTransaction(
-      owner,
-      {
-        key: input.idempotencyKey,
-        // `skip` is part of the intent only when present, so existing keys keep their hash.
-        intent: {
-          sandboxId: input.id,
-          ...(input.credentialCapture === "skip" ? { credentialCapture: "skip" } : {}),
+    const accept = () =>
+      operationTransaction(
+        owner,
+        {
+          key: input.idempotencyKey,
+          // `skip` is part of the intent only when present, so existing keys keep their hash.
+          intent: {
+            sandboxId: input.id,
+            ...(input.credentialCapture === "skip" ? { credentialCapture: "skip" } : {}),
+          },
+          kind: "KILL_SANDBOX",
+          action: "sandboxes.kill",
+          target: { sandboxId: input.id },
         },
-        kind: "KILL_SANDBOX",
-        action: "sandboxes.kill",
-        target: { sandboxId: input.id },
-      },
-      async (tx, bodyHash) => {
-        // Destroying a create that is still waiting for capacity cancels it:
-        // nothing exists on any host, so the KILL completes server-side.
-        const cancelled = await cancelCapacityWaitIfWaiting(tx, owner.ownerId, input.id);
-        if (cancelled) {
-          await recordWaitingTeardown(tx, owner, input.id, input.idempotencyKey, bodyHash, {
-            kind: "KILL_SANDBOX",
-            generation: cancelled.generation,
+        async (tx, bodyHash) => {
+          // Destroying a create that is still waiting for capacity cancels it:
+          // nothing exists on any host, so the KILL completes server-side.
+          const cancelled = await cancelCapacityWaitIfWaiting(
+            tx,
+            owner,
+            { sandboxId: input.id },
+            "sandboxes.kill",
+          );
+          if (cancelled) {
+            await recordWaitingTeardown(tx, owner, input.id, input.idempotencyKey, bodyHash, {
+              kind: "KILL_SANDBOX",
+              generation: cancelled.generation,
+            });
+            return redactSandbox(await ownedSandbox(input.id, owner.ownerId, tx), owner.ownerId);
+          }
+          const located = await ownedSandbox(input.id, owner.ownerId, tx);
+          const waitingRestore =
+            located.state === "OFFLOADED"
+              ? await tx.sandboxRestoreWait.findFirst({
+                  where: { sandboxId: input.id, userId: owner.ownerId, state: "WAITING" },
+                  select: { operationId: true },
+                })
+              : null;
+          const custody = await readSandboxCustody(tx, owner.ownerId, input.id);
+          await lockPoolGraphShared(
+            tx,
+            [custody?.poolId, located.originPoolId].filter((id): id is string => id != null),
+          );
+          if (located.sandboxHostId)
+            await lockHostForSandboxOperation(tx, located.sandboxHostId, owner.ownerId, input.id);
+          else if (custody?.hostId)
+            await tx.$queryRaw`SELECT id FROM sandbox_host WHERE id = ${custody.hostId} FOR SHARE`;
+          await tx.$queryRaw`SELECT id FROM sandbox_instance WHERE id = ${input.id} AND "userId" = ${owner.ownerId} FOR NO KEY UPDATE`;
+          const sandbox = await ownedSandbox(input.id, owner.ownerId, tx);
+          const locked = await readSandboxCustody(tx, owner.ownerId, input.id);
+          if (
+            sandbox.sandboxHostId !== located.sandboxHostId ||
+            sandbox.originPoolId !== located.originPoolId ||
+            locked?.hostId !== custody?.hostId ||
+            locked?.poolId !== custody?.poolId ||
+            sandbox.state === "WAITING_FOR_CAPACITY" ||
+            (sandbox.state === "OFFLOADED") !== (located.state === "OFFLOADED")
+          )
+            throw new PlacementChanged();
+          const authority = {
+            action: "sandboxes.kill",
+            target: { sandboxId: input.id },
+            session: "protected",
+          } as const;
+          // Destroy is idempotent: an already-DELETED sandbox (for example one
+          // whose create a node daemon restart interrupted) completes at once,
+          // with nothing sent to any host.
+          if (sandbox.state === "DELETED") {
+            await requireTransactionalAuthority(tx, owner, authority);
+            await recordWaitingTeardown(tx, owner, sandbox.id, input.idempotencyKey, bodyHash, {
+              kind: "KILL_SANDBOX",
+              generation: sandbox.generation,
+            });
+            return redactSandbox(sandbox, owner.ownerId);
+          }
+          // Destroy of an OFFLOADED sandbox is
+          // server-completed (nothing runs on any host). It ends the stored
+          // offload through the choke point and goes straight to DELETED.
+          // Before killNeedsRecovery: an offloaded disk holds no recoverable
+          // login residue (`loginStateSettled` gated its offload).
+          if (sandbox.state === OFFLOADED_STATE) {
+            if (waitingRestore) {
+              await cancelRestoreWaitIfWaiting(
+                tx,
+                owner,
+                {
+                  sandboxId: sandbox.id,
+                  operationId: waitingRestore.operationId,
+                  generation: sandbox.generation,
+                },
+                "sandboxes.kill",
+              );
+            } else {
+              if (
+                await tx.sandboxRestoreWait.findFirst({
+                  where: { sandboxId: sandbox.id, userId: owner.ownerId, state: "WAITING" },
+                  select: { operationId: true },
+                })
+              )
+                throw new PlacementChanged();
+              await requireTransactionalAuthority(tx, owner, authority);
+            }
+            const now = await leaseTransactionNow(tx, leaseNow);
+            const destroyed = await tx.sandboxOperation.create({
+              data: {
+                authorizingKeyId: recordedKeyIdOf(owner),
+                userId: owner.ownerId,
+                sandboxId: sandbox.id,
+                kind: "KILL_SANDBOX",
+                state: "SUCCEEDED",
+                generation: sandbox.generation + 1,
+                teardownPriorState: sandbox.state,
+                teardownIntent: "OWNER_DESTROY",
+                idempotencyKey: input.idempotencyKey,
+                requestBodyHash: bodyHash(),
+                digestContext: operationDigestContext(tx),
+                ...requestDigestMetadata("KILL_SANDBOX"),
+                completedAt: now,
+                result: { state: "deleted" },
+              },
+              select: { id: true },
+            });
+            return finishOffloadedDestroy(tx, owner, sandbox, destroyed.id, now);
+          }
+          await requireTransactionalAuthority(tx, owner, authority);
+          if (
+            !KILLABLE_SANDBOX_STATES.has(sandbox.state) &&
+            !(await hasSupersedableTeardown(tx, sandbox, owner.ownerId, undefined, true))
+          ) {
+            throw sandboxStateConflict();
+          }
+          if (!canTransitionSandboxState(sandbox.state, "STOPPING")) {
+            throw invalidSandboxTransition(sandbox.state, "STOPPING");
+          }
+
+          const teardownPriorState = await resolveTeardownPriorState(tx, sandbox);
+          // M8: a stopped disk that still holds a recoverable login value is
+          // destroyed only with an explicit `credentialCapture: "skip"`.
+          if (
+            await killNeedsRecovery(tx, {
+              sandboxId: sandbox.id,
+              state: teardownPriorState,
+              skip: input.credentialCapture === "skip",
+            })
+          )
+            throw credentialError("credential.recovery_required");
+
+          const template = await pinnedLaunchSource(tx, sandbox.id, owner.ownerId, false);
+
+          const boundGeneration = await casExistingSandboxState(tx, sandbox, "STOPPING", {
+            advanceGeneration: true,
           });
-          return redactSandbox(await ownedSandbox(input.id, owner.ownerId, tx), owner.ownerId);
-        }
-        // §8.3c: destroy of an OFFLOADED sandbox whose restore waits ends the
-        // wait CANCELLED and its operation `cancelled`, in this transaction.
-        await cancelRestoreWaitIfWaiting(tx, owner.ownerId, { sandboxId: input.id });
-        // Every read here shares the transaction's connection; a pooled read
-        // would self-deadlock a single-connection pool while this tx holds it.
-        const located = await ownedSandbox(input.id, owner.ownerId, tx);
-        await lockHostForSandboxOperation(tx, located.sandboxHostId, owner.ownerId, input.id);
-        const sandbox = await ownedSandbox(input.id, owner.ownerId, tx);
-        // Destroy is idempotent: an already-DELETED sandbox (for example one
-        // whose create a node daemon restart interrupted) completes at once,
-        // with nothing sent to any host.
-        if (sandbox.state === "DELETED") {
-          await recordWaitingTeardown(tx, owner, sandbox.id, input.idempotencyKey, bodyHash, {
-            kind: "KILL_SANDBOX",
-            generation: sandbox.generation,
-          });
-          return redactSandbox(sandbox, owner.ownerId);
-        }
-        // Destroy of an OFFLOADED sandbox is
-        // server-completed (nothing runs on any host). It ends the stored
-        // offload through the choke point and goes straight to DELETED.
-        // Before killNeedsRecovery: an offloaded disk holds no recoverable
-        // login residue (`loginStateSettled` gated its offload).
-        if (sandbox.state === OFFLOADED_STATE) {
-          await tx.$queryRaw`SELECT id FROM sandbox_instance WHERE id = ${sandbox.id} AND "userId" = ${owner.ownerId} FOR NO KEY UPDATE`;
-          const now = await leaseTransactionNow(tx, leaseNow);
-          const destroyed = await tx.sandboxOperation.create({
+
+          const operation = await tx.sandboxOperation.create({
             data: {
               authorizingKeyId: recordedKeyIdOf(owner),
               userId: owner.ownerId,
               sandboxId: sandbox.id,
               kind: "KILL_SANDBOX",
-              state: "SUCCEEDED",
-              generation: sandbox.generation + 1,
-              teardownPriorState: sandbox.state,
-              teardownIntent: "OWNER_DESTROY",
+              state: "QUEUED",
+              generation: boundGeneration,
+              teardownPriorState,
+              // S2: an owner destroy of a sandbox with an offloaded disk is
+              // recorded as such, so its exit ends DELETED, never OFFLOADED.
+              ...(sandbox.diskOffloadId ? { teardownIntent: "OWNER_DESTROY" as const } : {}),
               idempotencyKey: input.idempotencyKey,
               requestBodyHash: bodyHash(),
               digestContext: operationDigestContext(tx),
               ...requestDigestMetadata("KILL_SANDBOX"),
-              completedAt: now,
-              result: { state: "deleted" },
             },
-            select: { id: true },
           });
-          return finishOffloadedDestroy(tx, owner, sandbox, destroyed.id, now);
-        }
-        if (
-          !KILLABLE_SANDBOX_STATES.has(sandbox.state) &&
-          !(await hasSupersedableTeardown(tx, sandbox, owner.ownerId, undefined, true))
-        ) {
-          throw sandboxStateConflict();
-        }
-        if (!canTransitionSandboxState(sandbox.state, "STOPPING")) {
-          throw invalidSandboxTransition(sandbox.state, "STOPPING");
-        }
 
-        // M8: a stopped disk that still holds a recoverable login value is
-        // destroyed only with an explicit `credentialCapture: "skip"`.
-        if (
-          await killNeedsRecovery(tx, {
+          await retireSupersededOperations(tx, owner.ownerId, sandbox.id, boundGeneration);
+          // "Destroy during upload": the kill preempts the
+          // daemon's upload; a live, not-yet-STORED offload ends SUPERSEDED
+          // (session aborted, keys shredded; the disk sweeper reclaims objects).
+          await supersedeLiveOffload(tx, sandbox.id);
+          await settleCredentialTeardown(tx, {
             sandboxId: sandbox.id,
-            state: sandbox.state,
+            priorState: teardownPriorState,
+            generation: boundGeneration,
+            teardownOperationId: operation.id,
             skip: input.credentialCapture === "skip",
-          })
-        )
-          throw credentialError("credential.recovery_required");
+          });
 
-        const template = await pinnedLaunchSource(tx, sandbox.id, owner.ownerId, false);
-        const teardownPriorState = await resolveTeardownPriorState(tx, sandbox);
-
-        const boundGeneration = await casExistingSandboxState(tx, sandbox, "STOPPING", {
-          advanceGeneration: true,
-        });
-
-        const operation = await tx.sandboxOperation.create({
-          data: {
-            authorizingKeyId: recordedKeyIdOf(owner),
+          await createSandboxOutboxEvent(tx, {
+            authorizingPrincipal: attributionOf(owner, true),
             userId: owner.ownerId,
-            sandboxId: sandbox.id,
-            kind: "KILL_SANDBOX",
-            state: "QUEUED",
-            generation: boundGeneration,
-            teardownPriorState,
-            // S2: an owner destroy of a sandbox with an offloaded disk is
-            // recorded as such, so its exit ends DELETED, never OFFLOADED.
-            ...(sandbox.diskOffloadId ? { teardownIntent: "OWNER_DESTROY" as const } : {}),
-            idempotencyKey: input.idempotencyKey,
-            requestBodyHash: bodyHash(),
-            digestContext: operationDigestContext(tx),
-            ...requestDigestMetadata("KILL_SANDBOX"),
-          },
-        });
+            aggregateId: sandbox.id,
+            eventType: "sandbox.kill_requested",
+            payload: {
+              sandboxId: sandbox.id,
+              sandboxHostId: sandbox.sandboxHostId,
+              generation: boundGeneration,
+              dispatchAttempt: 0,
+              ...(template
+                ? templateDispatchPayload(template)
+                : { templateDigest: "", incusFingerprint: "" }),
+              incusName: defaultIncusInstanceName(sandbox.id),
+              operationId: operation.id,
+              idempotencyKey: input.idempotencyKey,
+              kind: OPERATION_DISPATCH_KIND.KILL_SANDBOX,
+              ...(input.credentialCapture === "skip" ? { credentialCapture: "skip" } : {}),
+            },
+          });
 
-        await retireSupersededOperations(tx, owner.ownerId, sandbox.id, boundGeneration);
-        // "Destroy during upload": the kill preempts the
-        // daemon's upload; a live, not-yet-STORED offload ends SUPERSEDED
-        // (session aborted, keys shredded; the disk sweeper reclaims objects).
-        await supersedeLiveOffload(tx, sandbox.id);
-        await settleCredentialTeardown(tx, {
-          sandboxId: sandbox.id,
-          priorState: teardownPriorState,
-          generation: boundGeneration,
-          teardownOperationId: operation.id,
-          skip: input.credentialCapture === "skip",
-        });
-
-        await createSandboxOutboxEvent(tx, {
-          authorizingPrincipal: attributionOf(owner),
-          userId: owner.ownerId,
-          aggregateId: sandbox.id,
-          eventType: "sandbox.kill_requested",
-          payload: {
-            sandboxId: sandbox.id,
-            sandboxHostId: sandbox.sandboxHostId,
-            generation: boundGeneration,
-            dispatchAttempt: 0,
-            ...(template
-              ? templateDispatchPayload(template)
-              : { templateDigest: "", incusFingerprint: "" }),
-            incusName: defaultIncusInstanceName(sandbox.id),
-            operationId: operation.id,
-            idempotencyKey: input.idempotencyKey,
-            kind: OPERATION_DISPATCH_KIND.KILL_SANDBOX,
-            ...(input.credentialCapture === "skip" ? { credentialCapture: "skip" } : {}),
-          },
-        });
-
-        return redactSandbox(
-          { ...sandbox, state: "STOPPING" as const, generation: boundGeneration },
-          owner.ownerId,
-        );
-      },
-      async (tx, prior) =>
-        redactSandbox(await ownedSandbox(prior.sandboxId, owner.ownerId, tx), owner.ownerId),
-    );
+          return redactSandbox(
+            { ...sandbox, state: "STOPPING" as const, generation: boundGeneration },
+            owner.ownerId,
+          );
+        },
+        async (tx, prior) =>
+          redactSandbox(await ownedSandbox(prior.sandboxId, owner.ownerId, tx), owner.ownerId),
+      );
+    return retryPlacement(accept);
   },
 );
 
@@ -2193,9 +2279,8 @@ export const setSandboxTimeout = serviceProcedure(
  * no idempotency key, outbox row or webhook (the webhook trigger fires on
  * state only). The shared gate (`sandboxes.update`) has already applied the
  * scope, the key's resource grants, the managed-purpose policy and the build
- * refusal, and runs again inside the transaction. Lock order: owner (FOR
- * SHARE) → SDK key (FOR SHARE, revalidated) → placement(31) → sandbox, the
- * same lock every create picks or checks its name under.
+ * refusal, and runs again after the transaction's placement and row locks.
+ * The placement advisory serializes name selection with create.
  */
 export const updateSandbox = serviceProcedure(
   {
@@ -2210,47 +2295,47 @@ export const updateSandbox = serviceProcedure(
     if (input.metadata !== undefined && !metadataSchema.safeParse(input.metadata).success)
       throw new ORPCError("BAD_REQUEST", { data: { code: "sandbox.metadata_invalid" } });
     try {
-      return await prisma.$transaction(async (tx) => {
-        await lockOwnerForAdmission(tx, owner.ownerId);
-        // Reauthorize in the transaction (as operationTransaction's work
-        // does): an SDK key is locked FOR SHARE and revalidated here, before
-        // lock 31, so a revocation either waits for this rename or refuses it.
-        await authorizeServiceAction(owner, "sandboxes.update", { sandboxId: input.id }, tx);
-        await lockOwnerPlacement(tx, owner.ownerId);
-        const [row] = await tx.$queryRaw<{ id: string }[]>`
+      const write = () =>
+        prisma.$transaction(async (tx) => {
+          await lockServiceWritePolicy(owner, tx, true);
+          await lockOwnerForAdmission(tx, owner.ownerId);
+          const keyId = await lockServiceCredentialRow(tx, owner);
+          await lockOwnerPlacement(tx, owner.ownerId);
+          const custody =
+            keyId !== null ? await readSandboxCustody(tx, owner.ownerId, input.id) : null;
+          if (custody?.poolId) await lockPoolGraphShared(tx, [custody.poolId]);
+          if (custody?.hostId)
+            await tx.$queryRaw`SELECT id FROM sandbox_host WHERE id = ${custody.hostId} FOR SHARE`;
+          const [row] = await tx.$queryRaw<{ id: string }[]>`
           SELECT id FROM sandbox_instance
           WHERE id = ${input.id} AND "userId" = ${owner.ownerId} AND state <> 'DELETED'::"SandboxState"
           FOR NO KEY UPDATE`;
-        if (!row) throw new ORPCError("NOT_FOUND", { message: NOT_FOUND });
-        // Check the locked custody against the credential sampled above.
-        const key = callingKeyOf(owner);
-        if (key) {
-          const custody = await readSandboxCustody(tx, owner.ownerId, row.id);
-          if (!custody || !currentCustodyAllowed(key, custody))
-            throw new ORPCError("FORBIDDEN", { message: "Sandbox resource grants are required." });
-        }
-        if (input.name !== undefined)
-          await assertSandboxNameFree(tx, owner.ownerId, input.name, row.id);
-        if (key) {
-          const now = new Date();
-          if (
-            (key.expiresAt && key.expiresAt <= now) ||
-            (key.twoFactorGraceEndsAt && key.twoFactorGraceEndsAt <= now)
-          )
-            throw new ORPCError("FORBIDDEN", { message: "Credential is inactive." });
-        }
-        const sandbox = await tx.sandbox.update({
-          where: { id: row.id, userId: owner.ownerId },
-          data: {
-            ...(input.name !== undefined ? { name: input.name } : {}),
-            ...(input.offload !== undefined ? offloadPolicyColumns(input.offload) : {}),
-            // Replace the whole map under the sandbox lock; omission preserves it.
-            ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
-          },
-          select: sandboxReadSelect,
+          if (!row) throw new ORPCError("NOT_FOUND", { message: NOT_FOUND });
+          if (custody) {
+            const locked = await readSandboxCustody(tx, owner.ownerId, row.id);
+            if (locked?.hostId !== custody.hostId || locked?.poolId !== custody.poolId)
+              throw new PlacementChanged();
+          }
+          if (input.name !== undefined)
+            await assertSandboxNameFree(tx, owner.ownerId, input.name, row.id);
+          await requireTransactionalAuthority(tx, owner, {
+            action: "sandboxes.update",
+            target: { sandboxId: row.id },
+            session: "protected",
+          });
+          const sandbox = await tx.sandbox.update({
+            where: { id: row.id, userId: owner.ownerId },
+            data: {
+              ...(input.name !== undefined ? { name: input.name } : {}),
+              ...(input.offload !== undefined ? offloadPolicyColumns(input.offload) : {}),
+              // Replace the whole map under the sandbox lock; omission preserves it.
+              ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+            },
+            select: sandboxReadSelect,
+          });
+          return redactSandbox(sandbox, owner.ownerId);
         });
-        return redactSandbox(sandbox, owner.ownerId);
-      });
+      return await retryPlacement(write);
     } catch (error) {
       if (isSandboxNameViolation(error)) throw sandboxNameTaken();
       throw error;

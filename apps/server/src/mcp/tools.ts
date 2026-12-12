@@ -34,6 +34,7 @@ export async function callMcpTool(
   options: {
     signal?: AbortSignal;
     dispatch?: typeof dispatchMcpTool;
+    onCommittedPoolDelete?: (poolId: string) => void;
     createQuota?: (key: string) => Promise<void>;
     hostCommandQuota?: (key: string) => Promise<void>;
     setupQuota?: (key: string) => Promise<void>;
@@ -102,6 +103,9 @@ export async function callMcpTool(
         parsed.data,
         options.signal,
         receipt,
+        ...(tool.name === "pool_delete" && options.onCommittedPoolDelete
+          ? ([options.onCommittedPoolDelete] as const)
+          : []),
       );
     const dispatched = isSetupReplayTool(tool.name)
       ? await withSetupReplay(
@@ -200,6 +204,7 @@ export function registerMcpTools(
   server: McpServer,
   principal: ServicePrincipal,
   signal?: AbortSignal,
+  onCommittedPoolDelete?: (poolId: string) => void,
 ) {
   for (const tool of visibleMcpTools(principal.scopes)) {
     server.registerTool<StandardSchemaWithJSON, StandardSchemaWithJSON>(
@@ -231,7 +236,7 @@ export function registerMcpTools(
           idempotentHint: !tool.mutating,
         },
       },
-      async (input) => callMcpTool(principal, tool.name, input, { signal }),
+      async (input) => callMcpTool(principal, tool.name, input, { signal, onCommittedPoolDelete }),
     );
   }
 }

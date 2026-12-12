@@ -84,17 +84,20 @@ export const sandboxesRouter = {
   connectProcess: liveOwnerSessionProcedure
     .input(connectProcessInput)
     .handler(({ input, context }) =>
-      connectProcess(sessionPrincipal(context.session.user.id), input),
+      connectProcess(sessionPrincipal(context.session.user.id, context.session.session.id), input),
     ),
   killProcess: liveOwnerSessionProcedure
     .input(killProcessInput)
     .handler(({ input, context }) =>
-      cancelAction(sessionPrincipal(context.session.user.id), input),
+      cancelAction(sessionPrincipal(context.session.user.id, context.session.session.id), input),
     ),
   sendProcessStdin: liveOwnerSessionProcedure
     .input(sendProcessStdinInput)
     .handler(({ input, context }) =>
-      writeStdinAction(sessionPrincipal(context.session.user.id), input),
+      writeStdinAction(
+        sessionPrincipal(context.session.user.id, context.session.session.id),
+        input,
+      ),
     ),
   getLimits: protectedProcedure.handler(({ context }) =>
     getSandboxLimits(sessionPrincipal(context.session.user.id), undefined),
@@ -168,7 +171,10 @@ export const sandboxesRouter = {
     }),
 
   killSandbox: protectedProcedure.input(killSandboxInput).handler(async ({ input, context }) => {
-    return killSandbox(sessionPrincipal(context.session.user.id), input);
+    return killSandbox(
+      sessionPrincipal(context.session.user.id, context.session.session.id),
+      input,
+    );
   }),
 
   runCommand: liveOwnerSessionProcedure
@@ -196,7 +202,10 @@ export const sandboxesRouter = {
       captureSandbox(sessionPrincipal(context.session.user.id), input),
     ),
   stopSandbox: protectedProcedure.input(stopSandboxInput).handler(async ({ input, context }) => {
-    return stopSandbox(sessionPrincipal(context.session.user.id), input);
+    return stopSandbox(
+      sessionPrincipal(context.session.user.id, context.session.session.id),
+      input,
+    );
   }),
 
   listDir: liveOwnerSessionProcedure.input(listDirInput).handler(async ({ input, context }) => {
@@ -246,13 +255,19 @@ export const sandboxesRouter = {
   signalProcess: liveOwnerSessionProcedure
     .input(signalProcessInput)
     .handler(async ({ input, context }) => {
-      return signalProcess(sessionPrincipal(context.session.user.id), input);
+      return signalProcess(
+        sessionPrincipal(context.session.user.id, context.session.session.id),
+        input,
+      );
     }),
 
   writeStdin: liveOwnerSessionProcedure
     .input(writeStdinInput)
     .handler(async ({ input, context }) => {
-      return writeStdin(sessionPrincipal(context.session.user.id), input);
+      return writeStdin(
+        sessionPrincipal(context.session.user.id, context.session.session.id),
+        input,
+      );
     }),
 
   setSandboxTimeout: protectedProcedure
@@ -265,7 +280,10 @@ export const sandboxesRouter = {
   updateSandbox: protectedProcedure
     .input(updateSandboxInput)
     .handler(async ({ input, context }) => {
-      return updateSandbox(sessionPrincipal(context.session.user.id), input);
+      return updateSandbox(
+        sessionPrincipal(context.session.user.id, context.session.session.id),
+        input,
+      );
     }),
 
   /** re-queue a pending restore cleanup. Session only. */
@@ -282,6 +300,9 @@ export const sandboxesRouter = {
   cancelOperation: liveOwnerSessionProcedure
     .input(operationIdInput)
     .handler(async ({ input, context }) => {
-      return cancelOperation(sessionPrincipal(context.session.user.id), input);
+      return cancelOperation(
+        sessionPrincipal(context.session.user.id, context.session.session.id),
+        input,
+      );
     }),
 };

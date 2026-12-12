@@ -233,7 +233,7 @@ it("3E exact readiness and stop evidence update only the current boot's timing",
     "../../../../packages/api/src/sandbox/services/sandboxes"
   );
   const receipt = await stopSandbox(
-    { kind: "session", ownerId: f.userId },
+    await seedMintSession(db.inspect, { kind: "session" as const, ownerId: f.userId }),
     { id: f.sandbox.id, idempotencyKey: randomUUID() },
   );
   const stopping = await db.inspect.sandboxOperation.update({
@@ -545,7 +545,7 @@ it.each(["readiness", "unknown"] as const)(
 
 it("retired revisions block fresh creates while existing instance operations keep their pinned disk identity", async () => {
   const f = await fixture();
-  const owner = { kind: "session" as const, ownerId: f.userId };
+  const owner = await seedMintSession(db.inspect, { kind: "session" as const, ownerId: f.userId });
   const event = await db.inspect.outboxEvent.findFirstOrThrow({
     where: { aggregateId: f.sandbox.id },
   });

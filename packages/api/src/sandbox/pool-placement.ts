@@ -39,6 +39,7 @@ import {
   hostNotFound,
   leaseExceedsPolicy,
   memberQuota,
+  PlacementChanged,
   poolFull,
   poolNoCompatibleHost,
   poolUnavailable,
@@ -91,8 +92,6 @@ import { assertDiskFitsImage } from "./vm-size-input";
 
 export { type CapacityBlocker, isEgressGuardRefusal, waitableBlocker } from "./errors";
 
-export class PlacementChanged extends Error {}
-
 /** Only selected-host admission failures trigger pool reselection. Other
  * errors (authorization, revision ownership, DB faults) retain their meaning. */
 export async function poolHostRecheck<T>(
@@ -121,20 +120,6 @@ export async function poolHostRecheck<T>(
       throw new PlacementChanged();
     throw error;
   }
-}
-
-/** Each retry starts AFTER rollback, so no H survives into another selection. */
-export async function retryPlacement<T>(work: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      return await work();
-    } catch (error) {
-      if (!(error instanceof PlacementChanged)) throw error;
-    }
-  }
-  throw new ORPCError("SERVICE_UNAVAILABLE", {
-    message: "Placement changed. Retry the same request.",
-  });
 }
 
 type Revision = Pick<

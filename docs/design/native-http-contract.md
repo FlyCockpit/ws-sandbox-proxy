@@ -352,12 +352,18 @@ Outcomes stay distinct:
   `failed`, `cancelled` or `unknown`. `unknown` (`UNKNOWN_OUTCOME`) means the
   effect may or may not have happened; it is not failure. Do not retry under a
   new idempotency key, except for teardown recovery: on a STOPPING sandbox with
-  a current-generation UNKNOWN kill or stop, a new-key kill/DELETE is accepted
-  (202). A new-key stop may retry an UNKNOWN stop, but cannot supersede an
-  UNKNOWN kill. An in-flight kill still returns 409; kill may supersede an
-  in-flight stop. Same-key replay returns the original receipt. The daemon automatically retries unresolved
-  teardown, including after reconnect and on heartbeat. UNKNOWN retains its
-  capacity reservation until positive stop/deletion proof.
+  a current-generation UNKNOWN teardown or a first teardown refused before
+  send with `FAILED/credential_inactive`, an authorized kill/DELETE with a new
+  idempotency key is accepted (202), subject to the usual stopped-disk rule
+  (recoverable login residue still needs `credentialCapture: "skip"`). An
+  authorized stop with a new idempotency key may supersede an eligible stop.
+  Kill retains priority, including over an in-flight stop. Same-key replay
+  returns the original receipt. The daemon automatically retries unresolved
+  teardown after reconnect and on heartbeat. Losing required authority stops
+  pending stop, destroy, and cancel sends. The server may refuse adoption on
+  reconnect if authority has since lapsed. The daemon can still finish a
+  teardown it received while authorized. Capacity remains reserved until
+  positive stop/deletion proof.
 - A sandbox that was deleted is still readable with `state: "DELETED"` (gone).
   `HOST_LOST` / `UNREACHABLE` mean unavailable. 404 means the caller cannot see a
   sandbox with that ID at all. `GET /v1/sandboxes/{id}` reports recorded state;
@@ -444,7 +450,8 @@ request is sent, so a concurrent duplicate waits for the first attempt (up to
 or a definitive `host.file_error` from the node other than `io_error`, releases
 the key and the same request may run again. A timeout, node disconnect or
 `io_error` after sending keeps the key as 409 `host.file_outcome_unknown`: the
-change may have been applied, so read the file and retry under a new key.
+change may have been applied, so read the file and retry under a new idempotency
+key.
 Replays skip the write budget and the audit event. Receipts expire 7 days after
 creation and are deleted by the host access retention sweep; an expired key may
 be reused.
@@ -2399,8 +2406,10 @@ Action receipts persist uncertainty before host IO; a crash cannot cause a
 retry to repeat uncertain work. A failed action may therefore be represented
 by a pollable FAILED receipt, while admission/validation failures return 4xx.
 Stdin acceptance does not assert that the guest consumed the bytes. Its target
-operation supplies final command status; cancellation follows that target's
-confirmed result. Non-dispatch receipts cascade with account deletion.
+operation supplies final command status. An authorized cancel with a new
+idempotency key can enqueue another control for a `CANCEL_REQUESTED` operation
+if that attempt has no pending cancel control. Cancellation follows the
+target's confirmed result. Non-dispatch receipts cascade with account deletion.
 
 ## Host drain admission
 
@@ -2412,8 +2421,8 @@ Creates, cold reconnects of STOPPED guests and template registration refuse with
 409 `sandbox.host_draining` under the host admission lock. Existing guest work
 and warm reconnects continue. Template registration retains a FAILED receipt
 carrying that code; the same idempotency key replays the refusal even after
-undrain. A new request after undrain needs a new key. Accepted receipt replays
-remain available while draining.
+undrain. A new request after undrain needs a new idempotency key. Accepted
+receipt replays remain available while draining.
 
 ## Command output
 

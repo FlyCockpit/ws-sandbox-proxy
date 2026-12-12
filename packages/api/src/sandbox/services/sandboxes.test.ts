@@ -908,10 +908,17 @@ it("lease rearm refuses a zero-row write before creating an accepted intent or o
 });
 
 describe("updateSandbox", () => {
-  const owner = { kind: "session" as const, ownerId: "user-a" };
+  const owner = { kind: "session" as const, ownerId: "user-a", sessionId: "auth-session" };
   const live = { ...sandbox, state: "READY", name: "quiet-otter" };
   beforeEach(() => {
-    db.$queryRaw.mockResolvedValue([{ id: live.id, purpose: "WORKLOAD", buildId: null }] as never);
+    db.$queryRaw.mockResolvedValue([
+      { id: live.id, purpose: "WORKLOAD", buildId: null, now: new Date() },
+    ] as never);
+    db.user.findUnique.mockResolvedValue({
+      twoFactorEnabled: true,
+      deletionRequestedAt: null,
+    } as never);
+    db.session.findUnique.mockResolvedValue({ id: owner.sessionId } as never);
     db.sandbox.findMany.mockResolvedValue([]);
     db.sandbox.update.mockImplementation((async ({ data, select }: Query & { data: object }) =>
       project({ ...live, ...data }, select)) as never);

@@ -64,7 +64,7 @@ const {
   seedStoppedOnHost,
   seedStoredOffload,
 } = await import("../testing/offload-fixtures");
-const { seedSandboxInstance } = await import("../testing/resource-fixtures");
+const { seedMintSession, seedSandboxInstance } = await import("../testing/resource-fixtures");
 const { poolFixture } = await import("../testing/pool-fixtures");
 const { detachToOffloaded } = await import("./detach");
 const { evictSuggestions } = await import("./evict");
@@ -145,7 +145,7 @@ async function world(input: { stored?: boolean; hostOwner?: string } = {}) {
   };
   return {
     owner,
-    principal: sessionPrincipal(owner),
+    principal: await seedMintSession(db.inspect, sessionPrincipal(owner)),
     host,
     revision,
     sandbox,

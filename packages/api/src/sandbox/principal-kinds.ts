@@ -72,12 +72,16 @@ function closedViewer(ownerId: string): PlacementViewer {
 }
 
 /** The immutable accept attribution recorded with new work. */
-export function attributionOf(p: Principal): AuthorizingPrincipal {
+export function attributionOf(p: Principal, cleanup = false): AuthorizingPrincipal {
   switch (p.kind) {
     case "session":
       return { kind: "session" };
     case "sdkKey":
-      return { kind: "sdkKey", keyId: p.keyId };
+      return {
+        kind: "sdkKey",
+        keyId: p.keyId,
+        ...(cleanup && p.mcpGrantId !== undefined ? { mcpGrantId: p.mcpGrantId } : {}),
+      };
     case "build":
       return { kind: "build", buildId: p.buildId, keyId: p.keyId };
     default:

@@ -64,7 +64,7 @@ vi.mock("./session-manager.js", () => ({
   },
 }));
 const db = vi.mocked(prisma, true);
-const owner = { kind: "session" as const, ownerId: "user-1" };
+const owner = { kind: "session" as const, ownerId: "user-1", sessionId: "auth-session" };
 const clock = () => new Date();
 const tick = (ms: number) => vi.setSystemTime(Date.now() + ms);
 const deadline = (ms = 1000) => new Date(Date.now() + ms);

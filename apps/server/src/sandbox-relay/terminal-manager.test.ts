@@ -12,6 +12,7 @@ import {
   prismaPromise,
   relayStore,
   runningCensusFrames,
+  seedCleanupClaim,
 } from "./fenced-prisma-harness.js";
 import {
   encodeTerminalDataFrame,
@@ -1535,6 +1536,7 @@ describe("terminal lane on the relay session manager", () => {
       1,
       store.hosts.get("host-1")!.connectionEpoch,
       { kind: "session" },
+      seedCleanupClaim(store, "op-1", "operation.cancel"),
     );
     release();
     await manager.drain(socket);

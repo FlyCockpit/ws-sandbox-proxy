@@ -2709,7 +2709,8 @@ export async function adoptOperation(
     requireRelayFence(sandbox != null);
     if (launch) requireRelayFence(!isLeaseDeadlinePassed(sandbox.leaseExpiresAt, now));
     if (input.phase === "intent") {
-      // Nothing issued yet: a cancellation requested meanwhile wins.
+      // A cancellation requested meanwhile wins. A carried teardown was
+      // already delivered, so this gate decides only whether to rebind it.
       requireRelayFence(op.state !== "CANCEL_REQUESTED");
       const verdict = await intentReclaimGates(tx, {
         ownerId: input.sandboxOwnerId,
@@ -3026,7 +3027,7 @@ export async function listUnacknowledgedDispatches(
 /**
  * The host proved it never received this exact attempt (it attached that
  * epoch in this process and its journal has no record of the operation).
- * Under the dispatch lock order (K → H → S → O → outbox), the attempt is
+ * Under User → K → H → S → O → outbox, the attempt is
  * treated as never dispatched: a cancel requested meanwhile settles it
  * CANCELLED; otherwise it is dispatched again on this epoch (back to QUEUED,
  * claimed as attempt + 1 after reconciliation), or, for non-lifecycle work
@@ -3056,6 +3057,7 @@ export async function settleUndeliveredDispatch(
       select: { kind: true, authorizingKeyId: true, launchMode: true, restoreOffloadId: true },
     });
     requireRelayFence(located != null && relayDispatchKind(located.kind) === input.kind);
+    await lockOwnerForAdmission(tx, input.sandboxOwnerId, { allowDeletionRequested: true });
     if (located.authorizingKeyId)
       await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${located.authorizingKeyId} FOR SHARE`;
     await lockHostByEpoch(tx, sender.hostId, sender.connectionEpoch, sender.userId);
@@ -3096,6 +3098,7 @@ export async function settleUndeliveredDispatch(
     });
     requireRelayFence(
       op != null &&
+        op.authorizingKeyId === located.authorizingKeyId &&
         (op.state === "DISPATCHED" || op.state === "CANCEL_REQUESTED") &&
         op.errorCode !== "superseded" &&
         op.acceptedAttempt !== input.attempt &&

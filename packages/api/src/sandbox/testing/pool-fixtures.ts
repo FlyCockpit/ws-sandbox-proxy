@@ -94,14 +94,20 @@ export async function poolKey(
   return { ...key, principal };
 }
 
-export async function allOwnedPoolKey(f: Awaited<ReturnType<typeof poolFixture>>) {
+export async function allOwnedPoolKey(
+  f: Awaited<ReturnType<typeof poolFixture>>,
+  pools?: string[],
+) {
   const key = await createSdkKey(f.owner, {
     name: "all-owned-pool-key",
     resourceMode: "ALL_OWNED",
     hostIds: [],
     templateRevisionIds: [],
-    poolIds: [],
-    scopes: [...API_KEY_SCOPES],
+    poolMode: pools ? "SELECTED" : "ALL_USABLE",
+    poolIds: pools ?? [],
+    scopes: pools
+      ? API_KEY_SCOPES.filter((scope) => scope !== "webhooks:write" && scope !== "pools:write")
+      : [...API_KEY_SCOPES],
   });
   const principal = await authenticateSdkKeySecret(key.secret);
   if (!principal) throw new Error("Fixture SDK key inactive");

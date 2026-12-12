@@ -10,6 +10,7 @@ import {
   seedAcceptedOperation,
   seedDispatchEvent,
   seedLaunchHost,
+  seedMintSession,
   seedSandboxInstance,
   seedTemplateRevision,
 } from "../../../../packages/api/src/sandbox/testing/resource-fixtures";
@@ -374,6 +375,39 @@ describe("successful adoption", () => {
       }),
     ).toEqual({ written: true });
     expect((await s.row()).state).toBe("SUCCEEDED");
+  });
+
+  it("a fresh owner cancel after adoption binds to the new epoch and leaves a refusal retired", async () => {
+    const s = await seed({ state: "CANCEL_REQUESTED" });
+    const refused = await s.control("operation.cancel", { dispatchRefusal: "credential_inactive" });
+    await db.inspect.outboxEvent.update({
+      where: { id: refused.id },
+      data: { processedAt: new Date() },
+    });
+    const history = await s.event(refused.id);
+    expect(await s.adopt()).toBe(true);
+    const owner = await seedMintSession(db.inspect, {
+      kind: "session" as const,
+      ownerId: s.userId,
+    });
+    const { cancelAction } = await import("@wssp/api/sandbox/process-controls");
+    expect(
+      await cancelAction(owner, { operationId: s.operation.id, idempotencyKey: randomUUID() }),
+    ).toMatchObject({ state: "CANCEL_REQUESTED" });
+    expect(await s.event(refused.id)).toEqual(history);
+    const fresh = await db.inspect.outboxEvent.findMany({
+      where: {
+        operationId: s.operation.id,
+        eventType: "sandbox.operation_cancel_requested",
+        processedAt: null,
+      },
+      take: 2,
+    });
+    expect(fresh).toEqual([
+      expect.objectContaining({
+        payload: expect.objectContaining({ dispatchAttempt: 1, connectionEpoch: NOW }),
+      }),
+    ]);
   });
 
   it("an unadopted operation is still marked UNKNOWN by reconciliation", async () => {
@@ -749,7 +783,7 @@ describe("controls and stdin", () => {
     vi.doMock("./session-manager.js", () => ({ sandboxRelaySessionManager: sessionManager }));
     const { processSandboxOutboxBatch } = await import("./outbox-processor.js");
     const cancelled = await seed({ state: "CANCEL_REQUESTED" });
-    await cancelled.control("operation.cancel");
+    const control = await cancelled.control("operation.cancel");
     const writing = await seed({ state: "RUNNING", nextStdinSequence: 1 });
     await writing.control("process.stdin", { stdinSequence: 0, stdinBase64: "YQ==" });
     await isolateOutbox(cancelled.sandbox.id, writing.sandbox.id);
@@ -773,6 +807,8 @@ describe("controls and stdin", () => {
       1,
       NOW,
       expect.anything(),
+      { id: control.id, token: expect.any(String) },
+      expect.any(Function),
     );
     expect(sessionManager.sendStdin).toHaveBeenCalledWith(
       writing.host.id,
@@ -862,6 +898,8 @@ describe("controls and stdin", () => {
           1,
           NOW,
           expect.anything(),
+          { id: control.id, token: expect.any(String) },
+          expect.any(Function),
         );
     },
   );

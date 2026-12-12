@@ -33,7 +33,7 @@ import { operationTransaction } from "./operation-transaction";
 import { probeSandboxReceipt } from "./sdk-mutations";
 import { createSandbox, killSandbox, reconnectSandbox } from "./services/sandboxes";
 import { offloadSandboxForTest } from "./testing/offload-fixtures";
-import { seedLaunchHost, seedTemplateRevision } from "./testing/resource-fixtures";
+import { seedLaunchHost, seedMintSession, seedTemplateRevision } from "./testing/resource-fixtures";
 
 const db = await pgTestDatabase();
 afterAll(() => db.close());
@@ -79,7 +79,10 @@ async function fixture() {
       egressEnforcement: true,
     },
   });
-  const owner: Principal = { kind: "session", ownerId: id };
+  const owner: Principal = await seedMintSession(db.inspect, {
+    kind: "session" as const,
+    ownerId: id,
+  });
   const input = { template: "base", sandboxHostId: host.id, idempotencyKey: randomUUID() };
   return { id, owner, host, revision, otherOwner, otherHost, input };
 }

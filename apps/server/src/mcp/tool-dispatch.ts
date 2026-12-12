@@ -186,6 +186,7 @@ export async function dispatchMcpTool(
   raw: unknown,
   signal?: AbortSignal,
   receipt?: SetupReceiptRequest,
+  onCommittedPoolDelete?: (poolId: string) => void,
 ): Promise<unknown> {
   if (signal?.aborted) throw new ORPCError("BAD_REQUEST");
   switch (name) {
@@ -472,7 +473,10 @@ export async function dispatchMcpTool(
     }
     case "pool_delete": {
       const { poolId } = parse(name, raw);
-      await deletePool(p, requestInput(poolIdInput, { id: poolId }), { receipt });
+      await deletePool(p, requestInput(poolIdInput, { id: poolId }), {
+        receipt,
+        ...(onCommittedPoolDelete ? { onCommittedPoolDelete } : {}),
+      });
       return { poolId };
     }
     case "pool_host_add": {

@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { maskBit } from "@wssp/api/sandbox/command-output";
+import type { AuthorizingPrincipal } from "@wssp/api/sandbox/contracts";
 import { sessionPrincipal } from "@wssp/api/sandbox/contracts";
 import { hashRevisionDefaultsBody, requestDigestMetadata } from "@wssp/api/sandbox/idempotency";
 import { attributionOf } from "@wssp/api/sandbox/principal-kinds";
@@ -1119,7 +1120,10 @@ export function installFenceTransaction(
             await lock("sandboxes", String(values[0]));
             return store.sandboxes.has(String(values[0])) ? [{ id: values[0] }] : [];
           }
-          if (sql.includes("FROM sandbox_mutation_operation WHERE") && sql.includes("FOR UPDATE")) {
+          if (
+            sql.includes("FROM sandbox_mutation_operation WHERE") &&
+            (sql.includes("FOR UPDATE") || sql.includes("FOR SHARE"))
+          ) {
             await lock("operations", String(values[0]));
             return store.operations.has(String(values[0])) ? [{ id: values[0] }] : [];
           }
@@ -1140,6 +1144,8 @@ export function installFenceTransaction(
             return operation ? [operation] : [];
           }
           if (sql.includes("SELECT payload FROM sandbox_dispatch_outbox WHERE id =")) {
+            const cleanup = sql.includes("AND \"aggregateType\" = 'sandbox'");
+            if (cleanup) await lock("outbox", String(values[0]));
             const event = await model("outbox").findFirst({
               where: {
                 id: values[0],
@@ -1149,6 +1155,9 @@ export function installFenceTransaction(
                 sentConnectionEpoch: values[5],
                 processedAt: null,
                 sentAt: null,
+                ...(cleanup
+                  ? { operationId: values[3], aggregateType: "sandbox", eventType: values[6] }
+                  : {}),
               },
             });
             return event ? [event] : [];
@@ -1214,6 +1223,10 @@ export function installFenceTransaction(
           }),
         },
         appSetting: { findMany: async () => [] },
+        session: {
+          findUnique: async ({ where }: { where: { id: string; userId: string } }) =>
+            where.id === "auth-session" && where.userId === "user-1" ? { id: where.id } : null,
+        },
         sandboxHost: model("hosts"),
         sandboxHostStoragePool: model("storagePools"),
         sandboxTemplate: model("templates"),
@@ -1394,6 +1407,45 @@ export function relayStore(kind = "RUN_COMMAND", state = "RUNNING") {
       },
     ],
   });
+}
+
+/** Seed the committed poller claim for a direct sender test. */
+export function seedCleanupClaim(
+  store: FenceStore,
+  operationId: string,
+  kind: "operation.cancel" | "sandbox.stop",
+  principal?: AuthorizingPrincipal,
+) {
+  const operation = store.operations.get(operationId)!;
+  const id = `cleanup:${operationId}`;
+  const token = `claim:${operationId}`;
+  if (kind === "operation.cancel")
+    Object.assign(operation, {
+      state: "CANCEL_REQUESTED",
+      acceptedAttempt: operation.dispatchAttempt,
+    });
+  store.outbox.set(id, {
+    id,
+    userId: operation.userId,
+    aggregateType: "sandbox",
+    aggregateId: operation.sandboxId,
+    eventType:
+      kind === "operation.cancel" ? "sandbox.operation_cancel_requested" : "sandbox.stop_requested",
+    processedAt: null,
+    sentAt: null,
+    claimToken: token,
+    sentConnectionEpoch: operation.dispatchedConnectionEpoch,
+    payload: {
+      kind,
+      operationId,
+      sandboxId: operation.sandboxId,
+      sandboxHostId: operation.dispatchedHostId,
+      generation: operation.generation,
+      dispatchAttempt: operation.dispatchAttempt,
+      ...(principal ? { authorizingPrincipal: principal } : {}),
+    },
+  });
+  return { id, token };
 }
 
 /** Prisma's delegate mock needs the branded promise used by its generated signature. */

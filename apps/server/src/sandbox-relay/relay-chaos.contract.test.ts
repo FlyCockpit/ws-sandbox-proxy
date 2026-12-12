@@ -913,7 +913,10 @@ cell("C9", async (c) => {
   proxy!.outage();
   proxy!.reset();
   await until(() => epoch() > before, "the disconnect revoked the old epoch");
-  await cancelOperation({ kind: "session" as const, ownerId: "user-1" }, { operationId: "op-1" });
+  await cancelOperation(
+    { kind: "session", ownerId: "user-1", sessionId: "auth-session" },
+    { operationId: "op-1" },
+  );
   expect(op("op-1").state).toBe("CANCEL_REQUESTED");
   const away = epoch();
   proxy!.restore();
