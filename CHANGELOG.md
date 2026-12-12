@@ -4,32 +4,58 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
-- Service API keys have separate request budgets for output reads. Operators can set `RATE_LIMIT_SDK_KEY_MAX_POINTS` and `SDK_LONG_POLL_OWNER_MAX`.
-- Replace or clear sandbox metadata through the native API and dashboard API.
-- Set `maxLiveSandboxes` and `requestsPerMinute` when minting an API key.
-- API keys with `pools:read`, `pools:write`, and all usable pools can create, update, and delete owned pools.
-- Upgrade `@wssp/sdk` together with the server. Older SDKs reject the new `pools.write` capability and `pools:write` scope.
-- Webhook billing facts include `sandbox.created` and size, revision, and metadata captured at the transition.
-- Upgrade the server and worker together. An older worker skips `sandbox.created` and renders sandbox events without transition snapshots.
+## 1.7.0 - 2026-12-12
 
-- Detached sandbox commands default to no command timer. Foreground commands keep their two-minute default, and explicit command timers accept safe integer milliseconds.
-- Command history is available through `wssp sandbox ps --all`, the SDK and MCP. Cancelling a finished command succeeds with its recorded state.
-- Command output stays available until sandbox destruction or eviction at the 64 MiB sandbox retention limit. Drain older relay writers and retention workers before applying the counter backfill.
-- Rolling the server back below this release and forward again leaves the per-sandbox output quota approximate (output written by the older server is not charged); it corrects as sandboxes are destroyed.
-- `wssp sandbox stop-command <OPERATION_ID>` stops a background command (TERM, then KILL); `exec --help` documents waiting, `--detach` and its follow-ups.
-- A confirmed command stop reports `CANCELLED` even when the command handles TERM and exits with its own status. Command output remains available under the sandbox's retention limit.
-- Until hosts run this release, a host daemon on 1.6.0 refuses a command timer above 30 minutes with a per-operation error; commands without a timer (the detached default) work.
-- A `command_start` or SDK `commands.start` reply lost during the upgrade and retried with the same idempotency key gets an idempotency conflict; start it again with a new key.
-- **Breaking (host relay):** Upgrade the server and host daemons together. An older daemon cannot register for workloads and receives instructions to update `wssp`.
-- Template builds size published revisions from the measured root where capture shrinking is available. `wssp template builds start` and `get` report the minimum and default disk sizes.
-- Settings shows a recovery-required badge on affected tool sign-in rows.
-- Initial tunnel server setup verifies the service credential before opening the admin write transaction.
-- Container releases retry SBOM and provenance attestation up to twice after a signing service failure.
-- Added regression coverage for releasing every unreferenced host copy when a template is archived or its revision is retired.
-- The relay reconnects a host to audit an unacknowledged dispatch. An operation retries only after the host proves the exact attempt was never delivered. `wssp sandbox operation` shows unconfirmed delivery.
-- The dashboard and CLI show relay reconciliation alongside recorded status. Sandbox detail and `wssp sandbox get` show the host-confirmed expiry and flag renewals still awaiting host confirmation.
-- The CLI retries HTTP 502 on same-key submissions and read polls. A failed accepted-operation wait prints its ID and an inspection command. See the [Host outage runbook](docs/guide/hosts.md#host-outage).
+### Upgrade notes
+
+- **Breaking (host relay): upgrade the server and every host daemon together.** A 1.7.0 server refuses workload registration from older daemons, including 1.6.x, and tells them to update `wssp` to 1.7.0 or newer. The server cannot send work to those hosts until you upgrade them by hand; the dashboard cannot update them. Plan one maintenance window.
+- **Upgrade the server first and let its migrations finish.** This release adds four migrations: the template build disk default, the command output restart-loss marker, API service keys with webhook sandbox facts, and per-sandbox command output retention. The output retention migration backfills a counter from every stored command output header in one transaction (60 s statement timeout). Drain older relay writers and retention workers before it runs, so stop the previous server instances first.
+- **Then upgrade every enrolled host (CLI and daemon).** On each host run your server’s `/install.sh` (`curl --proto '=https' --tlsv1.2 -fsSL --max-time 120 https://<your-server>/install.sh | sh`) as the daemon user. Then run `wssp host service install` or `systemctl --user reload wssp-host`, which lets running commands finish first (see "Upgrading a running host" in the host guide). Check with `wssp --version` and `wssp host status`. No guard reinstall is needed.
+- **Upgrade an external webhook worker (`WORKER_MODE=external`) together with the server.** An older worker skips `sandbox.created` and renders sandbox events without transition snapshots.
+- **Use `@wssp/sdk` from this release with a 1.7.0 server.** Older SDKs reject the new `pools.write` capability and `pools:write` scope.
+- Command output is now kept until the sandbox is destroyed. The 24-hour expiry is removed. The server targets 64 MiB of command output per sandbox and evicts the oldest finished output first. Output of running commands is not evicted, so a sandbox can briefly exceed the target. Reading evicted output returns 410 `OUTPUT_EXPIRED`.
+- Detached commands no longer have a 30-minute cap. They still end when the sandbox stops or its lease ends, on a host reload or update after the quiesce limit, and when the host stays offline longer than its `max_carry` (default 24 h).
+- **Breaking (rollback): a 1.6.x server does not start on a database migrated to 1.7.0.** Two of the new migrations add CHECK constraints, so the migration runner refuses the older image. To roll back, restore a backup taken before the upgrade. The runner takes one automatically only with `BACKUP_ENABLED=true`.
+- A `command_start` or SDK `commands.start` retried across the upgrade with the same idempotency key can get an idempotency conflict, because an omitted command timeout now normalizes differently. Check the first command before you start it again with a new key.
+
+### Security
+
+- An API key limited to selected pools could list, read and destroy the owner's other sandboxes (created by another key or the dashboard) in pools outside its selection. Now only the key that created a sandbox keeps access to its history and cleanup after losing custody. Other keys need current custody, including any host allowlist: a selected-pool key needs the sandbox's current pool in its selection, unless the sandbox is placed directly on an owned host.
+- A sandbox waiting for capacity now counts its admission pool for custody. A key limited to other pools can no longer act on it.
+
+### Added
+
+- `wssp sandbox stop-command <OPERATION_ID>` requests cancellation of a background command. A running command gets TERM, then KILL if needed. `exec --help` explains waiting, `--detach` and its follow-ups.
+- Command history: `GET /v1/sandboxes/{id}/commands`, SDK `commands.list(id, { all: true })`, MCP `process_list` with `all: true`, and `wssp sandbox ps --all`. Cancelling a finished command succeeds with its recorded state.
+- Declare preview ports at create with `wssp sandbox create --port <N>` (up to 8). Add ports to a running sandbox with `wssp sandbox ports set <id> --add <N>` or `PUT /v1/sandboxes/{id}/tunnel/ports`. A host that cannot do this returns `tunnel_live_ports_unsupported`; update its daemon and Incus CLI.
+- Replace or clear sandbox metadata with `PUT /v1/sandboxes/{id}` and the dashboard API.
+- Set `maxLiveSandboxes` and `requestsPerMinute` when minting an API key. A key with `requestsPerMinute` is a service key with its own budgets, including a separate budget for output reads. Operators can set `RATE_LIMIT_SDK_KEY_MAX_POINTS` and `SDK_LONG_POLL_OWNER_MAX`.
+- API keys with `pools:read`, `pools:write` and all usable pools can create, update and delete owned pools.
+- Webhooks: new `sandbox.created` event. New sandbox events carry the size, template revision and metadata at the transition; events recorded before the upgrade keep their old content. `sandbox.offloaded` fires on every entry into OFFLOADED. See "Computing usage" in the webhooks guide.
+- Template builds set the published disk minimum from the measured root where capture shrinking is available. `wssp template builds start` and `get` show the default disk size, and the minimum once the image is published.
 - Admin invitations use a one-time, seven-day link. Invitees verify their email and choose their password when accepting. Admins can resend or revoke pending invitations and copy a masked link if email delivery fails. **Rollback:** revoke pending links before restoring a version without this feature.
+- Settings shows a recovery-required badge on affected tool sign-in rows.
+
+### Changed
+
+- Detached commands default to no command timer. Foreground commands keep their two-minute default. Explicit command timers accept positive milliseconds up to 9007199254740991, and 0 means no timer where the host supports it.
+- A confirmed command stop reports `CANCELLED` even when the command handles TERM and exits with its own status. The command's exit code stays in the result.
+- The host daemon keeps up to 1 MiB of unacknowledged command output in memory and resumes from the server's committed cursor after a relay drop. A daemon restart reports the lost range as a gap, or as truncated output with `totalBytes: null` when the length is unknown.
+- When a host's heartbeat is missing for 60 s, its preview tunnels are suspended instead of deleted. The same hostname and still-valid links work again when the host reconnects to the same running sandbox.
+- The dashboard and CLI show relay reconciliation alongside recorded status. Sandbox detail and `wssp sandbox get` show the host-confirmed expiry and flag renewals still awaiting host confirmation.
+- The relay reconnects a host to audit an unacknowledged dispatch. An operation retries only after the host proves the exact attempt was never delivered. `wssp sandbox operation` shows unconfirmed delivery.
+- The CLI retries HTTP 502 on same-key submissions and read polls. A failed accepted-operation wait prints its ID and an inspection command. See the [Host outage runbook](docs/guide/hosts.md#host-outage).
+- Container releases retry SBOM and provenance attestation up to twice after a signing service failure.
+
+### Fixed
+
+- `wssp sandbox files read` and SDK downloads resume a broken download from the next byte of the same capture, up to twice, while its SHA-256 ETag matches. `wssp sandbox files write` retries unacknowledged chunks within the same upload.
+- The server retries an upload to a sandbox from byte zero when the host proves the earlier attempt never started writing and the upload is still available.
+- Preview tunnels work again on hosts where the 1.6.0 daemon hardening kept the tunnel client from starting.
+- Preview tunnel dispatch holds, heartbeat absence and sandbox lease expiry use the database clock instead of each server's clock.
+- A stale host connection can no longer publish a download's transfer metadata.
+- Initial tunnel server setup verifies the service credential before opening the admin write transaction.
+- Added regression coverage for releasing every unreferenced host copy when a template is archived or its revision is retired.
 
 ## 1.6.0 - 2026-12-11
 
