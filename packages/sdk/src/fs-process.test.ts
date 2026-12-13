@@ -13,16 +13,6 @@ import type { RunOptions } from "./commands";
 import { CommandExitError, FileSystemError, ProcessError, WsspError } from "./errors";
 import type { FetchLike } from "./transport";
 
-const zeroPolicy = vi.hoisted(() => ({ enabled: true }));
-vi.mock("../../sandbox-contracts/src/command-timeout-policy", () => ({
-  get commandTimeoutZeroEnabled() {
-    return zeroPolicy.enabled;
-  },
-}));
-afterEach(() => {
-  zeroPolicy.enabled = true;
-});
-
 const NOW = "2026-10-28T00:00:00.000Z";
 const LATER = "2026-10-28T01:00:00.000Z";
 const REF: ProcessRef = { sandboxId: "sbx", generation: 1, processId: "proc", attempt: 1, pid: 42 };
@@ -1218,10 +1208,9 @@ describe("timeout roles", () => {
     ).toThrow("waitTimeoutMs");
     expect(h.calls).toHaveLength(0);
   });
-  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
-    "keeps zero-command-timer off and rejects invalid command budget %s",
+  it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects invalid command budget %s",
     async (timeoutMs) => {
-      zeroPolicy.enabled = false;
       const h = harness();
       expect(await rejected(h.client.commands.run("sbx", "x", { timeoutMs }))).toMatchObject({
         kind: "invalid_request",
@@ -1286,7 +1275,6 @@ describe("D-20 timerless command consumers", () => {
     "bound-argv",
     "bound-object",
   ])("%s preserves zero while waits stay finite", async (form) => {
-    zeroPolicy.enabled = true;
     const steps = form.includes("start")
       ? [receipt(), json(commandResult(0))]
       : [receipt(), json(output(0)), json(status())];
@@ -1341,23 +1329,14 @@ describe("D-20 timerless command consumers", () => {
       form.startsWith("bound") ? 2 : 1,
     );
   });
-  it("off-state zero and wait-only zero refuse before IO", async () => {
-    zeroPolicy.enabled = false;
+  it("rejects a zero observation budget before IO", async () => {
     const h = harness();
-    expect(await rejected(h.client.commands.run("sbx", "true", { timeoutMs: 0 }))).toMatchObject({
-      kind: "invalid_request",
-    });
-    expect(await rejected(h.client.commands.start("sbx", "true"))).toMatchObject({
-      kind: "invalid_request",
-    });
-    zeroPolicy.enabled = true;
     await expect(
       h.client.commands.run("sbx", "true", { timeoutMs: 0, waitTimeoutMs: 0 }),
     ).rejects.toThrow("waitTimeoutMs");
     expect(h.calls).toHaveLength(0);
   });
   it("zero without waitTimeoutMs uses exactly the finite 600000ms default and never cancels", async () => {
-    zeroPolicy.enabled = true;
     vi.useFakeTimers();
     const calls: Call[] = [];
     const client = createWsspClient({
@@ -1408,7 +1387,6 @@ describe("D-20 timerless command consumers", () => {
     return { h, observed };
   }
   it("finite observation timeout detaches a timerless command without cancel", async () => {
-    zeroPolicy.enabled = true;
     const { h, observed } = observedHarness(0);
     const pending = rejected(
       h.client.commands.run("sbx", "true", { timeoutMs: 0, waitTimeoutMs: 20 }),
@@ -1420,7 +1398,6 @@ describe("D-20 timerless command consumers", () => {
     expect(h.calls.some((c) => c.url.pathname.endsWith("/cancel"))).toBe(false);
   });
   it("a receipt slower than the wait budget leaves a timerless submission unknown", async () => {
-    zeroPolicy.enabled = true;
     const { h } = observedHarness(21);
     const pending = rejected(
       h.client.commands.run("sbx", "true", { timeoutMs: 0, waitTimeoutMs: 20 }),

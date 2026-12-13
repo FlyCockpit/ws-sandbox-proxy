@@ -5,7 +5,7 @@ import { Hono } from "hono";
 import { resolveClientIp } from "../client-ip.js";
 import { consumeMcpIpQuota } from "../mcp-rate-limit.js";
 import { createMcpAuthenticator, type McpAuthInstance } from "./auth.js";
-import { mcpJsonBodyLimit } from "./body-limit.js";
+import { type McpBodyEnv, mcpJsonBodyLimit } from "./body-limit.js";
 import {
   applyMcpResponseHeaders,
   mcpQuotaResponse,
@@ -15,7 +15,7 @@ import {
 import { createMcpTransport } from "./handler.js";
 
 export function createMcpApi(authInstance: McpAuthInstance) {
-  const app = new Hono<{ Bindings: Partial<HttpBindings> }>();
+  const app = new Hono<McpBodyEnv & { Bindings: Partial<HttpBindings> }>();
   const transport = createMcpTransport();
   const authenticate = createMcpAuthenticator({ authInstance, transport });
   app.onError(() =>
@@ -54,6 +54,6 @@ export function createMcpApi(authInstance: McpAuthInstance) {
       return c.newResponse(null, 415);
     return next();
   });
-  app.post("/mcp", mcpJsonBodyLimit(), (c) => authenticate(c.req.raw));
+  app.post("/mcp", mcpJsonBodyLimit(), (c) => authenticate(c.req.raw, c.var.mcpBody));
   return app;
 }

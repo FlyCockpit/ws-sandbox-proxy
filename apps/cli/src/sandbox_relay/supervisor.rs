@@ -1132,7 +1132,7 @@ pub struct RelaySupervisor {
     /// (minor 7): a refusal from an older session is dropped, never published
     /// on a newer one (persisted refusals reach the server as receipts).
     #[allow(clippy::type_complexity)]
-    refusals: Mutex<Vec<(Option<u64>, mpsc::Receiver<(String, FinishedOp)>)>>,
+    refusals: Mutex<Vec<(Option<u64>, mpsc::Receiver<FinishedOp>)>>,
     workers: Vec<JoinHandle<()>>,
     authority: HostAuthority,
     /// Process-scoped image cache, installed once at connect startup.
@@ -1943,7 +1943,7 @@ impl RelaySupervisor {
                     }
                     // This mailbox receives exactly one result. A slow socket
                     // cannot block the observation worker or consume more slots.
-                    let _ = tx.try_send((dispatch.kind, finished));
+                    let _ = tx.try_send(finished);
                 })
                 .is_ok()
             {
@@ -1966,7 +1966,7 @@ impl RelaySupervisor {
         Some(finished)
     }
 
-    pub(super) fn poll_refusals(&self) -> Vec<(String, FinishedOp)> {
+    pub(super) fn poll_refusals(&self) -> Vec<FinishedOp> {
         let mut ready = Vec::new();
         let current = self.authority.session_epoch();
         self.refusals
@@ -4770,11 +4770,11 @@ fn started_frame_value(
         process_id,
         birth,
     )?;
-    let encoded =
-        sandbox_protocol::WireCodes::negotiated(sandbox_protocol::SANDBOX_RELAY_PROTOCOL_VERSION)
-            .encode(&sandbox_protocol::DaemonControlMessage::from(started), None)
-            .ok()?;
-    serde_json::from_str(&encoded.text).ok()
+    let encoded = sandbox_protocol::encode_daemon_control(
+        &sandbox_protocol::DaemonControlMessage::from(started),
+    )
+    .ok()?;
+    serde_json::from_str(&encoded).ok()
 }
 
 fn typed_result_value(body: sandbox_protocol::results::ResultBody) -> Option<serde_json::Value> {
@@ -8068,13 +8068,10 @@ exit 1
             ),
             ("cmd-105", "proc-1", "sbx")
         );
-        let wire = sandbox_protocol::WireCodes::negotiated("1.0")
-            .encode(
-                &sandbox_protocol::DaemonControlMessage::from(started.clone()),
-                None,
-            )
-            .unwrap()
-            .text;
+        let wire = sandbox_protocol::encode_daemon_control(
+            &sandbox_protocol::DaemonControlMessage::from(started.clone()),
+        )
+        .unwrap();
         assert!(!wire.contains("WSSP") && !wire.contains("nonce"), "{wire}");
         assert!(relay.poll_started().is_empty(), "published at most once");
         let result = done(&relay, "cmd-105");
@@ -8161,10 +8158,7 @@ exit 1
             };
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(
-                    &sandbox_protocol::WireCodes::negotiated("1.0")
-                        .encode(&frame, None)
-                        .unwrap()
-                        .text
+                    &sandbox_protocol::encode_daemon_control(&frame).unwrap()
                 )
                 .unwrap(),
                 case["frame"]

@@ -95,8 +95,7 @@ pub use capabilities::{
     BOOT_IDENTITY_VERSION, DEFAULT_MAX_LEASE_MS, DaemonCapabilities, HostInventorySnapshot,
     HostLeasePolicyV11, HostQuiesceAckV11, HostQuiesceV11, HostTerminalPolicyV11,
     LEASE_CEILING_MAX_MS, LEASE_CEILING_MIN_MS, NegotiatedCapabilities, NestedVirtReason,
-    PolicyReconcilerHealth, RuntimeKind, STRICT_SERVER_CAPABILITY_KEYS,
-    STRICT_SERVER_NESTED_CAPABILITY_KEYS, valid_lease_ceiling,
+    PolicyReconcilerHealth, RuntimeKind, valid_lease_ceiling,
 };
 pub use command::{
     CommandRunSpec, serialized_command_payload_bytes, validate_command_run_spec,
@@ -109,9 +108,10 @@ pub use control::{
     DispatchAuditEntry, DispatchAuditVerdict, HostTerminalPolicyControlV11,
     NestedVirtRefusalReason, OperationDispatch, PENDING_RECEIPTS_MAX, ProtocolErrorDetail,
     ProtocolErrorReason, ReadinessCheck, ReadinessFailureReason, ReadinessRecord,
-    ReceiptOutputCursor, ServerControlMessage, dispatch_vm_size, encode_server_control,
-    encode_server_control_for_version, parse_daemon_control, parse_daemon_control_for_version,
-    parse_server_control, parse_server_control_for_version, valid_pending_receipts,
+    ReceiptOutputCursor, ServerControlMessage, dispatch_vm_size, encode_daemon_control,
+    encode_server_control, encode_server_control_for_version, parse_daemon_control,
+    parse_daemon_control_for_version, parse_server_control, parse_server_control_for_version,
+    valid_pending_receipts,
 };
 pub use dispatch::{
     ALLOWED_HOST_DISPATCH_KINDS, DispatchKindClass, KEY_FREE_CLEANUP_KINDS,
@@ -154,9 +154,6 @@ pub use inventory::{
 };
 
 pub mod results;
-
-mod wire_codes;
-pub use wire_codes::{SpelledFrame, WireCodes};
 
 /// Strict capacity and storage contract.
 pub mod capacity_v11;

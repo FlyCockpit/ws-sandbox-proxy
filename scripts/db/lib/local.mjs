@@ -75,7 +75,7 @@ export function migrationFoldersAt(ref) {
 }
 
 /** Release tags: `git tag --list $RELEASE_TAG_PATTERN` (default `v*`). */
-export function releaseTags(pattern = process.env.RELEASE_TAG_PATTERN || "v*") {
+function releaseTags(pattern = process.env.RELEASE_TAG_PATTERN || "v*") {
   return git(["tag", "--list", pattern]).split("\n").filter(Boolean).sort();
 }
 

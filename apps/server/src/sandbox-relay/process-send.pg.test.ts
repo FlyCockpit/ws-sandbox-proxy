@@ -25,12 +25,6 @@ vi.mock("@wssp/api/lib/host-token-access", () => ({
     .fn()
     .mockResolvedValue({ status: "active", hostDeletionRequested: false }),
 }));
-const zeroPolicy = vi.hoisted(() => ({ enabled: false }));
-vi.mock("../../../../packages/sandbox-contracts/src/command-timeout-policy", () => ({
-  get commandTimeoutZeroEnabled() {
-    return zeroPolicy.enabled;
-  },
-}));
 vi.mock("@wssp/api/sandbox/budgets", () => ({
   consumeSandboxWriteBudget: async () => {},
   consumeCreateConnectBudget: async () => {},
@@ -45,7 +39,6 @@ const { SandboxRelaySessionManager } = await import("./session-manager");
 const { commitHostHello } = await import("./host-hello");
 const managers: InstanceType<typeof SandboxRelaySessionManager>[] = [];
 afterEach(async () => {
-  zeroPolicy.enabled = false;
   for (const manager of managers.splice(0)) await manager.dispose();
   vi.restoreAllMocks();
 });
@@ -822,7 +815,6 @@ async function timerCommand(version = "1.0") {
 it.each([undefined, 0, 1, 120000, 300000, 1800000, Number.MAX_SAFE_INTEGER])(
   "D-20 production persist through live dispatched frame retains %s",
   async (timeoutMs) => {
-    zeroPolicy.enabled = true;
     const f = await timerCommand();
     const accepted = await f.accept(timeoutMs);
     const events = await f.events();
@@ -849,7 +841,6 @@ it.each([undefined, 0, 1, 120000, 300000, 1800000, Number.MAX_SAFE_INTEGER])(
 it.each([false, true])(
   "a typed unknown command result preserves the relay and other terminal bindings (started: %s)",
   async (started) => {
-    zeroPolicy.enabled = true;
     const f = await timerCommand();
     const accepted = await f.accept(300_000);
     const { processSandboxOutboxBatch } = await import("./outbox-processor");
@@ -935,7 +926,6 @@ it.each([false, true])(
 );
 
 it("D-20 canonical replay preserves zero and unifies omission with the explicit default", async () => {
-  zeroPolicy.enabled = true;
   const f = await timerCommand();
   const key = randomUUID();
   const zero = await f.accept(0, key);
@@ -953,10 +943,9 @@ it("D-20 canonical replay preserves zero and unifies omission with the explicit 
   expect(new Set(rows.map((row) => row.requestBodyHash)).size).toBe(2);
 });
 
-it.each(["off", "old", "unknown", "runtime"])(
+it.each(["old", "unknown", "runtime"])(
   "D-20 %s refuses zero before receipt or outbox",
   async (mode) => {
-    zeroPolicy.enabled = mode !== "off";
     const f = await timerCommand(mode === "old" ? "0.7" : "1.0");
     if (mode === "unknown" || mode === "runtime")
       await db.inspect.sandboxHost.update({
@@ -971,9 +960,9 @@ it.each(["off", "old", "unknown", "runtime"])(
       expect(f.frames.filter((frame) => frame.type === "operation.dispatch")).toEqual([]);
       return;
     }
-    await expect(f.accept(0)).rejects.toMatchObject(
-      mode === "off" ? { code: "BAD_REQUEST" } : { data: { code: "UNSUPPORTED_CAPABILITY" } },
-    );
+    await expect(f.accept(0)).rejects.toMatchObject({
+      data: { code: "UNSUPPORTED_CAPABILITY" },
+    });
     expect(await f.events()).toEqual([]);
     expect(
       await db.inspect.sandboxOperation.count({
@@ -987,7 +976,6 @@ it.each(["off", "old", "unknown", "runtime"])(
 it.each(["first-unsent", "prior-possible", "frame-possible"] as const)(
   "D-20 downgrade at live send preserves C-26 for %s",
   async (proof) => {
-    zeroPolicy.enabled = true;
     const f = await timerCommand();
     const accepted = await f.accept(0);
     if (proof === "prior-possible")
@@ -1033,25 +1021,20 @@ it.each(["first-unsent", "prior-possible", "frame-possible"] as const)(
   },
 );
 
-it.each([false, true])(
-  "D-20 immediate send refuses unnegotiated zero (switch=%s)",
-  async (enabled) => {
-    zeroPolicy.enabled = enabled;
-    const f = await registered("0.4");
-    expect(
-      await f.manager.dispatchOperation(f.host.id, {
-        authorizingPrincipal: { kind: "session" },
-        ...input,
-        ...f.dispatchInput,
-        timeoutMs: 0,
-      }),
-    ).toBe("refused_before_frame");
-    expect(f.frames).toEqual([]);
-  },
-);
+it("D-20 immediate send refuses unnegotiated zero", async () => {
+  const f = await registered("0.4");
+  expect(
+    await f.manager.dispatchOperation(f.host.id, {
+      authorizingPrincipal: { kind: "session" },
+      ...input,
+      ...f.dispatchInput,
+      timeoutMs: 0,
+    }),
+  ).toBe("refused_before_frame");
+  expect(f.frames).toEqual([]);
+});
 
 it("D-20 zero survives nonempty private defaults through the live frame", async () => {
-  zeroPolicy.enabled = true;
   const f = await timerCommand();
   const config = await db.inspect.sandboxExecutionConfig.findUniqueOrThrow({
     where: { sandboxId: f.sandbox.id },
@@ -1082,7 +1065,6 @@ it("D-20 zero survives nonempty private defaults through the live frame", async 
 });
 
 it("D-20 zero and default race on one key accepts exactly one intent", async () => {
-  zeroPolicy.enabled = true;
   const f = await timerCommand();
   const key = randomUUID();
   const results = await Promise.allSettled([f.accept(0, key), f.accept(120000, key)]);
@@ -1099,7 +1081,6 @@ it("D-20 zero and default race on one key accepts exactly one intent", async () 
 });
 
 it("D-20 admission waits for H before reading a competing downgrade", async () => {
-  zeroPolicy.enabled = true;
   const f = await timerCommand();
   const gate = db.pauseAt("downgrade", { before: "$transaction.commit" });
   const downgrade = db.run("downgrade", () =>
@@ -1128,7 +1109,6 @@ it("D-20 admission waits for H before reading a competing downgrade", async () =
 it.each([null, "0", -1, 0.5, Number.MAX_SAFE_INTEGER + 1])(
   "D-20 malformed persisted timeout %s refuses instead of defaulting",
   async (timeoutMs) => {
-    zeroPolicy.enabled = true;
     const f = await timerCommand();
     const accepted = await f.accept(1000);
     const event = (await f.events())[0]!;
@@ -1145,21 +1125,7 @@ it.each([null, "0", -1, 0.5, Number.MAX_SAFE_INTEGER + 1])(
   },
 );
 
-it("D-20 disabling the landing switch refuses an already queued zero without remapping", async () => {
-  zeroPolicy.enabled = true;
-  const f = await timerCommand();
-  const accepted = await f.accept(0);
-  zeroPolicy.enabled = false;
-  const { processSandboxOutboxBatch } = await import("./outbox-processor");
-  await processSandboxOutboxBatch();
-  expect(f.frames.filter((frame) => frame.type === "operation.dispatch")).toEqual([]);
-  expect(
-    await db.inspect.sandboxOperation.findUniqueOrThrow({ where: { id: accepted.operationId } }),
-  ).toMatchObject({ state: "FAILED", errorCode: "unsupported_capability", dispatchAttempt: 0 });
-});
-
 it("D-20 carried offline support reaches key-ACK refusal while original zero replay stays exact", async () => {
-  zeroPolicy.enabled = true;
   const f = await timerCommand();
   const key = randomUUID();
   const accepted = await f.accept(0, key);

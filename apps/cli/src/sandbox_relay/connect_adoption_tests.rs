@@ -1603,7 +1603,6 @@ fn a_failed_acceptance_send_still_carries_the_received_work() {
     crate::sandbox_relay::test_support::install_fixture_key(&journal, &binding);
     let error = handle_dispatch(
         &mut socket,
-        WireCodes::CURRENT,
         &mut authority,
         &mut admission,
         (&journal, &binding),
@@ -1773,7 +1772,6 @@ fn a_socket_error_mid_batch_requeues_owned_completions_and_never_strands_ownersh
     let error = loop {
         match drain_finished(
             &mut socket,
-            WireCodes::CURRENT,
             &authority,
             &mut admission,
             &relay,
@@ -1848,7 +1846,6 @@ fn a_stdin_failure_observation_never_releases_a_live_workers_ownership() {
     loop {
         drain_finished(
             &mut socket,
-            WireCodes::CURRENT,
             &authority,
             &mut admission,
             &relay,
@@ -2236,7 +2233,6 @@ fn late_refused_names_reach_the_server_before_their_steps_result() {
     loop {
         drain_finished(
             &mut socket,
-            WireCodes::CURRENT,
             &authority,
             &mut admission,
             &relay,

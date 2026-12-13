@@ -3,9 +3,8 @@
 //! `apps/server/src/sandbox-relay/protocol-build.test.ts`.
 
 use sandbox_protocol::{
-    BuildCopyOwnerV11, RunAsV11, ServerControlMessage, build_context_path,
-    build_id_of_context_path, capacity_v11::DaemonCapabilitiesV11, encode_server_control,
-    parse_server_control,
+    BuildCopyOwnerV11, DaemonCapabilities, RunAsV11, ServerControlMessage, build_context_path,
+    build_id_of_context_path, encode_server_control, parse_server_control,
 };
 
 fn fixture() -> serde_json::Value {
@@ -128,13 +127,14 @@ fn build_capabilities_require_capture_and_build() {
         caps
     };
     for image in fixture["capabilities"].as_array().unwrap() {
-        let parsed: DaemonCapabilitiesV11 =
+        let parsed: DaemonCapabilities =
             serde_json::from_value(hello_caps(image)).unwrap_or_else(|e| panic!("{image}: {e}"));
         assert_eq!(&serde_json::to_value(parsed.image.unwrap()).unwrap(), image);
     }
     for image in fixture["rejectedCapabilities"].as_array().unwrap() {
         assert!(
-            serde_json::from_value::<DaemonCapabilitiesV11>(hello_caps(image)).is_err(),
+            !serde_json::from_value::<DaemonCapabilities>(hello_caps(image))
+                .is_ok_and(|caps| caps.validate().is_ok()),
             "{image}"
         );
     }

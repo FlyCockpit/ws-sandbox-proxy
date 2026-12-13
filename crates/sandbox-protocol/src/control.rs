@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::capabilities::{DaemonCapabilities, HostInventorySnapshot, NegotiatedCapabilities};
+use crate::capacity_v11::unique_pools;
 use crate::command_limits::json_control_max_bytes;
 use crate::egress::EgressPolicy;
 use crate::error::{SandboxErrorCode, WireErrorCode};
@@ -492,10 +493,10 @@ fn valid_allocation_request(epoch: u64, barrier: u64, ids: &[String]) -> bool {
 
 // One definition supplies the public decoder and the private serde remote.
 // No public Serialize implementation exists: even json! and direct Serializer
-// calls must go through WireCodes::encode.
+// calls must go through encode_daemon_control.
 macro_rules! daemon_control {
     ($($body:tt)*) => {
-        /// Daemon frames can only be encoded by `WireCodes::encode`.
+        /// Daemon frames can only be encoded by `encode_daemon_control`.
         /// ```compile_fail
         /// let frame = sandbox_protocol::DaemonControlMessage::ReconcileComplete { pending_receipts: None };
         /// let _ = serde_json::json!(frame);
@@ -1033,7 +1034,11 @@ pub enum AdoptPhase {
 pub struct DaemonHello {
     pub host_id: String,
     pub label: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::egress::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub version: Option<String>,
     /// The local Incus server's reported version (`incus_kvm` runtime only).
     /// Display metadata: the dashboard warns when it is outside the tested
@@ -1041,10 +1046,37 @@ pub struct DaemonHello {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::capacity_v11::optional_daemon_version"
+        deserialize_with = "crate::egress::present"
     )]
     pub incus_version: Option<String>,
     pub capabilities: DaemonCapabilities,
+}
+
+impl DaemonHello {
+    fn validate(&self) -> Result<(), ControlError> {
+        if self.label.chars().count() > 256
+            || self
+                .version
+                .as_ref()
+                .is_some_and(|v| v.chars().count() > 128)
+            || self
+                .incus_version
+                .as_deref()
+                .is_some_and(|v| !crate::valid_incus_version(v))
+        {
+            return Err(ControlError::InvalidAdmission);
+        }
+        self.capabilities
+            .validate()
+            .map_err(|_| ControlError::InvalidAdmission)
+    }
+}
+
+fn valid_inventory(inventory: &HostInventorySnapshot) -> bool {
+    !inventory.host_id.is_empty()
+        && inventory.host_id.chars().count() <= 128
+        && crate::vm_size_limits()
+            .is_ok_and(|limits| inventory.sandbox_count <= limits.host_managed_sandbox_ceiling)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1339,8 +1371,7 @@ pub enum ServerControlMessage {
         barrier: u64,
         sandbox_ids: Vec<String>,
         // Required exact-root probes for the sole 1.0 contract.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        allocations: Option<Vec<AllocationProbe>>,
+        allocations: Vec<AllocationProbe>,
     },
     #[serde(rename = "private.config.install")]
     PrivateConfigInstall(crate::PrivateConfigInstall),
@@ -1704,9 +1735,7 @@ pub enum ControlError {
     Parse,
 }
 
-pub(crate) fn encode_daemon_control(
-    message: &DaemonControlMessage,
-) -> Result<String, ControlError> {
+pub fn encode_daemon_control(message: &DaemonControlMessage) -> Result<String, ControlError> {
     validate_daemon_receipt(message)?;
     let text = serde_json::to_string(&DaemonControlEncoder(message))
         .map_err(|_| ControlError::Serialize)?;
@@ -1948,11 +1977,9 @@ fn validate_server_admission(message: &ServerControlMessage) -> Result<(), Contr
         allocations,
     } = message
         && (!valid_allocation_request(*connection_epoch, *barrier, sandbox_ids)
-            || allocations.as_ref().is_none_or(|probes| {
-                probes.len() != sandbox_ids.len()
-                    || probes.iter().zip(sandbox_ids).any(|(p, id)| {
-                        p.sandbox_id != *id || !crate::valid_terminal_id(&p.sandbox_owner_id)
-                    })
+            || allocations.len() != sandbox_ids.len()
+            || allocations.iter().zip(sandbox_ids).any(|(p, id)| {
+                p.sandbox_id != *id || !crate::valid_terminal_id(&p.sandbox_owner_id)
             }))
     {
         return Err(ControlError::InvalidAdmission);
@@ -2322,17 +2349,59 @@ fn validate_daemon_receipt(message: &DaemonControlMessage) -> Result<(), Control
         return Err(ControlError::InvalidBuild);
     }
     match message {
-        DaemonControlMessage::Hello { .. } => {
-            let value = serde_json::to_value(DaemonControlEncoder(message))
-                .map_err(|_| ControlError::Serialize)?;
-            serde_json::from_value::<crate::capacity_v11::HostHelloV11>(value)
-                .map_err(|_| ControlError::InvalidAdmission)?;
+        DaemonControlMessage::Hello {
+            id,
+            protocol_version,
+            supported_protocol_versions,
+            daemon,
+            inventory,
+            vm_capacity,
+            storage_pools,
+            quiescing,
+            ..
+        } => {
+            daemon.validate()?;
+            if id.is_empty()
+                || id.chars().count() > 128
+                || !crate::known_protocol_version(protocol_version)
+                || supported_protocol_versions.as_slice() != [protocol_version.as_str()]
+                || daemon.host_id != inventory.host_id
+                || !valid_inventory(inventory)
+                || !vm_capacity.is_valid()
+                || storage_pools.iter().any(|pool| !pool.is_valid())
+                || !crate::vm_size_limits().is_ok_and(|l| storage_pools.len() <= l.storage_pool_max)
+                || !unique_pools(
+                    storage_pools
+                        .iter()
+                        .map(|p| (p.name.as_str(), p.marker.as_str())),
+                )
+                || (*quiescing && !daemon.capabilities.quiesce)
+            {
+                return Err(ControlError::InvalidAdmission);
+            }
         }
-        DaemonControlMessage::InventoryUpdate { .. } => {
-            let value = serde_json::to_value(DaemonControlEncoder(message))
-                .map_err(|_| ControlError::Serialize)?;
-            serde_json::from_value::<crate::capacity_v11::HostInventoryUpdateV11>(value)
-                .map_err(|_| ControlError::InvalidAdmission)?;
+        DaemonControlMessage::InventoryUpdate {
+            id,
+            connection_epoch,
+            observation_sequence,
+            inventory,
+            storage_pools,
+        } if id.is_empty()
+            || id.chars().count() > 128
+            || *connection_epoch == 0
+            || *connection_epoch > i32::MAX as u32
+            || *observation_sequence > 9_007_199_254_740_991
+            || !valid_inventory(inventory)
+            || storage_pools.iter().any(|pool| !pool.is_valid())
+            || !crate::vm_size_limits()
+                .is_ok_and(|l| storage_pools.len() <= l.storage_pool_max)
+            || !unique_pools(
+                storage_pools
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.marker.as_str())),
+            ) =>
+        {
+            return Err(ControlError::InvalidAdmission);
         }
         _ => {}
     }
@@ -2602,10 +2671,7 @@ mod tests {
         let message = parse_daemon_control_for_version(fixture, "1.0").unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(
-                &crate::WireCodes::CURRENT
-                    .encode(&message, None)
-                    .unwrap()
-                    .text
+                &crate::encode_daemon_control(&message).unwrap()
             )
             .unwrap(),
             serde_json::from_str::<serde_json::Value>(fixture).unwrap()
@@ -2855,11 +2921,7 @@ mod allocation_attestation_tests {
                     assert!(encode_server_control_for_version(&frame, &case.version).is_ok());
                 } else {
                     let frame = parse_daemon_control_for_version(&raw, &case.version).unwrap();
-                    assert!(
-                        crate::WireCodes::negotiated(&case.version)
-                            .encode(&frame, None)
-                            .is_ok()
-                    );
+                    assert!(crate::encode_daemon_control(&frame).is_ok());
                 }
             }
         }
@@ -2932,5 +2994,73 @@ fn daemon_control_limit(message: &DaemonControlMessage) -> usize {
         crate::HOST_CONTROL_MAX_BYTES
     } else {
         json_control_max_bytes()
+    }
+}
+
+#[cfg(test)]
+mod error_encoding_tests {
+    use super::DaemonControlMessage;
+
+    fn receipt_with(
+        code: crate::WireErrorCode,
+        reason: Option<crate::ProtocolErrorReason>,
+    ) -> DaemonControlMessage {
+        let mut message =
+            crate::parse_daemon_control(include_str!("../fixtures/control_operation_receipt.json"))
+                .expect("fixture");
+        if let DaemonControlMessage::OperationReceipt { state, error, .. } = &mut message {
+            *state = crate::OperationState::Failed;
+            *error = Some(crate::ProtocolErrorDetail {
+                check: None,
+                reason,
+                code,
+                message: "newer".into(),
+                operation_id: None,
+                sandbox_id: None,
+            });
+        }
+        message
+    }
+
+    #[test]
+    fn other_codes_encode_verbatim_and_only_when_canonical() {
+        use crate::WireErrorCode;
+        let frame = crate::encode_daemon_control(&receipt_with(
+            WireErrorCode::Other("future_code".into()),
+            None,
+        ))
+        .expect("valid Other encodes");
+        assert!(frame.contains(r#""code":"future_code""#));
+        match crate::parse_daemon_control(&frame).expect("decodes") {
+            DaemonControlMessage::OperationReceipt {
+                error: Some(error), ..
+            } => assert_eq!(error.code, WireErrorCode::Other("future_code".into())),
+            message => panic!("unexpected {message:?}"),
+        }
+        for bad in ["Bad-Code", "", "timeout"] {
+            assert!(
+                crate::encode_daemon_control(&receipt_with(WireErrorCode::Other(bad.into()), None))
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        // A typed reason never pairs with an Other code.
+        let reason = crate::ProtocolErrorReason::Capacity(crate::capacity_v11::CapacityReason::Ram);
+        assert!(!reason.fits_wire(&WireErrorCode::Other("host_capacity_v".into())));
+        assert!(reason.fits_wire(&crate::SandboxErrorCode::HostCapacity.into()));
+        assert!(
+            crate::encode_daemon_control(&receipt_with(
+                WireErrorCode::Other("future_code".into()),
+                Some(reason)
+            ))
+            .is_err()
+        );
+        assert!(
+            crate::encode_daemon_control(&receipt_with(
+                crate::SandboxErrorCode::HostCapacity.into(),
+                Some(reason)
+            ))
+            .is_ok()
+        );
     }
 }

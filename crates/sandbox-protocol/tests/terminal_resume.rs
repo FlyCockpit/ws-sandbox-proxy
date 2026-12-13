@@ -3,9 +3,9 @@
 //! `apps/server/src/sandbox-relay/protocol-terminal-resume.test.ts`.
 
 use sandbox_protocol::{
-    DaemonControlMessage, ServerControlMessage, TERMINAL_RESUME_GRACE_DEFAULT_MS,
-    TERMINAL_RESUME_GRACE_MAX_MS, TerminalControlV11, TerminalResumeCapabilityV11,
-    capacity_v11::DaemonCapabilitiesV11, parse_daemon_control, parse_server_control,
+    DaemonCapabilities, DaemonControlMessage, ServerControlMessage,
+    TERMINAL_RESUME_GRACE_DEFAULT_MS, TERMINAL_RESUME_GRACE_MAX_MS, TerminalControlV11,
+    TerminalResumeCapabilityV11, parse_daemon_control, parse_server_control,
 };
 
 fn fixture() -> serde_json::Value {
@@ -48,7 +48,7 @@ fn grace_bounds_match_the_fixture() {
 fn the_capability_is_optional_and_range_checked() {
     let fixture = fixture();
     // Absent when the runtime does not support terminal reattachment.
-    let parsed: DaemonCapabilitiesV11 = serde_json::from_value(hello_caps()).unwrap();
+    let parsed: DaemonCapabilities = serde_json::from_value(hello_caps()).unwrap();
     assert_eq!(parsed.terminal_resume, None);
     assert!(
         !serde_json::to_value(&parsed)
@@ -60,7 +60,7 @@ fn the_capability_is_optional_and_range_checked() {
     for value in fixture["validOffers"].as_array().unwrap() {
         let mut caps = hello_caps();
         caps["terminalResume"] = value.clone();
-        let parsed: DaemonCapabilitiesV11 =
+        let parsed: DaemonCapabilities =
             serde_json::from_value(caps).unwrap_or_else(|e| panic!("{value}: {e}"));
         assert_eq!(
             parsed.terminal_resume,
@@ -77,7 +77,8 @@ fn the_capability_is_optional_and_range_checked() {
         let mut caps = hello_caps();
         caps["terminalResume"] = value.clone();
         assert!(
-            serde_json::from_value::<DaemonCapabilitiesV11>(caps).is_err(),
+            !serde_json::from_value::<DaemonCapabilities>(caps)
+                .is_ok_and(|caps| caps.validate().is_ok()),
             "{value}"
         );
     }
@@ -85,7 +86,7 @@ fn the_capability_is_optional_and_range_checked() {
     for case in fixture["ignoredOffers"].as_array().unwrap() {
         let mut caps = hello_caps();
         caps["terminalResume"] = case["offer"].clone();
-        let parsed: DaemonCapabilitiesV11 = serde_json::from_value(caps).unwrap();
+        let parsed: DaemonCapabilities = serde_json::from_value(caps).unwrap();
         assert_eq!(
             serde_json::to_value(&parsed).unwrap()["terminalResume"],
             case["expected"]

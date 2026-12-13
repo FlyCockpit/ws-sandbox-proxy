@@ -4478,11 +4478,7 @@ fn a_failure_whose_write_or_flush_failed_is_sent_after_the_next_resume_with_its_
             tungstenite::protocol::Role::Client,
             config,
         );
-        let result = crate::sandbox_relay::connect::send_image_batch(
-            &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
-            &images,
-        );
+        let result = crate::sandbox_relay::connect::send_image_batch(&mut socket, &images);
         assert!(
             result.is_err(),
             "the socket failed (flush fails: {flush_fails})"
@@ -4545,14 +4541,7 @@ fn a_publish_begin_in_a_failed_batch_is_not_replayed() {
         tungstenite::protocol::Role::Client,
         None,
     );
-    assert!(
-        crate::sandbox_relay::connect::send_image_batch(
-            &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
-            &images,
-        )
-        .is_err()
-    );
+    assert!(crate::sandbox_relay::connect::send_image_batch(&mut socket, &images,).is_err());
     // The server took the begin: its grant arrived on the old connection.
     let mut control = FakeControl::new(&images, "tr-pub", &base, 1 << 20, bytes.len() as u64);
     images.handle_server(control.grant(None, 1));
@@ -4867,14 +4856,7 @@ fn an_old_census_page_queued_behind_a_failed_batch_is_gone_after_reconnect() {
         tungstenite::protocol::Role::Client,
         None,
     );
-    assert!(
-        crate::sandbox_relay::connect::send_image_batch(
-            &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
-            &images,
-        )
-        .is_err()
-    );
+    assert!(crate::sandbox_relay::connect::send_image_batch(&mut socket, &images,).is_err());
     assert!(
         images
             .queued()

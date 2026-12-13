@@ -1,6 +1,5 @@
 import {
   captureBodySchema,
-  commandTimeoutSchema,
   cursorSchema,
   exposeTunnelBodySchema,
   guestFilePathSchema,
@@ -391,10 +390,7 @@ export const MCP_TOOLS = [
     "command_start",
     ["commands:execute"],
     ["commands.run"],
-    retryableInput(runCommandInput, "detached").superRefine((input, ctx) => {
-      if (input.timeoutMs === undefined && !commandTimeoutSchema.safeParse(0).success)
-        ctx.addIssue({ code: "custom", path: ["timeoutMs"], message: "sandbox.command_invalid" });
-    }),
+    retryableInput(runCommandInput, "detached"),
     true,
     `Start a detached command in a READY sandbox and return its operationId. Omitted timeoutMs defaults to 0 (no command timer). Read output with command_output, send input with command_stdin and stop it with command_cancel. ${detachedLifetime}`,
     {

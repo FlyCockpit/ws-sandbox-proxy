@@ -57,26 +57,18 @@ describe("hello capability evidence has one derivation", () => {
       expect(runtimeBootsGuests(runtime)).toBe(false);
   });
 
-  it("derives advertisements and final release floors, with the hello runtime veto", () => {
+  it("derives evidence from the advertisement and excludes unsupported runtimes", () => {
     for (const runtimeKind of ["fake", "incus_kvm", undefined]) {
-      for (const daemon of [
-        { version: "1.4.1", capabilities: { runtimeKind, bootIdentity: 1 } },
-        { version: "1.5.0", capabilities: { runtimeKind } },
-      ]) {
-        expect(helloHostCapabilities(daemon)).toEqual(["image.bootIdentity"]);
-        expect(helloHostCapabilityEvidence(daemon)).toEqual({ helloBootIdentity: 1 });
-      }
+      const daemon = { capabilities: { runtimeKind, bootIdentity: 1 } };
+      expect(helloHostCapabilities(daemon)).toEqual(["image.bootIdentity"]);
+      expect(helloHostCapabilityEvidence(daemon)).toEqual({ helloBootIdentity: 1 });
     }
-    const unsupported = {
-      version: "1.5.0",
-      capabilities: { runtimeKind: "unsupported", bootIdentity: 1 },
-    };
-    expect(helloHostCapabilities(unsupported)).toEqual([]);
-    expect(helloHostCapabilityEvidence(unsupported)).toEqual({});
-    for (const version of ["1.4.1", "1.5.0-rc.1", "1.5.0+build", "garbage", undefined]) {
-      const daemon = { version, capabilities: { runtimeKind: "incus_kvm" } };
-      expect(helloHostCapabilities(daemon)).toEqual([]);
-      expect(helloHostCapabilityEvidence(daemon)).toEqual({});
+    for (const capabilities of [
+      { runtimeKind: "unsupported", bootIdentity: 1 },
+      { runtimeKind: "incus_kvm" },
+    ]) {
+      expect(helloHostCapabilities({ capabilities })).toEqual([]);
+      expect(helloHostCapabilityEvidence({ capabilities })).toEqual({});
     }
   });
 
@@ -93,45 +85,10 @@ describe("hello capability evidence has one derivation", () => {
   });
 });
 
-describe("helloHasBootIdentity (released 1.5.0+ daemons or the advertisement)", () => {
-  const hello = (version: string | null | undefined, bootIdentity?: number) =>
-    helloHasBootIdentity({ version, capabilities: { bootIdentity } });
-
-  it("admits final releases from 1.5.0 without the advertisement", () => {
-    for (const version of ["1.5.0", "1.5.1", "1.6.0", "1.10.0", "2.0.0", "10.0.0"])
-      expect(hello(version), version).toBe(true);
-  });
-
-  it("refuses releases before 1.5.0 and every pre-release or non-release string", () => {
-    for (const version of [
-      "1.4.1",
-      "1.4.99",
-      "1.0.0",
-      "0.9.9",
-      "1.5.0-dev",
-      "1.5.0-rc.1",
-      "1.6.0-dev",
-      "1.5.0+abc",
-      "v1.5.0",
-      " 1.5.0",
-      "1.5.0\n",
-      "1.5",
-      "1.05.0",
-      "01.5.0",
-      "1.5.0.0",
-      "99999999999.0.0",
-      "",
-      null,
-      undefined,
-    ])
-      expect(hello(version), String(version)).toBe(false);
-  });
-
-  it("admits any version that advertises the capability, and only version 1", () => {
-    for (const version of ["1.6.0-dev", "1.4.1", null]) expect(hello(version, 1)).toBe(true);
-    expect(hello("1.4.1", 2)).toBe(false);
-    expect(hello("1.4.1", 0)).toBe(false);
-  });
+it("requires the version 1 boot identity advertisement", () => {
+  expect(helloHasBootIdentity({ capabilities: { bootIdentity: 1 } })).toBe(true);
+  for (const bootIdentity of [0, 2, undefined])
+    expect(helloHasBootIdentity({ capabilities: { bootIdentity } })).toBe(false);
 });
 
 describe("withoutHostCapabilityEvidence (one epoch's evidence)", () => {

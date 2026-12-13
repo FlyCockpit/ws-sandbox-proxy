@@ -5,8 +5,7 @@
 
 use sandbox_protocol::{
     CensusEntryOutcome, DaemonCapabilities, DaemonControlMessage, NegotiatedCapabilities,
-    PENDING_RECEIPTS_MAX, ServerControlMessage, capacity_v11::DaemonCapabilitiesV11,
-    parse_daemon_control, parse_server_control,
+    PENDING_RECEIPTS_MAX, ServerControlMessage, parse_daemon_control, parse_server_control,
 };
 
 fn fixture() -> serde_json::Value {
@@ -20,17 +19,14 @@ fn hello_caps() -> serde_json::Value {
 }
 
 fn encode(frame: &DaemonControlMessage) -> serde_json::Value {
-    let text = sandbox_protocol::WireCodes::negotiated("1.0")
-        .encode(frame, None)
-        .unwrap()
-        .text;
+    let text = sandbox_protocol::encode_daemon_control(frame).unwrap();
     serde_json::from_str(&text).unwrap()
 }
 
 #[test]
 fn safety_capabilities_are_required_and_offered_by_default() {
     let fixture = fixture();
-    let parsed: DaemonCapabilitiesV11 = serde_json::from_value(hello_caps()).unwrap();
+    let parsed: DaemonCapabilities = serde_json::from_value(hello_caps()).unwrap();
     assert!(parsed.pending_receipts && parsed.expiry_status_results && parsed.observation_fence);
     let default = serde_json::to_string(&DaemonCapabilities::default()).unwrap();
     for name in fixture["capabilities"].as_array().unwrap() {
@@ -39,7 +35,7 @@ fn safety_capabilities_are_required_and_offered_by_default() {
         for offer in fixture["validOffers"].as_array().unwrap() {
             let mut caps = hello_caps();
             caps[name] = offer.clone();
-            let parsed: DaemonCapabilitiesV11 = serde_json::from_value(caps).unwrap();
+            let parsed: DaemonCapabilities = serde_json::from_value(caps).unwrap();
             let offered = [
                 parsed.pending_receipts,
                 parsed.expiry_status_results,
@@ -57,7 +53,8 @@ fn safety_capabilities_are_required_and_offered_by_default() {
             let mut caps = hello_caps();
             caps[name] = offer.clone();
             assert!(
-                serde_json::from_value::<DaemonCapabilitiesV11>(caps).is_err(),
+                !serde_json::from_value::<DaemonCapabilities>(caps)
+                    .is_ok_and(|caps| caps.validate().is_ok()),
                 "{name}={offer}"
             );
         }

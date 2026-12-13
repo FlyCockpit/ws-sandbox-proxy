@@ -4,12 +4,12 @@
 //!
 //! The daemon's hello encoder (`DaemonControlMessage::Hello.quiescing`,
 //! `DaemonCapabilities.quiesce`) is checked against the cross-language
-//! validator (`HostHelloV11`), and `host.quiesce.ack` parses as the
+//! fixture cases, and `host.quiesce.ack` parses as the
 //! `ServerControlMessage::HostQuiesceAck` variant.
 
 use sandbox_protocol::{
     DaemonControlMessage, HostQuiesceAckV11, NegotiatedCapabilities, ServerControlMessage,
-    WireCodes, capacity_v11::HostHelloV11, parse_daemon_control, parse_server_control,
+    parse_daemon_control, parse_server_control,
 };
 
 fn fixture() -> serde_json::Value {
@@ -72,26 +72,35 @@ fn hello_quiescing_needs_the_capability() {
         if !case["quiescing"].is_null() {
             frame["quiescing"] = case["quiescing"].clone();
         }
-        let parsed = serde_json::from_value::<HostHelloV11>(frame);
+        let parsed = parse_daemon_control(&frame.to_string());
         assert_eq!(parsed.is_ok(), case["valid"] == true, "{}", case["case"]);
         if let Ok(parsed) = parsed {
+            let DaemonControlMessage::Hello {
+                daemon, quiescing, ..
+            } = &parsed
+            else {
+                panic!("expected hello")
+            };
             assert_eq!(
-                parsed.quiescing,
+                *quiescing,
                 case["quiescingParsed"] == true,
                 "{}",
                 case["case"]
             );
             // The quiescing flag is omitted when false.
-            let encoded = serde_json::to_value(&parsed).unwrap();
+            let encoded = serde_json::from_str::<serde_json::Value>(
+                &sandbox_protocol::encode_daemon_control(&parsed).unwrap(),
+            )
+            .unwrap();
             assert_eq!(
                 encoded.get("quiescing").is_some(),
-                parsed.quiescing,
+                *quiescing,
                 "{}",
                 case["case"]
             );
             assert_eq!(
                 encoded["daemon"]["capabilities"].get("quiesce").is_some(),
-                parsed.daemon.capabilities.quiesce,
+                daemon.capabilities.quiesce,
                 "{}",
                 case["case"]
             );
@@ -134,9 +143,8 @@ fn hello_ok_echoes_quiesce_only_when_set() {
 fn daemon_hello_encodes_quiescing_only_with_the_capability() {
     let mut parsed = parse_daemon_control(&hello().to_string()).expect("hello");
     let encode = |message: &DaemonControlMessage| {
-        WireCodes::CURRENT
-            .encode(message, None)
-            .map(|frame| serde_json::from_str::<serde_json::Value>(&frame.text).unwrap())
+        sandbox_protocol::encode_daemon_control(message)
+            .map(|frame| serde_json::from_str::<serde_json::Value>(&frame).unwrap())
     };
     let plain = encode(&parsed).expect("plain hello");
     assert!(plain.get("quiescing").is_none());
@@ -164,7 +172,6 @@ fn daemon_hello_encodes_quiescing_only_with_the_capability() {
     let encoded = encode(&parsed).expect("quiescing hello");
     assert_eq!(encoded["quiescing"], true);
     assert_eq!(encoded["daemon"]["capabilities"]["quiesce"], true);
-    assert!(serde_json::from_value::<HostHelloV11>(encoded.clone()).is_ok());
     let DaemonControlMessage::Hello { quiescing, .. } =
         parse_daemon_control(&encoded.to_string()).expect("round trip")
     else {

@@ -296,11 +296,6 @@ fn observations_change_health_without_repricing_frozen_caps_and_frames_share_tup
         },
         storage_pools: pools.clone(),
     };
-    let fixture: HostHelloV11 = serde_json::from_str(include_str!(
-        "../../../crates/sandbox-protocol/fixtures/control_hello_daemon.json"
-    ))
-    .unwrap();
-    let hello = hello_frame(fixture.daemon, true, 0, &capacity);
     let admission = admission_frame(
         &j,
         1,
@@ -309,15 +304,11 @@ fn observations_change_health_without_repricing_frozen_caps_and_frames_share_tup
         false,
         &capacity,
     );
-    assert_eq!(hello.vm_capacity, admission.vm_capacity);
-    assert_eq!(hello.storage_pools, admission.storage_pools);
-    serde_json::from_value::<HostHelloV11>(serde_json::to_value(&hello).unwrap()).unwrap();
+    assert_eq!(capacity.vm_capacity, admission.vm_capacity);
+    assert_eq!(capacity.storage_pools, admission.storage_pools);
     serde_json::from_value::<HostAdmissionV11>(serde_json::to_value(&admission).unwrap()).unwrap();
     assert!(sandbox_protocol::known_protocol_version("1.0"));
     let health = observe_health(runtime.clone(), &pools);
-    let report = inventory_frame("host", 1, 1, 0, health.clone());
-    serde_json::from_value::<HostInventoryUpdateV11>(serde_json::to_value(report).unwrap())
-        .unwrap();
     let mut holds = LiveSandboxAdmission::new(8, VmCapacity::new(4096, 4).unwrap());
     holds.set_pools(pools.clone());
     holds.update_health(&health);

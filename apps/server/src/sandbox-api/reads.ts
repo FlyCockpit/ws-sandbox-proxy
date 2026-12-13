@@ -197,9 +197,7 @@ export function sdkReadHandlers(registered: readonly SdkRouteId[]): RouteHandler
         limits: {
           ...FS_PROCESS_LIMITS,
           ...VM_SIZE_PUBLIC_LIMITS,
-          commandTimeoutZero:
-            FS_PROCESS_LIMITS.commandTimeoutZero &&
-            enabledSdkFeatures(registered).includes("commands.execute"),
+          commandTimeoutZero: enabledSdkFeatures(registered).includes("commands.execute"),
           sandboxTimeoutMinMs: 1,
           sandboxTimeoutDefaultMs: 300000,
           sandboxTimeoutMaxMs: deploymentFiniteMaxMs(),

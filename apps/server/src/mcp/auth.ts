@@ -1,5 +1,4 @@
 import { requireMcpAuth } from "@better-auth/mcp";
-import type { McpHttpHandler } from "@modelcontextprotocol/server";
 import {
   AgentTokenPolicyBlockedError,
   authenticateAgentTokenSecret,
@@ -30,6 +29,7 @@ import {
   mcpUnauthorized,
   withMcpResponseHeaders,
 } from "./errors.js";
+import type { McpTransport } from "./handler.js";
 
 export type McpAuthInstance = Parameters<typeof requireMcpAuth>[0];
 
@@ -190,7 +190,7 @@ export function releaseWhenBodyEnds(
 
 export function createMcpAuthenticator(options: {
   authInstance: McpAuthInstance;
-  transport: Pick<McpHttpHandler, "fetch">;
+  transport: Pick<McpTransport, "fetch">;
   authenticateAgent?: typeof authenticateAgentTokenSecret;
   grantPrincipal?: typeof principalForMcpGrant;
   recheckPrincipal?: typeof recheckServicePrincipal;
@@ -199,11 +199,20 @@ export function createMcpAuthenticator(options: {
 }) {
   const recheck = options.recheckPrincipal ?? recheckServicePrincipal;
   const recheckTimeoutMs = options.recheckTimeoutMs ?? RECHECK_TIMEOUT_MS;
-  return async (request: Request): Promise<Response> => {
+  return async (request: Request, bufferedBody?: Uint8Array<ArrayBuffer>): Promise<Response> => {
     const resource = canonicalMcpResource(env.BETTER_AUTH_URL);
     let canonical: Request;
     try {
-      canonical = cloneRequestOntoPublicOrigin(request);
+      // The endpoint has consumed the body stream. Keep its request authority,
+      // headers and signal here and hand the bounded bytes to the transport.
+      const envelope = bufferedBody
+        ? new Request(request.url, {
+            method: request.method,
+            headers: request.headers,
+            signal: request.signal,
+          })
+        : request;
+      canonical = cloneRequestOntoPublicOrigin(envelope);
     } catch {
       return withMcpResponseHeaders(new Response(null, { status: 400 }));
     }
@@ -385,27 +394,31 @@ export function createMcpAuthenticator(options: {
       const activeSignal = AbortSignal.any([canonical.signal, controller.signal]);
       const activeRequest = new Request(canonical, { signal: activeSignal });
       const response = await withAuthorityOrigin(origin, () =>
-        options.transport.fetch(activeRequest, {
-          authInfo: {
-            token: presented!.token,
-            clientId: scopedPrincipal.keyId,
-            scopes: [...scopedPrincipal.scopes],
-            resource: new URL(resource),
-            extra: {
-              principal: scopedPrincipal,
-              onCommittedPoolDelete: (id: string) => {
-                if (
-                  deletedPoolId === undefined &&
-                  admittedPrincipal.allowedPoolIds !== "allUsable" &&
-                  admittedPrincipal.allowedPoolIds.has(id)
-                ) {
-                  deletedPoolId = id;
-                  confirmed = () => false;
-                }
+        options.transport.fetch(
+          activeRequest,
+          {
+            authInfo: {
+              token: presented!.token,
+              clientId: scopedPrincipal.keyId,
+              scopes: [...scopedPrincipal.scopes],
+              resource: new URL(resource),
+              extra: {
+                principal: scopedPrincipal,
+                onCommittedPoolDelete: (id: string) => {
+                  if (
+                    deletedPoolId === undefined &&
+                    admittedPrincipal.allowedPoolIds !== "allUsable" &&
+                    admittedPrincipal.allowedPoolIds.has(id)
+                  ) {
+                    deletedPoolId = id;
+                    confirmed = () => false;
+                  }
+                },
               },
             },
           },
-        }),
+          ...(bufferedBody ? ([bufferedBody] as const) : []),
+        ),
       );
       if (activeSignal.aborted && response.body === null)
         return new Response(null, { status: 499 });

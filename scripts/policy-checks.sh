@@ -2487,7 +2487,7 @@ fi
 # B2R3-2: no raw daemon-frame serializers outside the protocol encoder.
 require_file "scripts/check-daemon-frame-encoding.mjs"
 if ! node scripts/check-daemon-frame-encoding.mjs; then
-  echo "POLICY VIOLATION: daemon frames must use WireCodes::encode."
+  echo "POLICY VIOLATION: daemon frames must use encode_daemon_control."
   fail=1
 fi
 

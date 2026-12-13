@@ -54,12 +54,6 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
   consumeCreateConnectBudget: vi.fn(),
   consumeSandboxWriteBudget: charged,
 }));
-const zeroPolicy = vi.hoisted(() => ({ enabled: false }));
-vi.mock("../../../../packages/sandbox-contracts/src/command-timeout-policy", () => ({
-  get commandTimeoutZeroEnabled() {
-    return zeroPolicy.enabled;
-  },
-}));
 const db = await pgTestDatabase();
 const access = await import("@wssp/api/lib/sdk-key-access");
 const { requestDigestMetadata } = await import("@wssp/api/sandbox/idempotency");
@@ -67,7 +61,6 @@ const { createSandboxApi } = await import("./middleware");
 const { connectProcess } = await import("@wssp/api/sandbox/process-connect");
 afterAll(() => db.close());
 afterEach(() => {
-  zeroPolicy.enabled = false;
   charged.mockClear();
   vi.restoreAllMocks();
 });
@@ -732,56 +725,43 @@ it("continuation admission reads cursor content and expiry on the acceptance con
   ).toMatchObject({ resultExpiresAt: expiresAt });
 });
 
-it.each([false, true])(
-  "D-20 native command admission and capabilities share landing switch=%s",
-  async (enabled) => {
-    zeroPolicy.enabled = enabled;
-    const f = await seed();
-    const effective = sandboxCapabilitiesSchema.parse(
+it("accepts timerless commands and reports effective support", async () => {
+  const f = await seed();
+  const effective = sandboxCapabilitiesSchema.parse(
+    await (await f.request(`/sandboxes/${f.sandbox.id}/capabilities`)).json(),
+  );
+  expect(effective.limits.commandTimeoutZero).toBe(true);
+  const global = capabilitiesSchema.parse(await (await f.request("/capabilities")).json());
+  expect(global.limits.commandTimeoutZero).toBe(true);
+  const response = await f.request(`/sandboxes/${f.sandbox.id}/commands`, {
+    argv: ["true"],
+    timeoutMs: 0,
+  });
+  expect(response.status).toBe(202);
+  expect(
+    (
+      await db.inspect.outboxEvent.findFirstOrThrow({
+        where: { userId: f.userId, eventType: "sandbox.command_requested" },
+      })
+    ).payload,
+  ).toMatchObject({ timeoutMs: 0 });
+  for (const mode of ["old", "unknown", "unsupported"] as const) {
+    await db.inspect.sandboxHost.update({
+      where: { id: f.host.id },
+      data: {
+        relayProtocolVersion: mode === "old" ? "0.7" : "1.0",
+        relayProtocolEpoch: mode === "unknown" ? null : 1,
+        admissionRuntime: mode === "unsupported" ? "UNSUPPORTED" : "FAKE",
+      },
+    });
+    const unsupported = sandboxCapabilitiesSchema.parse(
       await (await f.request(`/sandboxes/${f.sandbox.id}/capabilities`)).json(),
     );
-    expect(effective.limits.commandTimeoutZero).toBe(enabled);
-    const global = capabilitiesSchema.parse(await (await f.request("/capabilities")).json());
-    expect(global.limits.commandTimeoutZero).toBe(enabled);
-    const before = await db.inspect.sandboxOperation.count({ where: { userId: f.userId } });
-    const response = await f.request(`/sandboxes/${f.sandbox.id}/commands`, {
-      argv: ["true"],
-      timeoutMs: 0,
-    });
-    if (enabled) {
-      expect(response.status).toBe(202);
-      expect(
-        (
-          await db.inspect.outboxEvent.findFirstOrThrow({
-            where: { userId: f.userId, eventType: "sandbox.command_requested" },
-          })
-        ).payload,
-      ).toMatchObject({ timeoutMs: 0 });
-    } else {
-      expect(response.status).toBe(400);
-      expect(await db.inspect.sandboxOperation.count({ where: { userId: f.userId } })).toBe(before);
-      expect(await db.inspect.outboxEvent.count({ where: { userId: f.userId } })).toBe(0);
-      expect(charged).not.toHaveBeenCalled();
-    }
-    for (const mode of ["old", "unknown", "unsupported"] as const) {
-      await db.inspect.sandboxHost.update({
-        where: { id: f.host.id },
-        data: {
-          relayProtocolVersion: mode === "old" ? "0.7" : "1.0",
-          relayProtocolEpoch: mode === "unknown" ? null : 1,
-          admissionRuntime: mode === "unsupported" ? "UNSUPPORTED" : "FAKE",
-        },
-      });
-      const unsupported = sandboxCapabilitiesSchema.parse(
-        await (await f.request(`/sandboxes/${f.sandbox.id}/capabilities`)).json(),
-      );
-      expect(unsupported.limits.commandTimeoutZero).toBe(false);
-    }
-  },
-);
+    expect(unsupported.limits.commandTimeoutZero).toBe(false);
+  }
+});
 
 it("binds detached intent and its normalized timer in command replay", async () => {
-  zeroPolicy.enabled = true;
   const f = await seed();
   const path = `/sandboxes/${f.sandbox.id}/commands`;
   const key = randomUUID();

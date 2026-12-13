@@ -143,11 +143,22 @@ vi.mock("@wssp/queue", () => ({ redisConnection: {} }));
 vi.mock("@wssp/db", () => ({ default: {} }));
 
 import { ORPCError } from "@orpc/server";
+import { parseRequestInput } from "@wssp/api/lib/request-input";
+import { MCP_TOOLS } from "@wssp/api/mcp/tool-contracts";
 import { hostNotFound, poolNotFound } from "@wssp/api/sandbox/errors";
 import { sdkListSandboxes } from "@wssp/api/sandbox/sdk-reads";
 import { createMcpAuthenticator } from "./auth";
 import { createMcpTransport } from "./handler";
-import { dispatchMcpTool } from "./tool-dispatch";
+import { dispatchMcpTool as dispatchValidatedMcpTool } from "./tool-dispatch";
+
+const dispatchMcpTool: typeof dispatchValidatedMcpTool = async (principal, name, raw, ...options) =>
+  dispatchValidatedMcpTool(
+    principal,
+    name,
+    parseRequestInput(MCP_TOOLS.find((tool) => tool.name === name)!.input, raw, "Bad Request"),
+    ...options,
+  );
+
 import { callMcpTool } from "./tools";
 
 const p: ServicePrincipal = {

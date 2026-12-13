@@ -1,4 +1,4 @@
-//! Strict staged capacity/storage shapes, deliberately absent from negotiation and WireCodes.
+//! Shared relay capacity and storage types.
 use crate::vm_size::{VmCapacity, VmSize, VmSizeError, vm_size_limits};
 use serde::{Deserialize, Serialize};
 
@@ -53,38 +53,33 @@ fn normalize_numbers(value: &mut serde_json::Value) {
 // One field definition for public serialization and private strict deserialization.
 macro_rules! checked {
     ($public:ident, $raw:ident, { $( $field:ident : $ty:ty ),* $(,)? }, $v:ident, $valid:expr) => {
-        checked!($public, $raw, { $($field: $ty),* }, optional {}, $v, $valid);
-    };
-    // `optional` fields may be absent (their default) and are never encoded
-    // at their default, so a frame has one canonical spelling.
-    ($public:ident, $raw:ident, { $( $field:ident : $ty:ty ),* $(,)? }, optional { $( $ofield:ident : $oty:ty ),* $(,)? }, $v:ident, $valid:expr) => {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "camelCase", try_from = "serde_json::Value")]
         pub struct $public {
             $(pub $field: $ty,)*
-            $(#[serde(default, skip_serializing_if = "is_default")] pub $ofield: $oty,)*
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct $raw { $($field: $ty,)* $(#[serde(default)] $ofield: $oty,)* }
+        struct $raw { $($field: $ty,)* }
+        impl $public {
+            pub(crate) fn is_valid(&self) -> bool {
+                let $v = self;
+                $valid
+            }
+        }
         impl TryFrom<serde_json::Value> for $public {
             type Error = VmSizeError;
-            fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-                let mut value = value;
+            fn try_from(mut value: serde_json::Value) -> Result<Self, Self::Error> {
                 normalize_numbers(&mut value);
-                // Nullable scalar fields are required, rather than silently omitted.
+                // Nullable fields are required, rather than silently omitted.
                 let object = value.as_object().ok_or(VmSizeError)?;
                 $(if !object.contains_key(&wire_name(stringify!($field))) { return Err(VmSizeError); })*
                 let raw: $raw = serde_json::from_value(value).map_err(|_| VmSizeError)?;
-                let $v = Self { $($field: raw.$field,)* $($ofield: raw.$ofield,)* };
-                if $valid { Ok($v) } else { Err(VmSizeError) }
+                let parsed = Self { $($field: raw.$field,)* };
+                if parsed.is_valid() { Ok(parsed) } else { Err(VmSizeError) }
             }
         }
     }
-}
-
-fn is_default<T: Default + PartialEq>(value: &T) -> bool {
-    *value == T::default()
 }
 
 checked!(VmSizeV11, RawVmSizeV11, {
@@ -270,7 +265,7 @@ impl StoragePoolV11 {
         }
     }
 }
-fn unique_pools<'a>(pools: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+pub(crate) fn unique_pools<'a>(pools: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
     let mut names = std::collections::BTreeSet::new();
     let mut markers = std::collections::BTreeSet::new();
     pools
@@ -282,12 +277,6 @@ checked!(HostStaticCapacityV11, RawHostStaticCapacityV11, {
     vm_capacity: VmCapacityV11,
     storage_pools: Vec<StoragePoolV11>,
 }, v, vm_size_limits().is_ok_and(|l| v.storage_pools.len() <= l.storage_pool_max) && unique_pools(v.storage_pools.iter().map(|p| (p.name.as_str(), p.marker.as_str()))));
-
-checked!(HostInventoryV11, RawHostInventoryV11, {
-    host_id: String,
-    schedulable: bool,
-    sandbox_count: u32,
-}, v, !v.host_id.is_empty() && v.host_id.chars().count() <= 128 && vm_size_limits().is_ok_and(|l| v.sandbox_count <= l.host_managed_sandbox_ceiling));
 
 checked!(PinnedAllocationV11, RawPinnedAllocationV11, {
     cpu_count: u32,
@@ -312,411 +301,6 @@ checked!(HostAdmissionV11, RawHostAdmissionV11, {
     vm_capacity: VmCapacityV11,
     storage_pools: Vec<StoragePoolV11>,
 }, v, v.r#type == "host.admission" && v.image.as_ref().is_none_or(crate::ImageAdmissionV11::is_valid) && crate::ids::valid_journal_identity(&v.journal_id) && v.connection_epoch > 0 && v.connection_epoch <= i32::MAX as u32 && vm_size_limits().is_ok_and(|l| v.storage_pools.len() <= l.storage_pool_max) && unique_pools(v.storage_pools.iter().map(|p| (p.name.as_str(), p.marker.as_str()))));
-
-checked!(HostInventoryUpdateV11, RawHostInventoryUpdateV11, {
-    r#type: String,
-    id: String,
-    connection_epoch: u32,
-    observation_sequence: u64,
-    inventory: HostInventoryV11,
-    storage_pools: Vec<StorageHealthV11>,
-}, v, v.r#type == "inventory.update" && !v.id.is_empty() && v.id.chars().count() <= 128 && v.connection_epoch > 0 && v.connection_epoch <= i32::MAX as u32 && scalar(v.observation_sequence) && vm_size_limits().is_ok_and(|l| v.storage_pools.len() <= l.storage_pool_max) && unique_pools(v.storage_pools.iter().map(|p| (p.name.as_str(), p.marker.as_str()))));
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RelayVersionV11 {
-    #[serde(rename = "1.0")]
-    V11,
-}
-checked!(DaemonCapabilitiesBaseV11, RawDaemonCapabilitiesBaseV11, {
-    protocol_version: RelayVersionV11,
-    binary_frames: bool,
-    cancellation: bool,
-    operation_wal: bool,
-    host_inventory: bool,
-    max_binary_chunk_bytes: u32,
-    stream_window_chunks: u32,
-    runtime_kind: crate::RuntimeKind,
-    egress_policy: bool,
-    terminal: bool,
-    host_terminal: bool,
-    require_host_terminal_totp: bool,
-    policy_revision: u64,
-    host_managed_sandbox_ceiling: u32,
-}, v, scalar(v.policy_revision) && v.binary_frames && v.cancellation && v.operation_wal && v.host_inventory && v.max_binary_chunk_bytes as usize == crate::SANDBOX_BINARY_CHUNK_MAX_BYTES && v.stream_window_chunks as usize == crate::SANDBOX_STREAM_WINDOW_CHUNKS && vm_size_limits().is_ok_and(|l| v.host_managed_sandbox_ceiling == l.host_managed_sandbox_ceiling));
-/// The wire keys of [`DaemonCapabilitiesBaseV11`].
-const DAEMON_CAPABILITIES_BASE_KEYS: &[&str] = &[
-    "protocolVersion",
-    "binaryFrames",
-    "cancellation",
-    "operationWal",
-    "hostInventory",
-    "maxBinaryChunkBytes",
-    "streamWindowChunks",
-    "runtimeKind",
-    "egressPolicy",
-    "terminal",
-    "hostTerminal",
-    "requireHostTerminalTotp",
-    "policyRevision",
-    "hostManagedSandboxCeiling",
-];
-/// Hello capabilities with a required lease ceiling; null means unlimited.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", try_from = "serde_json::Value")]
-pub struct DaemonCapabilitiesV11 {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_commands: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_files: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_command_max_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "is_zero_agent_policy_revision")]
-    pub agent_policy_revision: u64,
-    #[serde(flatten)]
-    pub base: DaemonCapabilitiesBaseV11,
-    pub max_lease_ms: Option<u64>,
-    /// Optional image-cache runtime features.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<crate::ImageCapabilitiesV11>,
-    /// Optional resolver refusal diagnostics.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub egress_refused_hints: bool,
-    /// Optional template start and ready command support.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub template_startup: bool,
-    /// Optional credential runtime features.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credentials: Option<crate::CredentialCapabilitiesV11>,
-    /// Required open-egress and guard capability evidence.
-    pub egress: crate::EgressCapabilitiesV11,
-    /// Required command-output chunk ceiling offered to the server.
-    #[serde(deserialize_with = "crate::egress::present")]
-    pub max_output_chunk_bytes: Option<u32>,
-    /// Optional graceful quiesce support.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub quiesce: bool,
-    /// Required support for per-entry inventory census results.
-    pub census_entry_results: bool,
-    /// Optional reattachment grace for detached sandbox terminals.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub terminal_resume: Option<crate::TerminalResumeCapabilityV11>,
-    /// Required support for receipts still being resolved after reconnect.
-    pub pending_receipts: bool,
-    /// Required support for per-entry connected expiry results.
-    pub expiry_status_results: bool,
-    /// Optional in-flight expiry observation status frames (`sandbox.expiry_observation`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub expiry_observation_status: bool,
-    /// Required observation ordering for connected expiry results.
-    pub observation_fence: bool,
-    /// Required support for retiring unknown commands on host proof.
-    pub command_retire: bool,
-    /// Optional guest sudo runtime support.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub guest_sudo: bool,
-    /// Optional nested virtualization, after node consent and runtime preflight.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub nested_virt: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub nested_virt_for_others: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::egress::present"
-    )]
-    pub nested_virt_reason: Option<crate::NestedVirtReason>,
-    /// Optional `image.bootIdentity` version (0 = absent, else 1).
-    #[serde(default, skip_serializing_if = "crate::capabilities::is_zero_u32")]
-    pub boot_identity: u32,
-    /// Optional stopped-disk transfer support; requires image fetching.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub disk_offload: bool,
-    /// Optional preview tunnels: a hash-verified client is installed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tunnel: Option<crate::TunnelCapabilityV11>,
-    /// Optional: the daemon accepts a launch dispatch's `tunnelPorts`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub tunnel_ports: bool,
-    /// Optional interactive channels (`channel.*`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channels: Option<crate::ChannelsCapability>,
-}
-impl TryFrom<serde_json::Value> for DaemonCapabilitiesV11 {
-    type Error = VmSizeError;
-    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
-        let mut value = value;
-        let object = value.as_object_mut().ok_or(VmSizeError)?;
-        let max_lease_ms = match object.remove("maxLeaseMs") {
-            None => return Err(VmSizeError),
-            Some(serde_json::Value::Null) => None,
-            Some(raw) => {
-                let mut raw = raw;
-                normalize_numbers(&mut raw);
-                Some(raw.as_u64().ok_or(VmSizeError)?)
-            }
-        };
-        if !crate::valid_lease_ceiling(max_lease_ms) {
-            return Err(VmSizeError);
-        }
-        let image = match object.remove("image") {
-            None => None,
-            Some(raw) => {
-                let image: crate::ImageCapabilitiesV11 =
-                    serde_json::from_value(raw).map_err(|_| VmSizeError)?;
-                if !image.is_valid() {
-                    return Err(VmSizeError);
-                }
-                Some(image)
-            }
-        };
-        // Only an explicit boolean; `false` is legal but never encoded.
-        let egress_refused_hints = match object.remove("egressRefusedHints") {
-            None => false,
-            Some(serde_json::Value::Bool(value)) => value,
-            Some(_) => return Err(VmSizeError),
-        };
-        let template_startup = match object.remove("templateStartup") {
-            None => false,
-            Some(serde_json::Value::Bool(value)) => value,
-            Some(_) => return Err(VmSizeError),
-        };
-        let credentials = match object.remove("credentials") {
-            None => None,
-            Some(raw) => {
-                let credentials: crate::CredentialCapabilitiesV11 =
-                    serde_json::from_value(raw).map_err(|_| VmSizeError)?;
-                if !credentials.is_valid() {
-                    return Err(VmSizeError);
-                }
-                Some(credentials)
-            }
-        };
-        let egress = match object.remove("egress") {
-            None => return Err(VmSizeError),
-            Some(raw) => serde_json::from_value::<crate::EgressCapabilitiesV11>(raw)
-                .map_err(|_| VmSizeError)?,
-        };
-        // The chunk ceiling is required and must be in the shared range.
-        let max_output_chunk_bytes = match object.remove("maxOutputChunkBytes") {
-            None => return Err(VmSizeError),
-            Some(raw) => {
-                let mut raw = raw;
-                normalize_numbers(&mut raw);
-                let bytes = raw
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .ok_or(VmSizeError)?;
-                if !crate::valid_output_chunk_bytes(bytes) {
-                    return Err(VmSizeError);
-                }
-                Some(bytes)
-            }
-        };
-        let quiesce = match object.remove("quiesce") {
-            None => false,
-            Some(serde_json::Value::Bool(value)) => value,
-            Some(_) => return Err(VmSizeError),
-        };
-        // Core protocol features require an explicit `true`.
-        let census_entry_results = match object.remove("censusEntryResults") {
-            None => return Err(VmSizeError),
-            Some(serde_json::Value::Bool(true)) => true,
-            Some(_) => return Err(VmSizeError),
-        };
-        // Core protocol features require an explicit `true`.
-        let mut offer = |name: &str| match object.remove(name) {
-            None if matches!(
-                name,
-                "guestSudo" | "diskOffload" | "tunnelPorts" | "expiryObservationStatus"
-            ) =>
-            {
-                Ok(false)
-            }
-            None => Err(VmSizeError),
-            Some(serde_json::Value::Bool(true)) => Ok(true),
-            Some(_) => Err(VmSizeError),
-        };
-        let pending_receipts = offer("pendingReceipts")?;
-        let expiry_status_results = offer("expiryStatusResults")?;
-        let expiry_observation_status = offer("expiryObservationStatus")?;
-        let observation_fence = offer("observationFence")?;
-        let command_retire = offer("commandRetire")?;
-        let guest_sudo = offer("guestSudo")?;
-        let disk_offload = offer("diskOffload")?;
-        let tunnel_ports = offer("tunnelPorts")?;
-        // Optional booleans may explicitly be false; older hellos omit them.
-        let nested_virt = match object.remove("nestedVirt") {
-            None => false,
-            Some(serde_json::Value::Bool(value)) => value,
-            _ => return Err(VmSizeError),
-        };
-        let nested_virt_for_others = match object.remove("nestedVirtForOthers") {
-            None => false,
-            Some(serde_json::Value::Bool(value)) => value,
-            _ => return Err(VmSizeError),
-        };
-        let nested_virt_reason: Option<crate::NestedVirtReason> =
-            match object.remove("nestedVirtReason") {
-                None => None,
-                Some(value) => Some(serde_json::from_value(value).map_err(|_| VmSizeError)?),
-            };
-        if (nested_virt_for_others && !nested_virt) || (nested_virt && nested_virt_reason.is_some())
-        {
-            return Err(VmSizeError);
-        }
-        // Absent on older daemons; otherwise exactly the version this
-        // protocol defines (never 0, which is encoded by omission).
-        let boot_identity = match object.remove("bootIdentity") {
-            None => 0,
-            Some(raw) if raw.as_u64() == Some(u64::from(crate::BOOT_IDENTITY_VERSION)) => {
-                crate::BOOT_IDENTITY_VERSION
-            }
-            Some(_) => return Err(VmSizeError),
-        };
-        // Offload staging and restore fetch ride on the image cache.
-        if disk_offload && !image.as_ref().is_some_and(|image| image.fetch) {
-            return Err(VmSizeError);
-        }
-        let mut optional_bool = |name| match object.remove(name) {
-            None => Ok(false),
-            Some(serde_json::Value::Bool(v)) => Ok(v),
-            _ => Err(VmSizeError),
-        };
-        let host_commands = optional_bool("hostCommands")?;
-        let host_files = optional_bool("hostFiles")?;
-        let host_command_max_ms = match object.remove("hostCommandMaxMs") {
-            None => None,
-            Some(v) => Some(v.as_u64().ok_or(VmSizeError)?),
-        };
-        let agent_policy_revision = match object.remove("agentPolicyRevision") {
-            None => 0,
-            Some(v) => v.as_u64().ok_or(VmSizeError)?,
-        };
-        if !crate::valid_host_agent_policy(
-            host_commands,
-            host_files,
-            host_command_max_ms,
-            agent_policy_revision,
-        ) {
-            return Err(VmSizeError);
-        }
-        let tunnel = match object.remove("tunnel") {
-            None => None,
-            Some(raw) => {
-                let mut raw = raw;
-                normalize_numbers(&mut raw);
-                let tunnel: crate::TunnelCapabilityV11 =
-                    serde_json::from_value(raw).map_err(|_| VmSizeError)?;
-                if !tunnel.is_valid() {
-                    return Err(VmSizeError);
-                }
-                Some(tunnel)
-            }
-        };
-        let channels = match object.remove("channels") {
-            None => None,
-            Some(raw) => {
-                let channels: crate::ChannelsCapability =
-                    serde_json::from_value(raw).map_err(|_| VmSizeError)?;
-                if !channels.is_valid() {
-                    return Err(VmSizeError);
-                }
-                Some(channels)
-            }
-        };
-        let terminal_resume = match object.remove("terminalResume") {
-            None => None,
-            Some(raw) => {
-                let mut raw = raw;
-                normalize_numbers(&mut raw);
-                let capability: crate::TerminalResumeCapabilityV11 =
-                    serde_json::from_value(raw).map_err(|_| VmSizeError)?;
-                if !capability.is_valid() {
-                    return Err(VmSizeError);
-                }
-                Some(capability)
-            }
-        };
-        // Every other key was removed above. Like the server (1.6 and later),
-        // keep only the base keys: an unknown capability key is ignored, never
-        // refused, and never reaches the parsed value (it grants nothing).
-        object.retain(|key, _| DAEMON_CAPABILITIES_BASE_KEYS.contains(&key.as_str()));
-        Ok(Self {
-            host_commands,
-            host_files,
-            host_command_max_ms,
-            agent_policy_revision,
-            base: DaemonCapabilitiesBaseV11::try_from(value)?,
-            max_lease_ms,
-            image,
-            egress_refused_hints,
-            template_startup,
-            credentials,
-            egress,
-            max_output_chunk_bytes,
-            quiesce,
-            census_entry_results,
-            terminal_resume,
-            pending_receipts,
-            expiry_status_results,
-            expiry_observation_status,
-            observation_fence,
-            command_retire,
-            guest_sudo,
-            nested_virt,
-            nested_virt_for_others,
-            nested_virt_reason,
-            boot_identity,
-            disk_offload,
-            tunnel,
-            tunnel_ports,
-            channels,
-        })
-    }
-}
-pub(crate) fn optional_daemon_version<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DaemonHelloV11 {
-    pub host_id: String,
-    pub label: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "optional_daemon_version"
-    )]
-    pub version: Option<String>,
-    /// Display-only Incus server version (`crate::valid_incus_version`).
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "optional_daemon_version"
-    )]
-    pub incus_version: Option<String>,
-    pub capabilities: DaemonCapabilitiesV11,
-}
-checked!(HostHelloV11, RawHostHelloV11, {
-    r#type: String,
-    id: String,
-    protocol_version: RelayVersionV11,
-    supported_protocol_versions: Vec<RelayVersionV11>,
-    daemon: DaemonHelloV11,
-    inventory: HostInventoryV11,
-    vm_capacity: VmCapacityV11,
-    storage_pools: Vec<StoragePoolV11>,
-}, optional {
-    update: Option<crate::HelloUpdate>,
-    // WP7: a reconnect while quiescing; only with the `quiesce` capability.
-    quiescing: bool,
-}, v, v.update.as_ref().is_none_or(crate::HelloUpdate::is_valid) && (!v.quiescing || v.daemon.capabilities.quiesce) && v.r#type == "hello" && !v.id.is_empty() && v.id.chars().count() <= 128 && v.supported_protocol_versions.len() == 1 && v.daemon.host_id == v.inventory.host_id && v.daemon.label.chars().count() <= 256 && v.daemon.version.as_ref().is_none_or(|v| v.chars().count() <= 128) && v.daemon.incus_version.as_deref().is_none_or(crate::valid_incus_version) && vm_size_limits().is_ok_and(|l| v.storage_pools.len() <= l.storage_pool_max) && unique_pools(v.storage_pools.iter().map(|p| (p.name.as_str(), p.marker.as_str()))));
-
-fn is_zero_agent_policy_revision(value: &u64) -> bool {
-    *value == 0
-}
 
 #[cfg(test)]
 mod tests {
@@ -747,10 +331,10 @@ mod tests {
                     .map(|v| serde_json::to_value(v).unwrap()),
                 "pool" => serde_json::from_value::<StoragePoolV11>(c.input)
                     .map(|v| serde_json::to_value(v).unwrap()),
-                "inventory" => serde_json::from_value::<HostInventoryUpdateV11>(c.input)
-                    .map(|v| serde_json::to_value(v).unwrap()),
-                "hello" => serde_json::from_value::<HostHelloV11>(c.input)
-                    .map(|v| serde_json::to_value(v).unwrap()),
+                "inventory" | "hello" => crate::parse_daemon_control(&c.input.to_string())
+                    .and_then(|frame| crate::encode_daemon_control(&frame))
+                    .map(|v| serde_json::from_str(&v).unwrap())
+                    .map_err(serde::de::Error::custom),
                 "allocation" => serde_json::from_value::<PinnedAllocationV11>(c.input)
                     .map(|v| serde_json::to_value(v).unwrap()),
                 _ => panic!("unknown fixture kind"),
@@ -773,12 +357,6 @@ mod tests {
         let mut hello: serde_json::Value =
             serde_json::from_str(include_str!("../fixtures/control_hello_daemon.json")).unwrap();
         hello["daemon"]["incusVersion"] = "7.7".into();
-        let parsed = serde_json::from_value::<HostHelloV11>(hello.clone()).unwrap();
-        assert_eq!(parsed.daemon.incus_version.as_deref(), Some("7.7"));
-        assert_eq!(
-            serde_json::to_value(&parsed).unwrap()["daemon"]["incusVersion"],
-            "7.7"
-        );
         let message = crate::parse_daemon_control_for_version(&hello.to_string(), "1.0").unwrap();
         let crate::DaemonControlMessage::Hello { daemon, .. } = &message else {
             panic!("not a hello");
@@ -793,10 +371,6 @@ mod tests {
         ] {
             hello["daemon"]["incusVersion"] = bad.clone();
             assert!(
-                serde_json::from_value::<HostHelloV11>(hello.clone()).is_err(),
-                "{bad}"
-            );
-            assert!(
                 crate::parse_daemon_control_for_version(&hello.to_string(), "1.0").is_err(),
                 "{bad}"
             );
@@ -805,7 +379,6 @@ mod tests {
     #[test]
     fn capacity_v11_fixture_is_active() {
         let fixture = include_str!("../fixtures/control_hello_daemon.json");
-        serde_json::from_str::<HostHelloV11>(fixture).unwrap();
         assert!(crate::known_protocol_version("1.0"));
         assert!(crate::parse_daemon_control_for_version(fixture, "1.0").is_ok());
         for reason in ["ram", "vcpu", "disk", "storage", "ceiling"] {

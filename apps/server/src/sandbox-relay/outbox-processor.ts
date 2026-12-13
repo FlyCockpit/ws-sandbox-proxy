@@ -87,7 +87,6 @@ import {
   dispatchHasDiskFields,
   dispatchImageV11Schema,
   type EgressPolicyWire,
-  FS_PROCESS_LIMITS,
   isCanonicalEgressPolicyWire,
   pinnedAllocationV11Schema,
   processRefSchema,
@@ -725,9 +724,6 @@ async function dispatchClaimedEvent(
     if (
       !control &&
       (misplacedBuildFields ||
-        (kind === "command.run" &&
-          payload.timeoutMs === 0 &&
-          !FS_PROCESS_LIMITS.commandTimeoutZero) ||
         nakedSignal ||
         (requiresFsProcess && fsProcessHostUnsupported(protocolHost)))
     ) {

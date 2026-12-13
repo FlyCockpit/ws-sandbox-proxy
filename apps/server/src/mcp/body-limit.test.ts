@@ -3,12 +3,12 @@ import { expect, it, vi } from "vitest";
 
 vi.mock("../client-ip.js", () => ({ resolveClientIp: () => "192.0.2.1" }));
 
-import { mcpJsonBodyLimit } from "./body-limit";
+import { type McpBodyEnv, mcpJsonBodyLimit } from "./body-limit";
 
 function app() {
-  const value = new Hono();
+  const value = new Hono<McpBodyEnv>();
   value.use("/*", mcpJsonBodyLimit({ maxBytes: 16, deadlineMs: 10 }));
-  value.post("/", async (c) => c.text(await c.req.text()));
+  value.post("/", (c) => c.text(new TextDecoder().decode(c.var.mcpBody)));
   return value;
 }
 it("counts actual bytes even when Content-Length understates them", async () => {

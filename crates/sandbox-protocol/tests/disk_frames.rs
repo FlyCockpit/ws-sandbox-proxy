@@ -3,7 +3,7 @@
 //! `apps/server/src/sandbox-relay/protocol-disk.test.ts`.
 
 use sandbox_protocol::{
-    DaemonCapabilities, DaemonControlMessage, LaunchMode, ServerControlMessage, WireCodes,
+    DaemonCapabilities, DaemonControlMessage, LaunchMode, ServerControlMessage,
     encode_server_control, parse_daemon_control, parse_server_control,
 };
 
@@ -22,10 +22,7 @@ fn without_nulls(mut value: serde_json::Value) -> serde_json::Value {
 }
 
 fn daemon_value(frame: &DaemonControlMessage) -> serde_json::Value {
-    let text = WireCodes::negotiated("1.0")
-        .encode(frame, None)
-        .unwrap()
-        .text;
+    let text = sandbox_protocol::encode_daemon_control(frame).unwrap();
     serde_json::from_str(&text).unwrap()
 }
 
@@ -134,10 +131,8 @@ fn receipts_without_launch_mode_are_unchanged() {
     receipt.as_object_mut().unwrap().remove("launchMode");
     let parsed = parse_daemon_control(&receipt.to_string()).unwrap();
     assert!(
-        !WireCodes::negotiated("1.0")
-            .encode(&parsed, None)
+        !sandbox_protocol::encode_daemon_control(&parsed)
             .unwrap()
-            .text
             .contains("launchMode")
     );
     receipt["launchMode"] = serde_json::Value::Null;

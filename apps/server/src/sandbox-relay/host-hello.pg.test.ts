@@ -537,12 +537,12 @@ describe("disk offload capability on hello (real PostgreSQL)", () => {
   });
 });
 
-describe("image.bootIdentity from the hello (advertised, or a released 1.5.0+ daemon)", () => {
+describe("image.bootIdentity advertised in the hello", () => {
   it.each([
     ["1.4.1", undefined, false],
     ["1.4.1", 1, true],
-    ["1.5.0", undefined, true],
-    ["1.5.1", undefined, true],
+    ["1.7.1", undefined, false],
+    ["1.7.1", 1, true],
     ["1.6.0-dev", 1, true],
     ["1.6.0-dev", undefined, false],
     ["1.5.0-rc.1", undefined, false],
@@ -615,6 +615,7 @@ describe("image.bootIdentity from the hello (advertised, or a released 1.5.0+ da
       const message = helloFixture(f.hostId, false);
       message.daemon.capabilities.runtimeKind = "incus_kvm";
       message.daemon.version = version;
+      message.daemon.capabilities.bootIdentity = 1;
       message.daemon.incusVersion = `${INCUS_TESTED_SERIES[0]}.1`;
       const connectionEpoch = await commitHostHello({ identity, message, now: new Date() });
       if (admit)
@@ -663,7 +664,7 @@ describe("image.bootIdentity from the hello (advertised, or a released 1.5.0+ da
         targetHasCapabilities(tx, f.ownerId, { poolId: null, requestedHostId: f.hostId }, need),
       );
     // Admitted, then an update-only reconnect.
-    await full("1.5.0", true);
+    await full("1.7.1", true);
     expect(await passes(false)).toBe(true);
     await updateOnly();
     expect(await passes(false)).toBe(false);
@@ -672,13 +673,13 @@ describe("image.bootIdentity from the hello (advertised, or a released 1.5.0+ da
     // Other evidence is untouched (the frozen channel only drops capabilities).
     expect(await features()).toHaveProperty("incusVersion");
     // Pending (hello, no admission), then an update-only reconnect.
-    await full("1.5.0", false);
+    await full("1.7.1", false);
     expect(await passes(true)).toBe(true);
     await updateOnly();
     expect(await passes(true)).toBe(false);
     expect(await features()).not.toHaveProperty("helloBootIdentity");
-    // A full 1.5.0 hello and admission restore it.
-    await full("1.5.0", true);
+    // A full 1.7.1 hello and admission restore it.
+    await full("1.7.1", true);
     expect(await passes(false)).toBe(true);
     expect(await direct()).toBe(true);
   });

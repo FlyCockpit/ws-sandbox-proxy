@@ -25,6 +25,28 @@ pub(super) struct Adoption<'a> {
     pub resolutions: &'a super::resolutions::InFlightResolutions,
 }
 
+#[cfg(test)]
+fn with_fixture_adoption<T>(
+    runtime: &std::sync::Arc<dyn sandbox_runtime::SandboxRuntime>,
+    journal: &std::sync::Arc<HostJournal>,
+    run: impl FnOnce(&Adoption<'_>) -> T,
+) -> T {
+    let authority = super::authority::HostAuthority::with_journal(journal.clone());
+    let relay = RelaySupervisor::start(
+        runtime.clone(),
+        journal.clone(),
+        authority.clone(),
+        #[cfg(target_os = "linux")]
+        None,
+    );
+    run(&Adoption {
+        authority: &authority,
+        relay: &relay,
+        epoch: 1,
+        resolutions: &super::resolutions::InFlightResolutions::default(),
+    })
+}
+
 impl Adoption<'_> {
     /// Sandboxes a census must not wait on: carried or pending lifecycle
     /// work, and queued or active lifecycle jobs.
@@ -241,17 +263,16 @@ pub(super) fn reconcile_after_hello(
     binding: &TransportBindingV11,
     runtime: &std::sync::Arc<dyn sandbox_runtime::SandboxRuntime>,
     socket: &mut RelaySocket,
-    wire: sandbox_protocol::WireCodes,
     expiry: &super::expiry::ExpiryService,
     epoch: Option<u64>,
-    adoption: Option<&Adoption<'_>>,
+    adoption: &Adoption<'_>,
     deferred: &mut DeferredPushes,
 ) -> Result<ExpiryReported> {
     let key_control = KeyControl {
         journal,
         binding,
         epoch,
-        credentials: adoption.and_then(|a| a.relay.credentials()),
+        credentials: adoption.relay.credentials(),
     };
     if binding.host_owner_id.is_empty() {
         bail!("hello has no owner binding");
@@ -260,19 +281,15 @@ pub(super) fn reconcile_after_hello(
     // residue to resolve nor a receipt to replay here: the adoption step
     // below adopts it, receipts it, or revokes it.
     let carried: std::collections::HashSet<String> = adoption
-        .map(|a| {
-            a.authority
-                .carried()
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect()
-        })
-        .unwrap_or_default();
+        .authority
+        .carried()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     // Receipt resolutions outlive sessions (WP2). One that finished since the
     // last session already journaled its result, which the replay below
     // reports; a failed one is retried below.
-    let session_resolutions = super::resolutions::InFlightResolutions::default();
-    let resolutions = adoption.map_or(&session_resolutions, |a| a.resolutions);
+    let resolutions = adoption.resolutions;
     for (operation_id, finished) in resolutions.take_finished() {
         if let Err(error) = finished {
             tracing::warn!(
@@ -283,20 +300,11 @@ pub(super) fn reconcile_after_hello(
     }
     // Never wait on a sandbox whose carried or in-flight lifecycle work, or a
     // still-running receipt resolution, may hold its lock (live finding R-1).
-    let mut busy = adoption.map(Adoption::busy).unwrap_or_default();
+    let mut busy = adoption.busy();
     busy.extend(resolutions.busy_sandboxes());
     // Adopt before potentially slow receipt resolution to preserve carry grace.
-    if let Some(adoption) = adoption {
-        adopt_carried(
-            journal,
-            binding,
-            socket,
-            wire,
-            key_control,
-            adoption,
-            deferred,
-        )?;
-    }
+    adopt_carried(journal, binding, socket, key_control, adoption, deferred)?;
+    let relay = adoption.relay;
     // Present later lifecycle evidence before its predecessors. The server can
     // settle old UNKNOWN rows and return cleanup-bound confirmations in this
     // same inventory pass. Admission still waits for the entire inventory.
@@ -312,7 +320,6 @@ pub(super) fn reconcile_after_hello(
         if receipt.phase != ReceiptPhase::Result && busy.contains(&receipt.sandbox_id) {
             continue;
         }
-        let relay = adoption.map(|a| a.relay);
         if receipt.kind == "command.run" && !receipt.digest_pruned {
             let (id, generation, attempt) =
                 (&receipt.operation_id, receipt.generation, receipt.attempt);
@@ -324,7 +331,7 @@ pub(super) fn reconcile_after_hello(
                     .lookup(id)
                     .context("unissued command receipt missing")?;
             } else if receipt.phase == ReceiptPhase::Effect && output_total(&receipt).is_none() {
-                if relay.is_some_and(|relay| relay.output_open(id, generation, attempt)) {
+                if relay.output_open(id, generation, attempt) {
                     continue;
                 }
                 // Persist the existing UNKNOWN state so an exact confirmation
@@ -365,12 +372,12 @@ pub(super) fn reconcile_after_hello(
             // No download bytes after restart. Do not rewrite the durable result.
             receipt = reportable_receipt(receipt);
         }
-        publish_inventory(socket, wire, key_control, deferred, relay, receipt)?;
+        publish_inventory(socket, key_control, deferred, relay, receipt)?;
     }
     // An exact confirmation can clear a PUT predecessor even when the audited
     // successor never arrived. A receipt ACK alone leaves the journal intact.
-    if let Some(adoption) = adoption.filter(|a| a.authority.attached_before(a.epoch)) {
-        audit_dispatches(journal, socket, wire, key_control, adoption, deferred)?;
+    if adoption.authority.attached_before(adoption.epoch) {
+        audit_dispatches(journal, socket, key_control, adoption, deferred)?;
     }
     // A receipt deferred above still holds its sandbox: the census must not
     // wait on it either (WP2).
@@ -421,7 +428,6 @@ pub(super) fn reconcile_after_hello(
         states,
         &busy,
         key_control,
-        wire,
         deferred,
         adoption,
     )?;
@@ -492,7 +498,6 @@ fn adopt_carried(
     journal: &HostJournal,
     binding: &TransportBindingV11,
     socket: &mut RelaySocket,
-    wire: sandbox_protocol::WireCodes,
     key_control: KeyControl<'_>,
     adoption: &Adoption<'_>,
     deferred: &mut DeferredPushes,
@@ -542,27 +547,23 @@ fn adopt_carried(
         };
         sent += 1;
         socket.send(tungstenite::Message::Text(
-            super::spell(
-                wire,
-                &DaemonControlMessage::OperationAdopt {
-                    sandbox_owner_id: receipt.sandbox_owner_id.clone(),
-                    operation_id: id.clone(),
-                    sandbox_id: receipt.sandbox_id.clone(),
-                    generation: work.generation,
-                    attempt: work.attempt,
-                    body_hash,
-                    idempotency_key: receipt.idempotency_key.clone(),
-                    kind: receipt.kind.clone(),
-                    // Stable while unadopted: the effect gate holds Intent work.
-                    phase: if receipt.phase == ReceiptPhase::Intent {
-                        sandbox_protocol::AdoptPhase::Intent
-                    } else {
-                        sandbox_protocol::AdoptPhase::Effect
-                    },
-                    stdin_next_sequence: adoption.authority.stdin_next(&id),
+            super::plain_frame(&DaemonControlMessage::OperationAdopt {
+                sandbox_owner_id: receipt.sandbox_owner_id.clone(),
+                operation_id: id.clone(),
+                sandbox_id: receipt.sandbox_id.clone(),
+                generation: work.generation,
+                attempt: work.attempt,
+                body_hash,
+                idempotency_key: receipt.idempotency_key.clone(),
+                kind: receipt.kind.clone(),
+                // Stable while unadopted: the effect gate holds Intent work.
+                phase: if receipt.phase == ReceiptPhase::Intent {
+                    sandbox_protocol::AdoptPhase::Intent
+                } else {
+                    sandbox_protocol::AdoptPhase::Effect
                 },
-                None,
-            )?
+                stdin_next_sequence: adoption.authority.stdin_next(&id),
+            })?
             .into(),
         ))?;
         let mut answer = false;
@@ -627,7 +628,7 @@ fn adopt_carried(
         }
     }
     for receipt in resumes {
-        let cursor = committed_cursor(socket, wire, key_control, deferred, &receipt)?;
+        let cursor = committed_cursor(socket, key_control, deferred, &receipt)?;
         adoption.relay.with_output(
             &receipt.operation_id,
             receipt.generation,
@@ -643,10 +644,9 @@ fn adopt_carried(
         );
         publish_inventory(
             socket,
-            wire,
             key_control,
             deferred,
-            Some(adoption.relay),
+            adoption.relay,
             reportable_receipt(receipt),
         )?;
         adoption.authority.take_late(&id, generation, attempt);
@@ -670,7 +670,6 @@ fn adopt_carried(
 fn audit_dispatches(
     journal: &HostJournal,
     socket: &mut RelaySocket,
-    wire: sandbox_protocol::WireCodes,
     key_control: KeyControl<'_>,
     adoption: &Adoption<'_>,
     deferred: &mut DeferredPushes,
@@ -678,12 +677,7 @@ fn audit_dispatches(
     let (mut audited, mut undelivered) = (0usize, 0usize);
     for page in 0..=1024u64 {
         socket.send(tungstenite::Message::Text(
-            super::spell(
-                wire,
-                &DaemonControlMessage::DispatchAuditRequest { page },
-                None,
-            )?
-            .into(),
+            super::plain_frame(&DaemonControlMessage::DispatchAuditRequest { page })?.into(),
         ))?;
         let mut reply = None;
         await_server(
@@ -727,14 +721,10 @@ fn audit_dispatches(
             })
             .collect();
         socket.send(tungstenite::Message::Text(
-            super::spell(
-                wire,
-                &DaemonControlMessage::DispatchAuditResult {
-                    page,
-                    entries: verdicts,
-                },
-                None,
-            )?
+            super::plain_frame(&DaemonControlMessage::DispatchAuditResult {
+                page,
+                entries: verdicts,
+            })?
             .into(),
         ))?;
         if complete {
@@ -1357,11 +1347,9 @@ fn send_census_judged(
     states: Vec<sandbox_protocol::InventoryEntry>,
     busy: &std::collections::HashSet<String>,
     key_control: KeyControl<'_>,
-    wire: sandbox_protocol::WireCodes,
     deferred: &mut DeferredPushes,
-    adoption: Option<&Adoption<'_>>,
-) -> Result<std::collections::BTreeSet<String>> {
-    let mut stale = std::collections::BTreeSet::new();
+    adoption: &Adoption<'_>,
+) -> Result<()> {
     let mut pages: Vec<Vec<sandbox_protocol::InventoryEntry>> = states
         .chunks(sandbox_protocol::INVENTORY_PAGE_MAX_ENTRIES)
         .map(<[_]>::to_vec)
@@ -1403,15 +1391,11 @@ fn send_census_judged(
             root.observation_sequence = sequence;
         }
         socket.send(tungstenite::Message::Text(
-            super::spell(
-                wire,
-                &DaemonControlMessage::SandboxInventory {
-                    page,
-                    complete: index == last,
-                    entries: entries.clone(),
-                },
-                None,
-            )?
+            super::plain_frame(&DaemonControlMessage::SandboxInventory {
+                page,
+                complete: index == last,
+                entries: entries.clone(),
+            })?
             .into(),
         ))?;
         if let Some(reports) = deferred.reports() {
@@ -1438,9 +1422,7 @@ fn send_census_judged(
             },
         )?;
         let mut current_busy = busy.clone();
-        if let Some(adoption) = adoption {
-            current_busy.extend(adoption.busy());
-        }
+        current_busy.extend(adoption.busy());
         let raced =
             retire_acknowledged_roots(journal, &entries, &judged, &retirements, &current_busy)?;
         // The server retired its row, but local work changed during the ACK
@@ -1451,18 +1433,12 @@ fn send_census_judged(
                 result.root_retired = false;
             }
         }
-        stale.extend(
-            judged
-                .iter()
-                .filter(|r| r.outcome == sandbox_protocol::CensusEntryOutcome::StaleStorage)
-                .map(|r| r.sandbox_id.clone()),
-        );
         let bindings = pool_bindings(journal, &entries);
         deferred
             .evidence
             .record_census(&entries, &judged, &bindings, sequence, &health);
     }
-    Ok(stale)
+    Ok(())
 }
 
 /// What the server sent instead of the awaited answer, for the session-drop
@@ -1582,7 +1558,6 @@ fn await_server(
 
 fn committed_cursor(
     socket: &mut RelaySocket,
-    wire: sandbox_protocol::WireCodes,
     key: KeyControl<'_>,
     deferred: &mut DeferredPushes,
     receipt: &super::journal::HostReceipt,
@@ -1591,7 +1566,7 @@ fn committed_cursor(
     evidence.state = OperationState::UnknownOutcome;
     evidence.result = None;
     evidence.error_code = None;
-    send_receipt_frame(socket, wire, evidence, Some(true))?;
+    send_receipt_frame(socket, evidence, Some(true))?;
     let mut cursor = None;
     await_server(
         socket,
@@ -1625,28 +1600,23 @@ pub(super) fn output_total(receipt: &HostReceipt) -> Option<u64> {
 
 fn publish_inventory(
     socket: &mut RelaySocket,
-    wire: sandbox_protocol::WireCodes,
     key: KeyControl<'_>,
     deferred: &mut DeferredPushes,
-    relay: Option<&RelaySupervisor>,
+    relay: &RelaySupervisor,
     receipt: HostReceipt,
 ) -> Result<()> {
     let id = receipt.operation_id.clone();
     let (generation, attempt) = (receipt.generation, receipt.attempt);
     if let Some(total) = output_total(&receipt).filter(|total| *total > 0) {
-        let cursor = committed_cursor(socket, wire, key, deferred, &receipt)?;
-        let output = relay.and_then(|relay| {
-            relay.with_output(&id, generation, attempt, |window| {
-                window.map(|window| window.output.clone())
-            })
+        let cursor = committed_cursor(socket, key, deferred, &receipt)?;
+        let output = relay.with_output(&id, generation, attempt, |window| {
+            window.map(|window| window.output.clone())
         });
         let mut window = OutputWindow::new(
             output.unwrap_or_else(|| sandbox_runtime::CommandOutput::lost(total)),
         );
         window.resume(cursor)?;
-        if let Some(relay) = relay {
-            window.set_chunk_bytes(relay.output_chunk_bytes());
-        }
+        window.set_chunk_bytes(relay.output_chunk_bytes());
         let deadline = *deferred
             .output_deadline
             .get_or_insert_with(|| std::time::Instant::now() + super::output::DRAIN_MAX);
@@ -1685,26 +1655,22 @@ fn publish_inventory(
             )?;
         }
     }
-    send_receipt(socket, wire, receipt)?;
+    send_receipt(socket, receipt)?;
     await_receipt_ack(socket, key.journal, key.binding, key, deferred, &id)?;
-    if let Some(relay) = relay {
-        relay.close_output(&id, generation, attempt);
-    }
+    relay.close_output(&id, generation, attempt);
     Ok(())
 }
 
-/// Journaled receipts keep the precise code; `wire` spells it for the peer.
+/// Journaled receipts retain their precise error code.
 pub(super) fn send_receipt(
     socket: &mut RelaySocket,
-    wire: sandbox_protocol::WireCodes,
     receipt: super::journal::HostReceipt,
 ) -> Result<()> {
-    send_receipt_frame(socket, wire, receipt, None)
+    send_receipt_frame(socket, receipt, None)
 }
 
 fn send_receipt_frame(
     socket: &mut RelaySocket,
-    wire: sandbox_protocol::WireCodes,
     receipt: super::journal::HostReceipt,
     output_cursor: Option<bool>,
 ) -> Result<()> {
@@ -1731,26 +1697,22 @@ fn send_receipt_frame(
         .to_dispatch_error()
         .map(|error| error.to_protocol_error());
     socket.send(tungstenite::Message::Text(
-        super::spell(
-            wire,
-            &DaemonControlMessage::OperationReceipt {
-                sandbox_owner_id: receipt.sandbox_owner_id,
-                operation_id: receipt.operation_id,
-                sandbox_id: receipt.sandbox_id,
-                generation: receipt.generation,
-                attempt: receipt.attempt,
-                body_hash: server_request_hash,
-                idempotency_key: receipt.idempotency_key,
-                kind: receipt.kind,
-                state: receipt.state,
-                result: receipt.result,
-                error,
-                // The journaled launch mode.
-                launch_mode: receipt.launch_mode,
-                output_cursor,
-            },
-            None,
-        )?
+        super::plain_frame(&DaemonControlMessage::OperationReceipt {
+            sandbox_owner_id: receipt.sandbox_owner_id,
+            operation_id: receipt.operation_id,
+            sandbox_id: receipt.sandbox_id,
+            generation: receipt.generation,
+            attempt: receipt.attempt,
+            body_hash: server_request_hash,
+            idempotency_key: receipt.idempotency_key,
+            kind: receipt.kind,
+            state: receipt.state,
+            result: receipt.result,
+            error,
+            // The journaled launch mode.
+            launch_mode: receipt.launch_mode,
+            output_cursor,
+        })?
         .into(),
     ))?;
     Ok(())
@@ -2787,17 +2749,18 @@ mod tests {
                 journal.clone(),
                 super::super::authority::HostAuthority::with_journal(journal.clone()),
             );
-            let error = reconcile_after_hello(
-                &journal,
-                &binding,
-                &runtime,
-                &mut socket,
-                sandbox_protocol::WireCodes::CURRENT,
-                &expiry,
-                None,
-                None,
-                &mut DeferredPushes::default(),
-            )
+            let error = with_fixture_adoption(&runtime, &journal, |adoption| {
+                reconcile_after_hello(
+                    &journal,
+                    &binding,
+                    &runtime,
+                    &mut socket,
+                    &expiry,
+                    None,
+                    adoption,
+                    &mut DeferredPushes::default(),
+                )
+            })
             .expect_err("close interrupts reconciliation");
             drop(expiry);
             server.join().unwrap();
@@ -3093,17 +3056,18 @@ mod tests {
             journal.clone(),
             super::super::authority::HostAuthority::with_journal(journal.clone()),
         );
-        let error = reconcile_after_hello(
-            &journal,
-            &binding,
-            &runtime,
-            &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
-            &expiry,
-            None,
-            None,
-            &mut DeferredPushes::default(),
-        )
+        let error = with_fixture_adoption(&runtime, &journal, |adoption| {
+            reconcile_after_hello(
+                &journal,
+                &binding,
+                &runtime,
+                &mut socket,
+                &expiry,
+                None,
+                adoption,
+                &mut DeferredPushes::default(),
+            )
+        })
         .expect_err("close interrupts receipt resolution");
         gate.wait();
         drop(expiry);
@@ -3203,17 +3167,18 @@ mod tests {
                 journal.clone(),
                 super::super::authority::HostAuthority::with_journal(journal.clone()),
             );
-            reconcile_after_hello(
-                &journal,
-                &binding,
-                &runtime,
-                &mut socket,
-                sandbox_protocol::WireCodes::CURRENT,
-                &expiry,
-                None,
-                None,
-                &mut DeferredPushes::default(),
-            )
+            with_fixture_adoption(&runtime, &journal, |adoption| {
+                reconcile_after_hello(
+                    &journal,
+                    &binding,
+                    &runtime,
+                    &mut socket,
+                    &expiry,
+                    None,
+                    adoption,
+                    &mut DeferredPushes::default(),
+                )
+            })
             .unwrap();
             drop(expiry);
             server.join().unwrap();
@@ -3359,17 +3324,18 @@ mod tests {
                     journal.clone(),
                     super::super::authority::HostAuthority::with_journal(journal.clone()),
                 );
-                reconcile_after_hello(
-                    &journal,
-                    &binding,
-                    &runtime,
-                    &mut socket,
-                    sandbox_protocol::WireCodes::CURRENT,
-                    &expiry,
-                    None,
-                    None,
-                    &mut DeferredPushes::default(),
-                )
+                with_fixture_adoption(&runtime, &journal, |adoption| {
+                    reconcile_after_hello(
+                        &journal,
+                        &binding,
+                        &runtime,
+                        &mut socket,
+                        &expiry,
+                        None,
+                        adoption,
+                        &mut DeferredPushes::default(),
+                    )
+                })
                 .unwrap();
                 drop(expiry);
                 server.join().unwrap();
@@ -3835,24 +3801,23 @@ mod tests {
                 }
             });
             let runtime: Arc<dyn sandbox_runtime::SandboxRuntime> = Arc::new(fake);
-            send_census_judged(
-                &mut socket,
-                &journal,
-                &runtime,
-                census,
-                &Default::default(),
-                KeyControl {
-                    journal: &journal,
-                    binding: &binding,
-                    epoch: Some(1),
-                    credentials: None,
-                },
-                sandbox_protocol::WireCodes::negotiated(
-                    sandbox_protocol::SANDBOX_RELAY_PROTOCOL_VERSION,
-                ),
-                &mut DeferredPushes::default(),
-                None,
-            )
+            with_fixture_adoption(&runtime, &journal, |adoption| {
+                send_census_judged(
+                    &mut socket,
+                    &journal,
+                    &runtime,
+                    census,
+                    &Default::default(),
+                    KeyControl {
+                        journal: &journal,
+                        binding: &binding,
+                        epoch: Some(1),
+                        credentials: None,
+                    },
+                    &mut DeferredPushes::default(),
+                    adoption,
+                )
+            })
             .unwrap();
             let pages = server.join().unwrap();
             let expected = (count + 1).div_ceil(64);
@@ -3891,13 +3856,13 @@ mod tests {
             {"sandboxId":"sbx-a","outcome":"converged"},
             {"sandboxId":"sbx-c","outcome":"converged"}]});
         let unjudged = serde_json::json!({"type":"inventory.ack","page":0});
-        for (ack, expected) in [
-            (mixed, Some(vec!["sbx-b".to_string()])),
-            (reordered, None),
-            (unjudged, None),
+        for (ack, accepted) in [
+            (mixed, true),
+            (reordered, false),
+            (unjudged, false),
             (
                 serde_json::json!({"type":"inventory.ack","page":7,"entryResults":[]}),
-                None,
+                false,
             ),
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -3951,22 +3916,27 @@ mod tests {
                 epoch: None,
                 credentials: None,
             };
-            let result = send_census_judged(
-                &mut socket,
-                &journal,
-                &runtime,
-                vec![entry("sbx-a"), entry("sbx-b"), entry("sbx-c")],
-                &Default::default(),
-                key_control,
-                sandbox_protocol::WireCodes::CURRENT,
-                &mut DeferredPushes::default(),
-                None,
-            );
+            let mut deferred = DeferredPushes::default();
+            let result = with_fixture_adoption(&runtime, &journal, |adoption| {
+                send_census_judged(
+                    &mut socket,
+                    &journal,
+                    &runtime,
+                    vec![entry("sbx-a"), entry("sbx-b"), entry("sbx-c")],
+                    &Default::default(),
+                    key_control,
+                    &mut deferred,
+                    adoption,
+                )
+            });
             drop(socket);
             server.join().unwrap();
-            match expected {
-                Some(stale) => assert_eq!(result.unwrap().into_iter().collect::<Vec<_>>(), stale),
-                None => assert!(result.is_err()),
+            assert_eq!(result.is_ok(), accepted);
+            if accepted {
+                assert_eq!(
+                    deferred.evidence.reoffer("sbx-b"),
+                    Some(&super::super::evidence::Reoffer::Stale { sequence: 0 }),
+                );
             }
         }
     }
@@ -4264,17 +4234,18 @@ mod tests {
         );
         let mut deferred = DeferredPushes::default();
         deferred.handle_egress_with(egress);
-        let result = reconcile_after_hello(
-            &journal,
-            &binding,
-            &runtime,
-            &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
-            &expiry,
-            None,
-            None,
-            &mut deferred,
-        );
+        let result = with_fixture_adoption(&runtime, &journal, |adoption| {
+            reconcile_after_hello(
+                &journal,
+                &binding,
+                &runtime,
+                &mut socket,
+                &expiry,
+                None,
+                adoption,
+                &mut deferred,
+            )
+        });
         drop(socket);
         drop(expiry);
         let _ = server.join();

@@ -46,21 +46,11 @@ pub(crate) mod tunnel;
 pub(crate) mod tunnel;
 pub(crate) mod tunnel_ports;
 
-/// Encode a daemon frame using the sole supported 1.0 vocabulary.
-pub(crate) fn spell(
-    wire: sandbox_protocol::WireCodes,
-    message: &sandbox_protocol::DaemonControlMessage,
-    kind: Option<&str>,
-) -> anyhow::Result<String> {
-    let spelled = wire.encode(message, kind)?;
-    Ok(spelled.text)
-}
-
 /// Encode a control frame for the current protocol.
 pub(crate) fn plain_frame(
     message: &sandbox_protocol::DaemonControlMessage,
 ) -> anyhow::Result<String> {
-    spell(sandbox_protocol::WireCodes::CURRENT, message, None)
+    Ok(sandbox_protocol::encode_daemon_control(message)?)
 }
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -56,11 +56,10 @@ fn serialize_birth<S: serde::Serializer>(
     let value = birth
         .as_ref()
         .map(|started| {
-            let encoded = crate::WireCodes::negotiated(crate::SANDBOX_RELAY_PROTOCOL_VERSION)
-                .encode(&crate::DaemonControlMessage::from(started.clone()), None)
-                .map_err(serde::ser::Error::custom)?;
-            serde_json::from_str::<serde_json::Value>(&encoded.text)
-                .map_err(serde::ser::Error::custom)
+            let encoded =
+                crate::encode_daemon_control(&crate::DaemonControlMessage::from(started.clone()))
+                    .map_err(serde::ser::Error::custom)?;
+            serde_json::from_str::<serde_json::Value>(&encoded).map_err(serde::ser::Error::custom)
         })
         .transpose()?;
     value.serialize(serializer)

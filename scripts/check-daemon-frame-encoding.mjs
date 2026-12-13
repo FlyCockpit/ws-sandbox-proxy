@@ -2,7 +2,7 @@
  * B2R3-2: raw JSON byte encoders outside sandbox-protocol are a closed
  * inventory of reviewed non-frame calls. New calls fail closed, even when
  * the argument's frame type is hidden behind a local variable or alias.
- * Daemon frames must use spell/plain_frame -> WireCodes::encode.
+ * Daemon frames must use encode_daemon_control.
  */
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
@@ -394,11 +394,7 @@ function check() {
   }
   for (const [key, count] of remaining)
     if (count) violations.push(`stale non-frame JSON encoder inventory (${count}): ${key}`);
-  assert.deepEqual(
-    violations,
-    [],
-    "daemon frames must use WireCodes::encode through spell/plain_frame",
-  );
+  assert.deepEqual(violations, [], "daemon frames must use encode_daemon_control");
 }
 
 function selfTest() {

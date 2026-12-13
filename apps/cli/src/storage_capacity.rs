@@ -366,51 +366,6 @@ pub fn admission_frame(
 #[path = "storage_capacity_tests.rs"]
 mod tests;
 
-/// The sole active 1.0 hello carries the frozen capacity tuple.
-pub fn hello_frame(
-    daemon: DaemonHelloV11,
-    schedulable: bool,
-    sandbox_count: u32,
-    capacity: &HostStaticCapacityV11,
-) -> HostHelloV11 {
-    HostHelloV11 {
-        update: None,
-        r#type: "hello".into(),
-        id: "hello-1".into(),
-        protocol_version: RelayVersionV11::V11,
-        supported_protocol_versions: vec![RelayVersionV11::V11],
-        inventory: HostInventoryV11 {
-            host_id: daemon.host_id.clone(),
-            schedulable,
-            sandbox_count,
-        },
-        daemon,
-        vm_capacity: capacity.vm_capacity.clone(),
-        storage_pools: capacity.storage_pools.clone(),
-        quiescing: false,
-    }
-}
-pub fn inventory_frame(
-    host_id: &str,
-    connection_epoch: u32,
-    sequence: u64,
-    sandbox_count: u32,
-    storage_pools: Vec<StorageHealthV11>,
-) -> HostInventoryUpdateV11 {
-    HostInventoryUpdateV11 {
-        r#type: "inventory.update".into(),
-        id: format!("storage-{sequence}"),
-        connection_epoch,
-        observation_sequence: sequence,
-        inventory: HostInventoryV11 {
-            host_id: host_id.into(),
-            schedulable: true,
-            sandbox_count,
-        },
-        storage_pools,
-    }
-}
-
 /// Reconstruct live facts independently of retained-root lifetime. An unreadable
 /// original pool preserves the durable possible-live charge.
 pub fn reconstruct_live(runtime: &dyn SandboxRuntime, journal: &HostJournal) -> Result<()> {

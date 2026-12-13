@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ORPCError } from "@orpc/server";
-import { parseRequestInput, requestInputRefusal } from "@wssp/api/lib/request-input";
+import { requestInputRefusal } from "@wssp/api/lib/request-input";
 import { authorizeServiceAction, type ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
 import { SERVICE_ACTION_REQUIREMENTS, type ServiceAction } from "@wssp/api/lib/service-scopes";
-import { MCP_TOOLS, type McpToolName } from "@wssp/api/mcp/tool-contracts";
+import { type MCP_TOOLS, type McpToolName } from "@wssp/api/mcp/tool-contracts";
 import {
   createSandboxInput,
   createTemplateInput,
@@ -113,9 +113,9 @@ import { transferStore } from "../sandbox-transfers/runtime.js";
 type Input<N extends McpToolName> = z.output<
   Extract<(typeof MCP_TOOLS)[number], { name: N }>["input"]
 >;
-function parse<N extends McpToolName>(name: N, raw: unknown): Input<N> {
-  const tool = MCP_TOOLS.find((tool) => tool.name === name)!;
-  return parseRequestInput(tool.input, raw, "Bad Request") as Input<N>;
+// callMcpTool has already normalized and validated this tool's input.
+function validatedInput<N extends McpToolName>(_name: N, input: unknown): Input<N> {
+  return input as Input<N>;
 }
 async function pause(signal?: AbortSignal) {
   await delay(250, undefined, { signal });
@@ -183,7 +183,7 @@ async function settle(
 export async function dispatchMcpTool(
   p: ServicePrincipal,
   name: McpToolName,
-  raw: unknown,
+  parsedInput: unknown,
   signal?: AbortSignal,
   receipt?: SetupReceiptRequest,
   onCommittedPoolDelete?: (poolId: string) => void,
@@ -191,11 +191,11 @@ export async function dispatchMcpTool(
   if (signal?.aborted) throw new ORPCError("BAD_REQUEST");
   switch (name) {
     case "sandbox_list":
-      return sdkListSandboxes(p, parse(name, raw));
+      return sdkListSandboxes(p, validatedInput(name, parsedInput));
     case "sandbox_get":
-      return sdkGetSandbox(p, parse(name, raw).id);
+      return sdkGetSandbox(p, validatedInput(name, parsedInput).id);
     case "sandbox_wait_ready": {
-      const i = parse(name, raw),
+      const i = validatedInput(name, parsedInput),
         end = Date.now() + i.waitMs;
       for (;;) {
         const sandbox = await sdkGetSandbox(p, i.id);
@@ -211,14 +211,14 @@ export async function dispatchMcpTool(
       }
     }
     case "sandbox_create": {
-      const i = parse(name, raw);
+      const i = validatedInput(name, parsedInput);
       await createSandbox(p, requestInput(createSandboxInput, i));
       return mutationOperationReceipt(p, i.idempotencyKey!, "sandboxes.create");
     }
     case "sandbox_stop":
-      return stopSandbox(p, requestInput(stopSandboxInput, parse(name, raw)));
+      return stopSandbox(p, requestInput(stopSandboxInput, validatedInput(name, parsedInput)));
     case "sandbox_capture": {
-      const { idempotencyKey, ...input } = parse(name, raw);
+      const { idempotencyKey, ...input } = validatedInput(name, parsedInput);
       if (idempotencyKey === undefined)
         throw requestInputRefusal(["idempotencyKey"], "invalid idempotency key", {
           message: "Bad Request",
@@ -226,19 +226,19 @@ export async function dispatchMcpTool(
       return captureSandbox(p, { ...input, idempotencyKey });
     }
     case "sandbox_destroy": {
-      const i = parse(name, raw);
+      const i = validatedInput(name, parsedInput);
       await killSandbox(p, requestInput(killSandboxInput, i));
       return mutationOperationReceipt(p, i.idempotencyKey!, "sandboxes.kill", { sandboxId: i.id });
     }
     case "sandbox_set_timeout": {
-      const i = parse(name, raw);
+      const i = validatedInput(name, parsedInput);
       await setSandboxTimeout(p, requestInput(setSandboxTimeoutInput, i));
       return mutationOperationReceipt(p, i.idempotencyKey!, "sandboxes.setTimeout", {
         sandboxId: i.id,
       });
     }
     case "sandbox_start": {
-      const { id, timeoutMs, idempotencyKey } = parse(name, raw);
+      const { id, timeoutMs, idempotencyKey } = validatedInput(name, parsedInput);
       // The CLI's `wssp sandbox start`: a cold reconnect, nothing else.
       return reconnectSandbox(
         p,
@@ -251,11 +251,11 @@ export async function dispatchMcpTool(
       );
     }
     case "operation_get": {
-      const i = parse(name, raw);
+      const i = validatedInput(name, parsedInput);
       return readOperation(p, i.operationId, i.waitMs, signal);
     }
     case "sandbox_tunnel_ports": {
-      const i = parse(name, raw);
+      const i = validatedInput(name, parsedInput);
       const body = requestInput(updateTunnelPortsBodySchema, { add: i.add, remove: i.remove });
       return updateSandboxTunnelPorts(p, {
         id: i.id,
@@ -264,19 +264,19 @@ export async function dispatchMcpTool(
       });
     }
     case "sandbox_tunnel_get":
-      return getSandboxTunnel(p, { id: parse(name, raw).id });
+      return getSandboxTunnel(p, { id: validatedInput(name, parsedInput).id });
     case "sandbox_tunnel_expose": {
-      const { id, ports } = parse(name, raw);
+      const { id, ports } = validatedInput(name, parsedInput);
       return exposeSandboxTunnel(p, { id, ...(ports ? { ports } : {}) });
     }
     case "sandbox_tunnel_close":
-      return closeSandboxTunnel(p, { id: parse(name, raw).id });
+      return closeSandboxTunnel(p, { id: validatedInput(name, parsedInput).id });
     case "command_start": {
-      const input = parse(name, raw);
+      const input = validatedInput(name, parsedInput);
       return runCommand(p, requestInput(runCommandInput, { ...input, detached: true }));
     }
     case "command_run": {
-      const { waitMs, ...i } = parse(name, raw);
+      const { waitMs, ...i } = validatedInput(name, parsedInput);
       const receipt = await runCommand(p, requestInput(runCommandInput, i));
       const end = Date.now() + waitMs;
       const pages: unknown[] = [];
@@ -312,16 +312,16 @@ export async function dispatchMcpTool(
       }
     }
     case "command_output":
-      return output(p, parse(name, raw), signal);
+      return output(p, validatedInput(name, parsedInput), signal);
     case "command_stdin": {
-      const { idempotencyKey, ...i } = parse(name, raw);
+      const { idempotencyKey, ...i } = validatedInput(name, parsedInput);
       return writeStdinReceipt(p, {
         ...requestInput(writeStdinInput, i),
         idempotencyKey: idempotencyKey!,
       });
     }
     case "command_cancel": {
-      const i = parse(name, raw);
+      const i = validatedInput(name, parsedInput);
       const target = await authorizeServiceAction(p, "operations.cancel", {
         operationId: i.operationId,
       });
@@ -329,7 +329,7 @@ export async function dispatchMcpTool(
       return cancelOperationReceipt(p, { ...i, idempotencyKey: i.idempotencyKey! });
     }
     case "file_read": {
-      const { operationId, waitMs, offset, maxBytes, ...i } = parse(name, raw);
+      const { operationId, waitMs, offset, maxBytes, ...i } = validatedInput(name, parsedInput);
       const receipt = operationId
         ? { operationId }
         : await readFile(p, requestInput(readFileInput, i));
@@ -357,36 +357,36 @@ export async function dispatchMcpTool(
       });
     }
     case "file_list": {
-      const { operationId, waitMs, ...i } = parse(name, raw);
+      const { operationId, waitMs, ...i } = validatedInput(name, parsedInput);
       const receipt = operationId
         ? { operationId }
         : await listDir(p, requestInput(listDirInput, i));
       return settle(p, receipt, waitMs, "operations.getFileResult", signal);
     }
     case "file_stat": {
-      const { operationId, waitMs, ...i } = parse(name, raw);
+      const { operationId, waitMs, ...i } = validatedInput(name, parsedInput);
       const receipt = operationId
         ? { operationId }
         : await statPath(p, requestInput(statPathInput, i));
       return settle(p, receipt, waitMs, "operations.getFileResult", signal);
     }
     case "file_mkdir": {
-      const { waitMs, ...i } = parse(name, raw);
+      const { waitMs, ...i } = validatedInput(name, parsedInput);
       const receipt = await mkdir(p, requestInput(mkdirInput, i));
       return settle(p, receipt, waitMs, "operations.getFileMutationResult", signal);
     }
     case "file_remove": {
-      const { waitMs, ...i } = parse(name, raw);
+      const { waitMs, ...i } = validatedInput(name, parsedInput);
       const receipt = await removePath(p, requestInput(removePathInput, i));
       return settle(p, receipt, waitMs, "operations.getFileMutationResult", signal);
     }
     case "file_move": {
-      const { waitMs, ...i } = parse(name, raw);
+      const { waitMs, ...i } = validatedInput(name, parsedInput);
       const receipt = await movePath(p, requestInput(movePathInput, i));
       return settle(p, receipt, waitMs, "operations.getRenameResult", signal);
     }
     case "process_list": {
-      const { operationId, waitMs, all, ...i } = parse(name, raw);
+      const { operationId, waitMs, all, ...i } = validatedInput(name, parsedInput);
       if (all === true) return listCommands(p, { id: i.id, limit: i.limit, cursor: i.cursor });
       if (operationId) {
         const target = await authorizeServiceAction(p, "operations.getCommandResult", {
@@ -401,7 +401,7 @@ export async function dispatchMcpTool(
       return settle(p, receipt, waitMs, "operations.getCommandResult", signal);
     }
     case "process_signal": {
-      const { idempotencyKey, waitMs, ...i } = parse(name, raw);
+      const { idempotencyKey, waitMs, ...i } = validatedInput(name, parsedInput);
       const receipt = await signalProcess(p, { ...i, idempotencyKey: idempotencyKey! });
       // SIGKILL is a cancel: its receipt is final and has no signal result.
       return i.signal === "SIGKILL"
@@ -409,7 +409,7 @@ export async function dispatchMcpTool(
         : settle(p, receipt, waitMs, "operations.getSignalResult", signal);
     }
     case "file_write": {
-      const i = parse(name, raw),
+      const i = validatedInput(name, parsedInput),
         bytes = Buffer.from(i.content, "utf8");
       return admitted(p, async () => {
         const store = transferStore();
@@ -431,48 +431,48 @@ export async function dispatchMcpTool(
       });
     }
     case "host_list": {
-      const page = await sdkListHosts(p, parse(name, raw));
+      const page = await sdkListHosts(p, validatedInput(name, parsedInput));
       return { ...page, items: page.items.filter((host) => host.agentAccess.owned) };
     }
     case "host_get":
-      return toHostDto(await getHost(p, { id: parse(name, raw).hostId }));
+      return toHostDto(await getHost(p, { id: validatedInput(name, parsedInput).hostId }));
     case "host_command_run":
-      return runHostCommand(p, parse(name, raw));
+      return runHostCommand(p, validatedInput(name, parsedInput));
     case "host_command_get":
-      return getHostCommand(p, parse(name, raw));
+      return getHostCommand(p, validatedInput(name, parsedInput));
     case "host_command_cancel":
-      return cancelHostCommand(p, parse(name, raw));
+      return cancelHostCommand(p, validatedInput(name, parsedInput));
     case "host_command_queue":
-      return queueHostCommand(p, parse(name, raw));
+      return queueHostCommand(p, validatedInput(name, parsedInput));
     case "host_file_read":
-      return readHostFile(p, parse(name, raw));
+      return readHostFile(p, validatedInput(name, parsedInput));
     case "host_file_list":
-      return listHostDir(p, parse(name, raw));
+      return listHostDir(p, validatedInput(name, parsedInput));
     case "host_file_write":
-      return writeHostFile(p, parse(name, raw));
+      return writeHostFile(p, validatedInput(name, parsedInput));
     case "host_file_edit":
-      return editHostFile(p, parse(name, raw));
+      return editHostFile(p, validatedInput(name, parsedInput));
     case "pool_list":
-      return sdkListPools(p, parse(name, raw));
+      return sdkListPools(p, validatedInput(name, parsedInput));
     case "pool_get": {
-      const { poolId } = parse(name, raw);
+      const { poolId } = validatedInput(name, parsedInput);
       const pool = await sdkGetPool(p, poolId);
       // Member hosts are a hosts:read disclosure, exactly as on /v1.
       if (!p.scopes.has("hosts:read")) return pool;
       return { ...pool, members: await sdkListPoolMembers(p, poolId, { limit: 100 }) };
     }
     case "pool_create": {
-      const { idempotencyKey: _key, ...i } = parse(name, raw);
+      const { idempotencyKey: _key, ...i } = validatedInput(name, parsedInput);
       const created = await createPool(p, requestInput(createPoolInput, i), { receipt });
       return { poolId: created.id };
     }
     case "pool_update": {
-      const { idempotencyKey: _key, poolId, ...i } = parse(name, raw);
+      const { idempotencyKey: _key, poolId, ...i } = validatedInput(name, parsedInput);
       await updatePool(p, requestInput(updatePoolInput, { ...i, id: poolId }), { receipt });
       return { poolId };
     }
     case "pool_delete": {
-      const { poolId } = parse(name, raw);
+      const { poolId } = validatedInput(name, parsedInput);
       await deletePool(p, requestInput(poolIdInput, { id: poolId }), {
         receipt,
         ...(onCommittedPoolDelete ? { onCommittedPoolDelete } : {}),
@@ -480,7 +480,7 @@ export async function dispatchMcpTool(
       return { poolId };
     }
     case "pool_host_add": {
-      const { poolId, hostId, enabled } = parse(name, raw);
+      const { poolId, hostId, enabled } = validatedInput(name, parsedInput);
       await addPoolMember(
         p,
         requestInput(addPoolMemberInput, { poolId, sandboxHostId: hostId, enabled }),
@@ -491,7 +491,7 @@ export async function dispatchMcpTool(
       return { poolId, hostId, enabled };
     }
     case "pool_host_update": {
-      const { poolId, hostId, enabled } = parse(name, raw);
+      const { poolId, hostId, enabled } = validatedInput(name, parsedInput);
       await updatePoolMember(
         p,
         requestInput(updatePoolMemberInput, { poolId, sandboxHostId: hostId, enabled }),
@@ -500,16 +500,16 @@ export async function dispatchMcpTool(
       return { poolId, hostId, enabled };
     }
     case "pool_host_remove": {
-      const { poolId, hostId } = parse(name, raw);
+      const { poolId, hostId } = validatedInput(name, parsedInput);
       await removePoolMember(p, requestInput(poolMemberInput, { poolId, sandboxHostId: hostId }), {
         receipt,
       });
       return { poolId, hostId };
     }
     case "template_list":
-      return sdkListTemplates(p, parse(name, raw));
+      return sdkListTemplates(p, validatedInput(name, parsedInput));
     case "template_get": {
-      const { templateId } = parse(name, raw);
+      const { templateId } = validatedInput(name, parsedInput);
       const template = await getTemplate(p, { id: templateId });
       return {
         id: template.id,
@@ -522,7 +522,7 @@ export async function dispatchMcpTool(
       };
     }
     case "template_create": {
-      const { idempotencyKey, ...i } = parse(name, raw);
+      const { idempotencyKey, ...i } = validatedInput(name, parsedInput);
       // The native receipt is the idempotency record, as POST /v1/templates, but
       // admission, replay and the creating transaction also require setup:write.
       return registerTemplateFromAgentReceipt(p, {
@@ -531,12 +531,12 @@ export async function dispatchMcpTool(
       });
     }
     case "template_retire": {
-      const { templateId } = parse(name, raw);
+      const { templateId } = validatedInput(name, parsedInput);
       await retireTemplate(p, { id: templateId }, { receipt });
       return { templateId };
     }
     case "template_delete": {
-      const { templateId } = parse(name, raw);
+      const { templateId } = validatedInput(name, parsedInput);
       await deleteTemplateFromAgent(p, { id: templateId }, { receipt });
       return { templateId };
     }

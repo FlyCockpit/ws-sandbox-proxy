@@ -3,8 +3,7 @@
 //! `apps/server/src/sandbox-relay/protocol-egress-refused.test.ts`.
 
 use sandbox_protocol::{
-    DaemonControlMessage, WireCodes, capacity_v11::DaemonCapabilitiesV11, parse_daemon_control,
-    valid_hint_dns_name,
+    DaemonCapabilities, DaemonControlMessage, parse_daemon_control, valid_hint_dns_name,
 };
 
 fn fixture() -> serde_json::Value {
@@ -18,7 +17,7 @@ fn frames_match_the_shared_fixture() {
         let parsed =
             parse_daemon_control(&frame.to_string()).unwrap_or_else(|e| panic!("{frame}: {e}"));
         assert!(matches!(parsed, DaemonControlMessage::EgressRefused(_)));
-        let text = WireCodes::CURRENT.encode(&parsed, None).unwrap().text;
+        let text = sandbox_protocol::encode_daemon_control(&parsed).unwrap();
         assert_eq!(
             &serde_json::from_str::<serde_json::Value>(&text).unwrap(),
             frame
@@ -35,7 +34,7 @@ fn invalid_frames_never_encode() {
         sandbox_id: "sbx".into(),
         names: vec!["bad\u{1b}name".into()],
     });
-    assert!(WireCodes::CURRENT.encode(&frame, None).is_err());
+    assert!(sandbox_protocol::encode_daemon_control(&frame).is_err());
 }
 
 #[test]
@@ -58,7 +57,7 @@ fn capability_is_additive() {
     .unwrap()["daemon"]["capabilities"]
         .clone();
     // Optional diagnostics are omitted when disabled.
-    let parsed: DaemonCapabilitiesV11 = serde_json::from_value(base.clone()).unwrap();
+    let parsed: DaemonCapabilities = serde_json::from_value(base.clone()).unwrap();
     assert!(!parsed.egress_refused_hints);
     assert!(
         !serde_json::to_string(&parsed)
@@ -68,7 +67,7 @@ fn capability_is_additive() {
     for value in fixture["capabilities"].as_array().unwrap() {
         let mut caps = base.clone();
         caps["egressRefusedHints"] = value.clone();
-        let parsed: DaemonCapabilitiesV11 =
+        let parsed: DaemonCapabilities =
             serde_json::from_value(caps).unwrap_or_else(|e| panic!("{value}: {e}"));
         assert_eq!(parsed.egress_refused_hints, value.as_bool().unwrap());
         let encoded = serde_json::to_value(&parsed).unwrap();
@@ -81,7 +80,8 @@ fn capability_is_additive() {
         let mut caps = base.clone();
         caps["egressRefusedHints"] = value.clone();
         assert!(
-            serde_json::from_value::<DaemonCapabilitiesV11>(caps).is_err(),
+            !serde_json::from_value::<DaemonCapabilities>(caps)
+                .is_ok_and(|caps| caps.validate().is_ok()),
             "{value}"
         );
     }

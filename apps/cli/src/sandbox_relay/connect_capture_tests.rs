@@ -124,7 +124,6 @@ impl Rig {
         let d = crate::sandbox_relay::test_support::pinned_dispatch(d);
         handle_dispatch(
             &mut self.socket,
-            sandbox_protocol::WireCodes::CURRENT,
             &mut self.authority,
             &mut crate::sandbox_relay::test_support::admission(
                 64,

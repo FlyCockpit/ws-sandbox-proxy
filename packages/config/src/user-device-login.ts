@@ -273,17 +273,15 @@ export type UserLoginScopeOptions = {
 
 export function userLoginScopes(
   access: UserLoginAccess,
-  options: UserLoginScopeOptions | boolean = {},
+  options: UserLoginScopeOptions = {},
 ): readonly string[] {
   if (access === "read") return USER_LOGIN_READ_SCOPES;
-  const opts: UserLoginScopeOptions =
-    typeof options === "boolean" ? { templates: options } : options;
   const scopes: string[] = [...USER_LOGIN_WRITE_SCOPES];
-  if (opts.templates) scopes.push(...USER_LOGIN_TEMPLATE_SCOPES);
-  if (opts.templatesRetire) scopes.push(...USER_LOGIN_TEMPLATE_RETIRE_SCOPES);
-  if (opts.credentialsRead) scopes.push(USER_LOGIN_CREDENTIAL_SCOPES.read);
-  if (opts.credentialsWrite) scopes.push(USER_LOGIN_CREDENTIAL_SCOPES.write);
-  if (opts.credentialsUse && opts.credentialsUse !== "none")
+  if (options.templates) scopes.push(...USER_LOGIN_TEMPLATE_SCOPES);
+  if (options.templatesRetire) scopes.push(...USER_LOGIN_TEMPLATE_RETIRE_SCOPES);
+  if (options.credentialsRead) scopes.push(USER_LOGIN_CREDENTIAL_SCOPES.read);
+  if (options.credentialsWrite) scopes.push(USER_LOGIN_CREDENTIAL_SCOPES.write);
+  if (options.credentialsUse && options.credentialsUse !== "none")
     scopes.push(USER_LOGIN_CREDENTIAL_SCOPES.use);
   return scopes;
 }

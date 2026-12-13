@@ -333,7 +333,7 @@ describe("template authoring, retirement and credential grants", () => {
       write: "credentials:write",
       use: "credentials:use",
     });
-    expect(userLoginScopes("write", true)).toEqual([
+    expect(userLoginScopes("write", { templates: true })).toEqual([
       ...USER_LOGIN_WRITE_SCOPES,
       ...USER_LOGIN_TEMPLATE_SCOPES,
     ]);
@@ -362,8 +362,8 @@ describe("template authoring, retirement and credential grants", () => {
       "credentials:use",
     ]);
     expect(userLoginScopes("write", { credentialsUse: "none" })).toEqual(USER_LOGIN_WRITE_SCOPES);
-    expect(userLoginScopes("write", false)).toEqual(USER_LOGIN_WRITE_SCOPES);
-    expect(userLoginScopes("read", false)).toEqual(USER_LOGIN_READ_SCOPES);
+    expect(userLoginScopes("write")).toEqual(USER_LOGIN_WRITE_SCOPES);
+    expect(userLoginScopes("read")).toEqual(USER_LOGIN_READ_SCOPES);
     expect(
       userLoginScopes("read", {
         templates: true,

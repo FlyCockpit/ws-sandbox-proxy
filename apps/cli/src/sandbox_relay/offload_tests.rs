@@ -877,9 +877,7 @@ fn the_inventory_reports_unfinished_entries_in_bounded_pages_and_continues() {
             DaemonControlMessage::DiskOffloadInventory(sandbox_protocol::DiskOffloadInventoryV11 {
                 entries: page.clone(),
             });
-        let _spelled = sandbox_protocol::WireCodes::negotiated("1.0")
-            .encode(&frame, None)
-            .expect("a page encodes");
+        let _spelled = sandbox_protocol::encode_daemon_control(&frame).expect("a page encodes");
     }
     // Over the session cap: 16 full pages, then the rest (and a wrap) next.
     put(300..4100);
@@ -2331,14 +2329,7 @@ fn fail_one_batch(f: &Fixture) -> Vec<DaemonControlMessage> {
         tungstenite::protocol::Role::Client,
         None,
     );
-    assert!(
-        crate::sandbox_relay::connect::send_image_batch(
-            &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
-            &f.images,
-        )
-        .is_err()
-    );
+    assert!(crate::sandbox_relay::connect::send_image_batch(&mut socket, &f.images,).is_err());
     before
 }
 

@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { assertUniqueEnvKeys } from "./env-json";
+import { assertUniqueEnvKeys, assertUniqueInputMapKeys } from "./env-json";
 
 it("rejects decoded duplicate envs keys before object construction, including batches", () => {
   for (const source of [
@@ -43,4 +43,15 @@ it("bounds UTF-8 bytes exactly as TextEncoder counts them, multibyte and lone su
   }
   // A code-unit count over the bound fails before any byte count.
   expect(() => assertUniqueEnvKeys('"abc"', 4)).toThrow("sandbox.env_invalid");
+});
+
+it("scans both public input maps, preserving the env refusal when both repeat a key", () => {
+  const maps = '{"metadata":{"key":1,"key":2},"envs":{"A":"one","A":"two"}}';
+  expect(() => assertUniqueInputMapKeys(maps, 65536)).toThrow("sandbox.env_invalid");
+  expect(() => assertUniqueInputMapKeys(maps.replace(',"A":"two"', ""), 65536)).toThrow(
+    "sandbox.metadata_invalid",
+  );
+  expect(() =>
+    assertUniqueInputMapKeys('[{"envs":{"A":"one"}},{"metadata":{"A":1}}]', 65536),
+  ).not.toThrow();
 });

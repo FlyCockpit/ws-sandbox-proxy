@@ -81,7 +81,6 @@ import {
   tunnelPortsV11Schema,
   tunnelStatusV11Schema,
   tunnelWireDeclaredPortsSchema,
-  type VmSize,
   validDispatchBuildFields,
   validDispatchDiskFields,
   validDispatchImageFields,
@@ -127,13 +126,7 @@ const canonicalBodyHashSchema = z
   .regex(/^[0-9a-f]+$/);
 
 export const SANDBOX_RELAY_SUBPROTOCOL = "ws-sandbox-proxy.relay.v1";
-/**
- * Relay 1.0 with a tolerant hello (Rust `SANDBOX_RELAY_HELLO2_SUBPROTOCOL`).
- * Selecting it tells the daemon that this server drops capability keys it
- * does not know (`daemonCapabilitiesV11Schema`), so the daemon advertises
- * everything it has. Released 1.5.x servers select only
- * `SANDBOX_RELAY_SUBPROTOCOL`; the daemon then advertises only the 1.5.0 keys.
- */
+/** Relay 1.0 with additive hello capability keys. */
 export const SANDBOX_RELAY_HELLO2_SUBPROTOCOL = "ws-sandbox-proxy.relay.v1.hello2";
 export { SANDBOX_RELAY_PROTOCOL_VERSION } from "@wssp/sandbox-contracts";
 
@@ -1518,24 +1511,8 @@ export function negotiatedCapabilities(
   };
 }
 
-export function parseSandboxRelaySubprotocolHeader(header: string | undefined): {
-  ok: boolean;
-  supported: boolean;
-  requestedMajorVersions: number[];
-} {
-  const requested = (header ?? "")
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean);
-  const requestedMajorVersions = requested
-    .map((part) => /^ws-sandbox-proxy\.relay\.v(\d+)$/.exec(part)?.[1])
-    .filter((part): part is string => Boolean(part))
-    .map((part) => Number.parseInt(part, 10));
-  return {
-    ok: requested.length > 0,
-    supported: requested.includes(SANDBOX_RELAY_SUBPROTOCOL),
-    requestedMajorVersions,
-  };
+export function parseSandboxRelaySubprotocolHeader(header: string | undefined): boolean {
+  return (header ?? "").split(",").some((part) => part.trim() === SANDBOX_RELAY_SUBPROTOCOL);
 }
 
 class SandboxRelayProtocolError extends Error {
@@ -1554,15 +1531,6 @@ export function isDeterministicDispatchError(error: unknown): error is Error {
   if (error instanceof SandboxRelayDispatchValidationError) return true;
   if (error instanceof SandboxRelayProtocolError) return true;
   return false;
-}
-
-/** Decode only the launch pair; wire omission is distinct from persisted defaults. */
-export function launchVmSizeForVersion(size: unknown, version: string): VmSize {
-  if (!knownRelayProtocolVersion(version))
-    throw new SandboxRelayDispatchValidationError("VM size was not negotiated.");
-  const parsed = vmSizeSchema.safeParse(size);
-  if (!parsed.success) throw new SandboxRelayDispatchValidationError("Invalid VM size.");
-  return parsed.data;
 }
 
 export function encodeServerControlMessage(
@@ -1656,9 +1624,8 @@ export function encodeServerControlMessage(
         ...(message.memoryMiB !== undefined ? { memoryMiB: message.memoryMiB } : {}),
         diskGiB: message.allocation?.diskGiB,
       };
-      if (hasSize && !vmSizeSchema.safeParse(size).success)
+      if (!vmSizeSchema.safeParse(size).success)
         throw new SandboxRelayDispatchValidationError("Invalid VM size.");
-      launchVmSizeForVersion(size, protocolVersion);
     }
   }
   if (
@@ -2172,7 +2139,7 @@ export function parseTerminalDataFrameV11(frame: Uint8Array): {
     JSON.parse(bytes.subarray(4, 4 + length).toString("utf8")),
   );
   const body = bytes.subarray(4 + length);
-  encodeTerminalDataFrameV11(metadata, body);
+  if (body.byteLength > TERMINAL_LIMITS.dataMaxBytes) throw new Error("invalid terminal body");
   return { metadata, body };
 }
 

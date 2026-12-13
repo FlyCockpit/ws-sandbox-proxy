@@ -27,12 +27,7 @@ export function runtimeBootsGuests(runtimeKind: string): boolean {
   return runtimeKind === "fake" || runtimeKind === "incus_kvm";
 }
 
-/**
- * Per capability: the admitted (`host.admission`) and hello-stash feature
- * keys, the version admitted, whether a hello advertises it, and the first
- * RELEASE whose daemon implements it without advertising it (null: only the
- * advertisement counts).
- */
+/** The admitted and hello-stash feature keys and version for each capability. */
 const FEATURES: Record<
   HostCapability,
   {
@@ -40,71 +35,27 @@ const FEATURES: Record<
     hello: string;
     version: number;
     advertised: (capabilities: HelloDaemon["capabilities"]) => boolean;
-    firstRelease: readonly [number, number, number] | null;
   }
 > = {
-  /**
-   * 1.5.0 is the first release whose daemon implements `image.bootIdentity`
-   * (published images carry no Incus templates and readiness sets the
-   * hostname, /etc/hosts and SSH host keys) but predates the hello
-   * advertisement. Development builds between the format change and the 1.5.0
-   * version bump reported 1.4.1, so the version alone stays fail-closed for
-   * them.
-   */
   "image.bootIdentity": {
     admitted: "bootIdentity",
     hello: "helloBootIdentity",
     version: 1,
     advertised: (capabilities) => capabilities.bootIdentity === 1,
-    firstRelease: [1, 5, 0],
   },
 };
 
 /** The hello fields the capability rule reads. */
 type HelloDaemon = {
-  version?: string | null;
   capabilities: { bootIdentity?: number; runtimeKind?: string };
 };
 
-/**
- * Whether `version` is a final release (`MAJOR.MINOR.PATCH`: no pre-release
- * or build suffix, no leading zeros, at most 9 digits per part) at or above
- * `floor`. Anything else, including a missing or malformed version, is not
- * (fail closed). Stricter than `compareHostVersions` (host-update-rules.ts),
- * which orders pre-releases: here a pre-release never counts.
- */
-function finalReleaseAtLeast(
-  version: string | null | undefined,
-  floor: readonly [number, number, number],
-): boolean {
-  const match = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/.exec(version ?? "");
-  if (!match) return false;
-  for (let i = 0; i < 3; i++) {
-    const part = Number(match[i + 1]);
-    const bound = floor[i] ?? 0;
-    if (part !== bound) return part > bound;
-  }
-  return true;
-}
-
-/**
- * The host capabilities a daemon's hello proves (the one hello-side rule):
- * a runtime that boots guests (not `unsupported`) and, per capability, the
- * advertisement or a final release at or above the capability's
- * `firstRelease`. The hello stash (`helloHostCapabilityEvidence`, admitted by
- * `admittedHostCapabilityEvidence`) and the relay session's launch backstop
- * both read it; every gate downstream reads the admitted features
- * (`missingHostCapability` / `hostCapabilitiesSql`).
- */
+/** The advertised capabilities of a guest-booting daemon. */
 export function helloHostCapabilities(daemon: HelloDaemon): HostCapability[] {
   if (daemon.capabilities.runtimeKind === "unsupported") return [];
-  return HOST_CAPABILITIES.filter((capability) => {
-    const feature = FEATURES[capability];
-    if (feature.advertised(daemon.capabilities)) return true;
-    return (
-      feature.firstRelease !== null && finalReleaseAtLeast(daemon.version, feature.firstRelease)
-    );
-  });
+  return HOST_CAPABILITIES.filter((capability) =>
+    FEATURES[capability].advertised(daemon.capabilities),
+  );
 }
 
 /** Whether a daemon's hello proves `image.bootIdentity` (`helloHostCapabilities`). */

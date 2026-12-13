@@ -29,13 +29,22 @@ function utf8LengthExceeds(source: string, maxBytes: number): boolean {
  * are retained; value tokens are skipped. This also walks RPC batch envelopes.
  * Normal JSON decoding remains responsible for syntax/type validation.
  */
+type InputMap = "envs" | "metadata";
+
 function assertUniqueMapKeys(
   source: string,
   maxBytes: number,
-  field: string,
+  field?: InputMap,
   rootMap = false,
 ): void {
-  const invalid = () => new Error(`sandbox.${field === "envs" ? "env" : "metadata"}_invalid`);
+  const invalid = (map = field) =>
+    new Error(map === "metadata" ? "sandbox.metadata_invalid" : "sandbox.env_invalid");
+  // Combined callers historically report any env violation before metadata.
+  let duplicateMetadata = false;
+  const duplicate = (map: InputMap) => {
+    if (field === undefined && map === "metadata") duplicateMetadata = true;
+    else throw invalid(map);
+  };
   if (utf8LengthExceeds(source, maxBytes)) throw invalid();
   let at = 0;
   const space = () => {
@@ -57,7 +66,7 @@ function assertUniqueMapKeys(
     }
     throw invalid();
   };
-  const value = (depth: number, mapObject = false): void => {
+  const value = (depth: number, mapObject?: InputMap): void => {
     if (depth > 128) throw invalid();
     space();
     const ch = source[at];
@@ -68,9 +77,7 @@ function assertUniqueMapKeys(
     if (ch === "{") {
       at++;
       space();
-      const keys = mapObject ? new Set<string>() : undefined;
-      // Duplicate map containers must not conceal a duplicate-bearing map.
-      let sawMap = false;
+      let keys: Set<string> | undefined;
       if (source[at] === "}") {
         at++;
         return;
@@ -79,12 +86,22 @@ function assertUniqueMapKeys(
         space();
         if (source[at] !== '"') throw invalid();
         const key = string(true);
-        if (keys?.has(key) || (key === field && sawMap)) throw invalid();
-        keys?.add(key);
-        if (key === field) sawMap = true;
+        const map =
+          (key === "envs" || key === "metadata") && (field === undefined || key === field)
+            ? key
+            : undefined;
+        // Also reject duplicate map containers, which could hide one of the maps.
+        if (mapObject !== undefined || map !== undefined) {
+          keys ??= new Set();
+          if (keys.has(key)) {
+            if (mapObject !== undefined) duplicate(mapObject);
+            if (map !== undefined && map !== mapObject) duplicate(map);
+          }
+          keys.add(key);
+        }
         space();
         if (source[at++] !== ":") throw invalid();
-        value(depth + 1, key === field);
+        value(depth + 1, map);
         space();
         const separator = source[at++];
         if (separator === "}") return;
@@ -110,9 +127,10 @@ function assertUniqueMapKeys(
     while (at < source.length && !",]} \r\n\t".includes(source[at]!)) at++;
     if (at === start) throw invalid();
   };
-  value(0, rootMap);
+  value(0, rootMap ? field : undefined);
   space();
   if (at !== source.length) throw invalid();
+  if (duplicateMetadata) throw invalid("metadata");
 }
 
 export function assertUniqueEnvKeys(source: string, maxBytes: number): void {
@@ -126,6 +144,5 @@ export function assertUniqueMetadataKeys(source: string, maxBytes: number, rootM
 
 /** Shared raw HTTP/RPC chokepoint; scan before either public map loses duplicate keys. */
 export function assertUniqueInputMapKeys(source: string, maxBytes: number): void {
-  assertUniqueEnvKeys(source, maxBytes);
-  assertUniqueMetadataKeys(source, maxBytes);
+  assertUniqueMapKeys(source, maxBytes);
 }

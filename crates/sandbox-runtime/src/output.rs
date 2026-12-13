@@ -13,8 +13,7 @@ struct Bytes {
 }
 
 /// Retained bytes plus their stream as run lengths. Adjacent runs always name
-/// different streams: pushes merge at the back, pops and eviction only remove
-/// from the front.
+/// different streams: pushes merge at the back and eviction removes from the front.
 #[derive(Debug, Default)]
 struct Lane {
     bytes: VecDeque<u8>,
@@ -218,22 +217,6 @@ impl CommandOutput {
         let discard = offset.min(state.total).saturating_sub(base) as usize;
         state.lane.evict(discard);
     }
-
-    pub fn pop(&self) -> Option<OutputChunk> {
-        self.pop_max(OUTPUT_CHUNK)
-    }
-
-    pub fn pop_max(&self, max: usize) -> Option<OutputChunk> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let offset = state.total - state.lane.len() as u64;
-        let (stream, bytes) = state.lane.read(0, max.max(1))?;
-        state.lane.evict(bytes.len());
-        Some(OutputChunk {
-            stream,
-            offset,
-            bytes,
-        })
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -371,6 +354,12 @@ mod tests {
         usize::try_from(len).unwrap()
     }
 
+    fn read_and_discard(output: &CommandOutput) -> Option<OutputChunk> {
+        let chunk = output.read_at(output.total() - output.retained() as u64, OUTPUT_CHUNK)?;
+        output.discard_through(chunk.offset + chunk.bytes.len() as u64);
+        Some(chunk)
+    }
+
     #[test]
     fn run_length_buffer_matches_per_byte_oracle_on_random_interleavings() {
         for seed in 1..=60u64 {
@@ -403,7 +392,7 @@ mod tests {
                     }
                     4..=6 => {
                         for _ in 0..rng.below(6) {
-                            let (a, b) = (new.pop(), old.pop());
+                            let (a, b) = (read_and_discard(&new), old.pop());
                             assert_eq!(a, b, "seed {seed}");
                         }
                     }
@@ -419,7 +408,7 @@ mod tests {
                 assert_eq!(new.retained(), old.retained(), "seed {seed}");
             }
             loop {
-                let (a, b) = (new.pop(), old.pop());
+                let (a, b) = (read_and_discard(&new), old.pop());
                 assert_eq!(a, b, "seed {seed}");
                 if a.is_none() {
                     break;
@@ -461,10 +450,10 @@ mod tests {
             };
             new.push(stream, &slice);
             for _ in 0..4 {
-                let _ = new.pop();
+                let _ = read_and_discard(&new);
             }
         }
-        while new.pop().is_some() {}
+        while read_and_discard(&new).is_some() {}
         let new_time = start.elapsed();
         println!("64 MiB push/pop: old {old_time:?}, new {new_time:?}");
         assert!(new_time < old_time);

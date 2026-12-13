@@ -152,9 +152,6 @@ fn digest_refusal_after_receipt_keeps_slot() {
                     let incoming = crate::sandbox_relay::test_support::pinned_dispatch(&incoming);
                     handle_dispatch(
                         &mut socket,
-                        sandbox_protocol::WireCodes::negotiated(
-                            sandbox_protocol::SANDBOX_RELAY_PROTOCOL_VERSION,
-                        ),
                         &mut authority,
                         &mut admission,
                         (&journal, &binding),
@@ -252,7 +249,6 @@ fn restart_cleanup_without_hmac_key() {
         let incoming = crate::sandbox_relay::test_support::pinned_dispatch(&incoming);
         handle_dispatch(
             &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
             &mut authority,
             &mut admission,
             (&journal, &binding),
@@ -444,7 +440,6 @@ fn probe_keyed_redispatch_new_attempt_replays_result() {
         let mut incoming = crate::sandbox_relay::test_support::pinned_dispatch(&incoming);
         handle_dispatch(
             &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
             &mut authority,
             &mut admission,
             (&journal, &binding),
@@ -476,7 +471,6 @@ fn probe_keyed_redispatch_new_attempt_replays_result() {
         let incoming = crate::sandbox_relay::test_support::pinned_dispatch(&incoming);
         handle_dispatch(
             &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
             &mut authority,
             &mut admission,
             (&journal, &binding),
@@ -615,12 +609,7 @@ fn pruned_receipt_reconciliation_sends_only_safe_identity_and_cannot_confirm() {
         tombstone
     );
     let (mut socket, mut wire) = sockets();
-    super::super::reconcile::send_receipt(
-        &mut socket,
-        sandbox_protocol::WireCodes::CURRENT,
-        tombstone.clone(),
-    )
-    .unwrap();
+    super::super::reconcile::send_receipt(&mut socket, tombstone.clone()).unwrap();
     let frame = wire.read().unwrap();
     let text = frame.to_text().unwrap();
     assert!(matches!(
@@ -732,7 +721,6 @@ fn private_config_supervisor_logs_and_receipts_are_redacted() {
                 let command = crate::sandbox_relay::test_support::pinned_dispatch(&command);
                 handle_dispatch(
                     &mut socket,
-                    sandbox_protocol::WireCodes::CURRENT,
                     &mut authority,
                     &mut crate::sandbox_relay::test_support::admission(
                         1,

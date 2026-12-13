@@ -22,7 +22,7 @@ use super::clock::LeaseClock;
 use super::egress_state::{EGRESS_STATE_INTERVAL, EgressReport, NodeEgress};
 use anyhow::{Context, Result};
 use sandbox_protocol::capacity_v11::{StorageHealthV11, StoragePoolV11};
-use sandbox_protocol::{DaemonControlMessage, HostInventorySnapshot, WireCodes};
+use sandbox_protocol::{DaemonControlMessage, HostInventorySnapshot};
 use std::sync::{Arc, mpsc};
 
 /// An observation older than this is never published, and local admission
@@ -56,9 +56,9 @@ pub(super) struct HostReports {
     clock: Arc<LeaseClock>,
     host_id: String,
     sandbox_count: u32,
-    /// This session's epoch and vocabulary, from `hello.ok`. Nothing is sent
+    /// This session's epoch, from `hello.ok`. Nothing is sent
     /// before it; storage is still observed for local admission.
-    session: Option<(u32, WireCodes)>,
+    session: Option<u32>,
     egress: Option<Arc<NodeEgress>>,
     egress_sequence: u64,
     egress_last: Option<(EgressReport, u64)>,
@@ -136,8 +136,8 @@ impl HostReports {
     }
 
     /// `hello.ok`: reports flow on this epoch from now on.
-    pub fn attach(&mut self, epoch: u64, wire: WireCodes) -> Result<()> {
-        self.session = Some((u32::try_from(epoch)?, wire));
+    pub fn attach(&mut self, epoch: u64) -> Result<()> {
+        self.session = Some(u32::try_from(epoch)?);
         Ok(())
     }
 
@@ -218,7 +218,7 @@ impl HostReports {
     }
 
     fn tick_egress(&mut self, socket: &mut Socket, now: u64) -> Result<()> {
-        let (Some((epoch, _)), Some(node)) = (self.session, &self.egress) else {
+        let (Some(epoch), Some(node)) = (self.session, &self.egress) else {
             return Ok(());
         };
         let progress = node.progress();
@@ -258,7 +258,7 @@ impl HostReports {
                     .storage_sequence
                     .checked_add(1)
                     .context("storage observation sequence exhausted")?;
-                if let Some((epoch, wire)) = self.session {
+                if let Some(epoch) = self.session {
                     let update = DaemonControlMessage::InventoryUpdate {
                         id: format!("storage-{}", self.storage_sequence),
                         connection_epoch: epoch,
@@ -271,7 +271,7 @@ impl HostReports {
                         storage_pools: health.clone(),
                     };
                     socket.send(tungstenite::Message::Text(
-                        super::spell(wire, &update, None)?.into(),
+                        super::plain_frame(&update)?.into(),
                     ))?;
                 }
                 self.published = health

@@ -6019,10 +6019,8 @@ mod tests {
             .unwrap();
         assert_eq!(done.content_deadline_unix_ms, deadline);
         let frame = receipt_message(done);
-        let encoded = sandbox_protocol::WireCodes::negotiated("1.0")
-            .encode(&frame, None)
-            .unwrap();
-        assert!(sandbox_protocol::parse_daemon_control(&encoded.text).is_ok());
+        let encoded = sandbox_protocol::encode_daemon_control(&frame).unwrap();
+        assert!(sandbox_protocol::parse_daemon_control(&encoded).is_ok());
         assert_eq!(
             j.lookup(&r.operation_id).unwrap().content_deadline_unix_ms,
             deadline
@@ -6131,10 +6129,9 @@ mod tests {
         let replay = j.matching(&binding()).unwrap().pop().unwrap();
         assert_eq!(replay.result.as_ref().unwrap()["resultExpired"], true);
         assert!(replay.result.as_ref().unwrap()["payload"].is_null());
-        let encoded = sandbox_protocol::WireCodes::negotiated("1.0")
-            .encode(&receipt_message(replay.clone()), None)
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_str(&encoded.text).unwrap();
+        let encoded =
+            sandbox_protocol::encode_daemon_control(&receipt_message(replay.clone())).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(value["result"]["resultExpired"], true);
         drop(j);
         let j = crate::sandbox_relay::test_support::open_journal(dir.path(), &binding()).unwrap();
@@ -6215,11 +6212,9 @@ mod tests {
             error: None,
         };
         for frame in [live, receipt_frame] {
-            let encoded = sandbox_protocol::WireCodes::negotiated("1.0")
-                .encode(&frame, Some("file.list"))
-                .unwrap();
-            assert!(encoded.text.len() <= sandbox_protocol::json_control_max_bytes());
-            assert!(sandbox_protocol::parse_daemon_control(&encoded.text).is_ok());
+            let encoded = sandbox_protocol::encode_daemon_control(&frame).unwrap();
+            assert!(encoded.len() <= sandbox_protocol::json_control_max_bytes());
+            assert!(sandbox_protocol::parse_daemon_control(&encoded).is_ok());
         }
         drop(j);
         let j = crate::sandbox_relay::test_support::open_journal(dir.path(), &binding()).unwrap();

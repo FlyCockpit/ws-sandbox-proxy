@@ -704,10 +704,7 @@ mod tests {
             };
             assert_eq!(refusal.reason, reason);
             assert_eq!(refusal.refusal_token, "install-token");
-            let wire = sandbox_protocol::WireCodes::CURRENT
-                .encode(&response, None)
-                .unwrap()
-                .text;
+            let wire = sandbox_protocol::encode_daemon_control(&response).unwrap();
             for private in [
                 &config.env[0].1,
                 &config.config.binding_mac,

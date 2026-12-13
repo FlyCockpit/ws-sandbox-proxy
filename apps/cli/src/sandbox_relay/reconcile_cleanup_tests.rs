@@ -162,17 +162,18 @@ fn failed_cleanup_kill_census_requires_independent_network_absence() {
             journal.clone(),
             super::super::authority::HostAuthority::with_journal(journal.clone()),
         );
-        reconcile_after_hello(
-            &journal,
-            &binding,
-            &scoped,
-            &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
-            &expiry,
-            None,
-            None,
-            &mut DeferredPushes::default(),
-        )
+        with_fixture_adoption(&scoped, &journal, |adoption| {
+            reconcile_after_hello(
+                &journal,
+                &binding,
+                &scoped,
+                &mut socket,
+                &expiry,
+                None,
+                adoption,
+                &mut DeferredPushes::default(),
+            )
+        })
         .unwrap();
         drop(expiry);
         let entries = server.join().unwrap();

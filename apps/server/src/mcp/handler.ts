@@ -5,6 +5,7 @@ import {
   McpServer,
 } from "@modelcontextprotocol/server";
 import type { ServicePrincipal } from "@wssp/api/lib/sdk-key-access";
+import { createBoundedJsonBodyReader } from "../bounded-json-body.js";
 import { SERVER_VERSION } from "../version.js";
 import { registerMcpTools } from "./tools.js";
 
@@ -26,54 +27,22 @@ function isJsonContentType(value: string | null): boolean {
   return (value ?? "").toLowerCase().split(";")[0]?.trim() === "application/json";
 }
 
-async function readBoundedBody(
-  request: Request,
-  maxBytes: number,
-): Promise<
-  { kind: "ok"; bytes: Uint8Array<ArrayBuffer> } | { kind: "too-large" } | { kind: "aborted" }
-> {
-  if (request.signal.aborted) return { kind: "aborted" };
-  if (request.body === null) return { kind: "ok", bytes: new Uint8Array(0) };
-  const reader = request.body.getReader();
-  const onAbort = () => {
-    void reader.cancel().catch(() => {});
-  };
-  request.signal.addEventListener("abort", onAbort, { once: true });
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      if (request.signal.aborted) {
-        void reader.cancel().catch(() => {});
-        return { kind: "aborted" };
-      }
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      total += chunk.value.byteLength;
-      if (total > maxBytes) {
-        void reader.cancel().catch(() => {});
-        return { kind: "too-large" };
-      }
-      chunks.push(chunk.value);
-    }
-  } finally {
-    request.signal.removeEventListener("abort", onAbort);
-    try {
-      reader.releaseLock();
-    } catch {
-      // Already released.
-    }
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { kind: "ok", bytes };
-}
+// Standalone transport calls still use the same read limits as the endpoint.
+const readBody = createBoundedJsonBodyReader({
+  deadlineMs: 60_000,
+  globalReaders: 64,
+  subjectReaders: 64,
+});
 
-export function createMcpTransport(options?: { keepAliveMs?: number }): McpHttpHandler {
+export type McpTransport = Omit<McpHttpHandler, "fetch"> & {
+  fetch(
+    request: Request,
+    requestOptions?: McpHandlerRequestOptions,
+    bufferedBody?: Uint8Array<ArrayBuffer>,
+  ): Promise<Response>;
+};
+
+export function createMcpTransport(options?: { keepAliveMs?: number }): McpTransport {
   const handler = createMcpHandler(
     (ctx) => {
       const principal = ctx.authInfo?.extra?.principal as ServicePrincipal | undefined;
@@ -96,10 +65,7 @@ export function createMcpTransport(options?: { keepAliveMs?: number }): McpHttpH
     },
   );
 
-  const fetch = async (
-    request: Request,
-    requestOptions?: McpHandlerRequestOptions,
-  ): Promise<Response> => {
+  const fetch: McpTransport["fetch"] = async (request, requestOptions, bufferedBody) => {
     if (request.method.toUpperCase() !== "POST") return handler.fetch(request, requestOptions);
     if (requestOptions?.parsedBody !== undefined) {
       if (Array.isArray(requestOptions.parsedBody))
@@ -108,27 +74,30 @@ export function createMcpTransport(options?: { keepAliveMs?: number }): McpHttpH
     }
     if (!isJsonContentType(request.headers.get("content-type")))
       return handler.fetch(request, requestOptions);
-    let bodyRead: Awaited<ReturnType<typeof readBoundedBody>>;
-    try {
-      bodyRead = await readBoundedBody(request, MCP_TRANSPORT_OPTIONS.maxRequestBodySize);
-    } catch {
-      return request.signal.aborted
-        ? new Response(null, { status: 499 })
-        : Response.json(
-            { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
-            { status: 400 },
-          );
+    const bodyRead = bufferedBody
+      ? { bytes: bufferedBody }
+      : await readBody(request, MCP_TRANSPORT_OPTIONS.maxRequestBodySize, "transport");
+    if (request.signal.aborted) return new Response(null, { status: 499 });
+    if ("status" in bodyRead) {
+      if (bodyRead.status === 413)
+        return Response.json(
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32000, message: "Request body too large" },
+          },
+          { status: 413 },
+        );
+      if (bodyRead.status === 400)
+        return Response.json(
+          { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } },
+          { status: 400 },
+        );
+      return new Response(null, {
+        status: bodyRead.status,
+        ...(bodyRead.status === 429 ? { headers: { "Retry-After": "1" } } : {}),
+      });
     }
-    if (bodyRead.kind === "aborted") return new Response(null, { status: 499 });
-    if (bodyRead.kind === "too-large")
-      return Response.json(
-        {
-          jsonrpc: "2.0",
-          id: null,
-          error: { code: -32000, message: "Request body too large" },
-        },
-        { status: 413 },
-      );
     if (bodyRead.bytes.byteLength > 0) {
       let text: string;
       try {

@@ -49,7 +49,7 @@ impl NestedVirtReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct DaemonCapabilities {
     pub protocol_version: String,
     pub binary_frames: bool,
@@ -85,7 +85,11 @@ pub struct DaemonCapabilities {
     #[serde(deserialize_with = "Option::deserialize")]
     pub max_lease_ms: Option<u64>,
     /// Optional image-cache runtime features.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::egress::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub image: Option<crate::ImageCapabilitiesV11>,
     /// Optional resolver refusal diagnostics.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -94,7 +98,11 @@ pub struct DaemonCapabilities {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub template_startup: bool,
     /// Optional credential runtime features.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::egress::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub credentials: Option<crate::CredentialCapabilitiesV11>,
     /// Required open-egress and guard capability evidence.
     pub egress: crate::EgressCapabilitiesV11,
@@ -107,21 +115,33 @@ pub struct DaemonCapabilities {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiesce: bool,
     /// Optional reattachment grace for detached sandbox terminals.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::egress::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub terminal_resume: Option<crate::TerminalResumeCapabilityV11>,
     /// Required support for receipts still being resolved after reconnect.
     pub pending_receipts: bool,
     /// Required support for per-entry connected expiry results.
     pub expiry_status_results: bool,
     /// Optional in-flight expiry observation status frames (`sandbox.expiry_observation`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        deserialize_with = "true_offer",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub expiry_observation_status: bool,
     /// Required observation ordering for connected expiry results.
     pub observation_fence: bool,
     /// Required support for retiring unknown commands on host proof.
     pub command_retire: bool,
     /// Optional guest sudo runtime support.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        deserialize_with = "true_offer",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub guest_sudo: bool,
     /// Optional nested virtualization, after node consent and runtime preflight.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -146,15 +166,27 @@ pub struct DaemonCapabilities {
     )]
     pub boot_identity: u32,
     /// Optional stopped-disk transfer support; requires image fetching.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        deserialize_with = "true_offer",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub disk_offload: bool,
     /// Optional preview tunnels: a hash-verified client is installed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "crate::egress::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub tunnel: Option<crate::TunnelCapabilityV11>,
     /// The daemon accepts a launch dispatch's `tunnelPorts` and compiles it
     /// into the sandbox's recorded plan (independent of an installed
     /// client). The control plane sends `tunnelPorts` only to such daemons.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        deserialize_with = "true_offer",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub tunnel_ports: bool,
     /// Optional interactive channels (`channel.*`): the kinds this node opens.
     #[serde(
@@ -176,112 +208,74 @@ pub fn valid_lease_ceiling(value: Option<u64>) -> bool {
     value.is_none_or(|ms| (LEASE_CEILING_MIN_MS..=LEASE_CEILING_MAX_MS).contains(&ms))
 }
 
-/// Every `daemon.capabilities` key a released 1.5.x server's hello parser
-/// knows (v1.5.0 `daemonCapabilitiesV11Schema` plus the relay's agent-policy
-/// fields). That parser refuses any other key, at the top level and inside
-/// the nested objects ([`STRICT_SERVER_NESTED_CAPABILITY_KEYS`]), so over a
-/// socket whose server selected plain [`crate::SANDBOX_RELAY_SUBPROTOCOL`] the
-/// daemon advertises only these ([`DaemonCapabilities::for_strict_server`]).
-/// Frozen: servers from 1.6 on select [`crate::SANDBOX_RELAY_HELLO2_SUBPROTOCOL`]
-/// and ignore keys they do not know, so a new capability is never added here.
-pub const STRICT_SERVER_CAPABILITY_KEYS: &[&str] = &[
-    "protocolVersion",
-    "binaryFrames",
-    "cancellation",
-    "operationWal",
-    "hostInventory",
-    "maxBinaryChunkBytes",
-    "streamWindowChunks",
-    "runtimeKind",
-    "egressPolicy",
-    "terminal",
-    "hostTerminal",
-    "requireHostTerminalTotp",
-    "policyRevision",
-    "hostManagedSandboxCeiling",
-    "maxLeaseMs",
-    "image",
-    "egressRefusedHints",
-    "templateStartup",
-    "credentials",
-    "egress",
-    "maxOutputChunkBytes",
-    "quiesce",
-    "censusEntryResults",
-    "pendingReceipts",
-    "expiryStatusResults",
-    "expiryObservationStatus",
-    "observationFence",
-    "commandRetire",
-    "guestSudo",
-    "nestedVirt",
-    "nestedVirtForOthers",
-    "nestedVirtReason",
-    "diskOffload",
-    "terminalResume",
-    "tunnel",
-    "tunnelPorts",
-    "channels",
-    "hostCommands",
-    "hostFiles",
-    "hostCommandMaxMs",
-    "agentPolicyRevision",
-];
-
-/// The keys a released 1.5.x server knows inside each nested capability
-/// object (v1.5.0 `image-wire.ts`, `credential-wire.ts`, `egress-wire.ts`,
-/// `tunnel-wire.ts`, `vm-size.ts`). Frozen like [`STRICT_SERVER_CAPABILITY_KEYS`].
-pub const STRICT_SERVER_NESTED_CAPABILITY_KEYS: &[(&str, &[&str])] = &[
-    (
-        "image",
-        &[
-            "fetch",
-            "serve",
-            "publish",
-            "capture",
-            "acceptForeign",
-            "leaseFromReady",
-            "formats",
-            "build",
-            "acceptForeignBuilds",
-        ],
-    ),
-    (
-        "credentials",
-        &[
-            "files",
-            "env",
-            "proxy",
-            "sealedReturn",
-            "checkpoint",
-            "specTransfer",
-            "maxBundleBytes",
-            "returnKeyEpoch",
-        ],
-    ),
-    ("egress", &["open", "guard"]),
-    ("tunnel", &["clientSha256", "maxTunnels", "allowForOthers"]),
-    ("terminalResume", &["graceMs"]),
-    ("channels", &["kinds"]),
-];
-
 impl DaemonCapabilities {
-    /// These capabilities as a strict (released 1.5.x) server accepts them:
-    /// an allowlist on the wire form, so a key added later is withheld by
-    /// default. Withholding is always safe: a capability key is an offer, and
-    /// an absent key means the daemon does not offer that feature. (Enum values
-    /// and value ranges of known keys never widen; a widening is a new key.)
-    pub fn for_strict_server(&self) -> Result<Self, serde_json::Error> {
-        let mut wire = serde_json::to_value(self)?;
-        if let Some(object) = wire.as_object_mut() {
-            object.retain(|key, _| STRICT_SERVER_CAPABILITY_KEYS.contains(&key.as_str()));
-            for (key, nested) in STRICT_SERVER_NESTED_CAPABILITY_KEYS {
-                if let Some(inner) = object.get_mut(*key).and_then(|v| v.as_object_mut()) {
-                    inner.retain(|key, _| nested.contains(&key.as_str()));
-                }
-            }
+    /// Validate the core offers and the relationships between optional capabilities.
+    pub fn validate(&self) -> Result<(), crate::vm_size::VmSizeError> {
+        use crate::vm_size::{VmSizeError, vm_size_limits};
+
+        if self.protocol_version != SANDBOX_RELAY_PROTOCOL_VERSION
+            || !self.binary_frames
+            || !self.cancellation
+            || !self.operation_wal
+            || !self.host_inventory
+            || self.max_binary_chunk_bytes != SANDBOX_BINARY_CHUNK_MAX_BYTES
+            || self.stream_window_chunks != SANDBOX_STREAM_WINDOW_CHUNKS
+            || self.policy_revision > 9_007_199_254_740_991
+            || self.host_managed_sandbox_ceiling != vm_size_limits()?.host_managed_sandbox_ceiling
+            || !valid_lease_ceiling(self.max_lease_ms)
+            || !self
+                .max_output_chunk_bytes
+                .is_some_and(crate::valid_output_chunk_bytes)
+            || !self.census_entry_results
+            || !self.pending_receipts
+            || !self.expiry_status_results
+            || !self.observation_fence
+            || !self.command_retire
+            || (self.nested_virt_for_others && !self.nested_virt)
+            || (self.nested_virt && self.nested_virt_reason.is_some())
+            || !matches!(self.boot_identity, 0 | BOOT_IDENTITY_VERSION)
+            || (self.disk_offload && !self.image.as_ref().is_some_and(|image| image.fetch))
+            || !crate::valid_host_agent_policy(
+                self.host_commands,
+                self.host_files,
+                self.host_command_max_ms,
+                self.agent_policy_revision,
+            )
+            || !self
+                .image
+                .as_ref()
+                .is_none_or(crate::ImageCapabilitiesV11::is_valid)
+            || !self
+                .credentials
+                .as_ref()
+                .is_none_or(crate::CredentialCapabilitiesV11::is_valid)
+            || !self
+                .terminal_resume
+                .as_ref()
+                .is_none_or(crate::TerminalResumeCapabilityV11::is_valid)
+            || !self
+                .tunnel
+                .as_ref()
+                .is_none_or(crate::TunnelCapabilityV11::is_valid)
+            || !self
+                .channels
+                .as_ref()
+                .is_none_or(crate::ChannelsCapability::is_valid)
+        {
+            return Err(VmSizeError);
         }
-        serde_json::from_value(wire)
+        Ok(())
+    }
+}
+
+/// A capability that is omitted when unavailable and must be true when present.
+fn true_offer<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    if bool::deserialize(deserializer)? {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom(
+            "capability must be true when present",
+        ))
     }
 }
 
@@ -463,12 +457,12 @@ fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
-pub(crate) fn is_zero_u32(value: &u32) -> bool {
+fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }
 
 /// `bootIdentity` when present on the wire: exactly [`BOOT_IDENTITY_VERSION`]
-/// (0 is encoded by omission), like `DaemonCapabilitiesV11` and the server.
+/// (0 is encoded by omission).
 fn boot_identity_on_wire<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<u32, D::Error> {
@@ -488,44 +482,10 @@ pub const BOOT_IDENTITY_VERSION: u32 = 1;
 #[cfg(test)]
 mod boot_identity_tests {
     use super::*;
-    use crate::capacity_v11::DaemonCapabilitiesV11;
     use serde_json::{Value, json};
 
     #[test]
-    fn a_strict_server_gets_only_the_frozen_keys_and_nothing_else_changes() {
-        let mut full = DaemonCapabilities {
-            boot_identity: BOOT_IDENTITY_VERSION,
-            ..DaemonCapabilities::default()
-        };
-        full.host_commands = true;
-        full.host_command_max_ms = Some(60_000);
-        full.agent_policy_revision = 3;
-        let strict = full.for_strict_server().unwrap();
-        let wire = serde_json::to_value(&strict).unwrap();
-        for key in wire.as_object().unwrap().keys() {
-            assert!(
-                STRICT_SERVER_CAPABILITY_KEYS.contains(&key.as_str()),
-                "{key}"
-            );
-        }
-        assert!(wire.get("bootIdentity").is_none());
-        assert_eq!(
-            strict,
-            DaemonCapabilities {
-                boot_identity: 0,
-                ..full.clone()
-            }
-        );
-        // Already-strict capabilities pass through unchanged.
-        assert_eq!(strict.for_strict_server().unwrap(), strict);
-        let mut keys = STRICT_SERVER_CAPABILITY_KEYS.to_vec();
-        keys.sort_unstable();
-        keys.dedup();
-        assert_eq!(keys.len(), STRICT_SERVER_CAPABILITY_KEYS.len());
-    }
-
-    #[test]
-    fn boot_identity_is_absent_or_exactly_one_in_both_parsers() {
+    fn boot_identity_is_absent_or_exactly_one_on_the_wire() {
         let legacy = serde_json::to_value(DaemonCapabilities::default()).unwrap();
         assert!(legacy.get("bootIdentity").is_none());
         assert_eq!(
@@ -537,13 +497,7 @@ mod boot_identity_tests {
         let mut one = legacy.clone();
         one["bootIdentity"] = json!(1);
         assert_eq!(
-            serde_json::from_value::<DaemonCapabilities>(one.clone())
-                .unwrap()
-                .boot_identity,
-            BOOT_IDENTITY_VERSION
-        );
-        assert_eq!(
-            serde_json::from_value::<DaemonCapabilitiesV11>(one)
+            serde_json::from_value::<DaemonCapabilities>(one)
                 .unwrap()
                 .boot_identity,
             BOOT_IDENTITY_VERSION
@@ -559,11 +513,7 @@ mod boot_identity_tests {
             let mut raw = legacy.clone();
             raw["bootIdentity"] = bad.clone();
             assert!(
-                serde_json::from_value::<DaemonCapabilities>(raw.clone()).is_err(),
-                "{bad}"
-            );
-            assert!(
-                serde_json::from_value::<DaemonCapabilitiesV11>(raw).is_err(),
+                serde_json::from_value::<DaemonCapabilities>(raw).is_err(),
                 "{bad}"
             );
         }
@@ -573,7 +523,6 @@ mod boot_identity_tests {
 #[cfg(test)]
 mod nested_virt_tests {
     use super::*;
-    use crate::capacity_v11::DaemonCapabilitiesV11;
     use serde_json::{Value, json};
 
     #[test]
@@ -582,13 +531,13 @@ mod nested_virt_tests {
         for field in ["nestedVirt", "nestedVirtForOthers", "nestedVirtReason"] {
             assert!(legacy.get(field).is_none());
         }
-        let parsed: DaemonCapabilitiesV11 = serde_json::from_value(legacy.clone()).unwrap();
+        let parsed: DaemonCapabilities = serde_json::from_value(legacy.clone()).unwrap();
         assert!(!parsed.nested_virt && !parsed.nested_virt_for_others);
         for others in [false, true] {
             let mut raw = legacy.clone();
             raw["nestedVirt"] = json!(true);
             raw["nestedVirtForOthers"] = json!(others);
-            let parsed: DaemonCapabilitiesV11 = serde_json::from_value(raw).unwrap();
+            let parsed: DaemonCapabilities = serde_json::from_value(raw).unwrap();
             assert!(parsed.nested_virt);
             assert_eq!(parsed.nested_virt_for_others, others);
         }
@@ -599,7 +548,7 @@ mod nested_virt_tests {
         ] {
             let mut raw = legacy.clone();
             raw["nestedVirtReason"] = json!(reason.as_str());
-            let parsed: DaemonCapabilitiesV11 = serde_json::from_value(raw).unwrap();
+            let parsed: DaemonCapabilities = serde_json::from_value(raw).unwrap();
             assert_eq!(parsed.nested_virt_reason, Some(reason));
         }
         for (field, value) in [
@@ -611,11 +560,19 @@ mod nested_virt_tests {
         ] {
             let mut raw = legacy.clone();
             raw[field] = value;
-            assert!(serde_json::from_value::<DaemonCapabilitiesV11>(raw).is_err());
+            assert!(
+                !serde_json::from_value::<DaemonCapabilities>(raw)
+                    .is_ok_and(|caps| caps.validate().is_ok())
+            );
         }
         let mut contradictory = legacy;
         contradictory["nestedVirt"] = json!(true);
         contradictory["nestedVirtReason"] = json!("kernel_disabled");
-        assert!(serde_json::from_value::<DaemonCapabilitiesV11>(contradictory).is_err());
+        assert!(
+            serde_json::from_value::<DaemonCapabilities>(contradictory)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
 }

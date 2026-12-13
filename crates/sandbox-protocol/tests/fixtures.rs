@@ -553,13 +553,10 @@ fn admission_availability_frozen_fixtures_and_bounds() {
     for case in &cases {
         let frame = &case["frame"];
         let encoded = if case["direction"] == "daemon" {
-            sandbox_protocol::WireCodes::CURRENT
-                .encode(
-                    &parse_daemon_control(&frame.to_string()).expect("daemon"),
-                    None,
-                )
-                .expect("encode")
-                .text
+            sandbox_protocol::encode_daemon_control(
+                &parse_daemon_control(&frame.to_string()).expect("daemon"),
+            )
+            .expect("encode")
         } else {
             sandbox_protocol::encode_server_control(
                 &parse_server_control(&frame.to_string()).expect("server"),
@@ -590,10 +587,7 @@ fn admission_availability_frozen_fixtures_and_bounds() {
 }
 
 fn daemon_value(frame: &DaemonControlMessage) -> serde_json::Value {
-    let text = sandbox_protocol::WireCodes::negotiated("1.0")
-        .encode(frame, None)
-        .unwrap()
-        .text;
+    let text = sandbox_protocol::encode_daemon_control(frame).unwrap();
     serde_json::from_str(&text).unwrap()
 }
 
@@ -986,9 +980,6 @@ fn host_egress_state_fixtures_match_typescript() {
         };
         assert_eq!(daemon.capabilities.egress, expected, "{}", case["name"]);
         assert_eq!(daemon_value(&parsed), frame, "{}", case["name"]);
-        // The checked 1.0 hello shape accepts it too.
-        serde_json::from_value::<sandbox_protocol::capacity_v11::HostHelloV11>(frame)
-            .expect("checked hello");
     }
     // Unknown keys in a hello capability are ignored, not refused (1.6+).
     for case in cases["ignoredHelloEgress"].as_array().expect("ignored") {

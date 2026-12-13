@@ -59,7 +59,7 @@ export function createSandboxRelayWebsocketMiddleware(
     const requestedProtocol = parseSandboxRelaySubprotocolHeader(
       c.req.header("sec-websocket-protocol"),
     );
-    if (!requestedProtocol.supported) {
+    if (!requestedProtocol) {
       return c.json(
         {
           type: "protocol.error",

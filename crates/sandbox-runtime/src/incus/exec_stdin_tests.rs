@@ -483,7 +483,10 @@ fn real_supervisor_blocked_stdin_overflow_cancel_preserves_tail_output() {
     assert!(retained.0 > 0 && retained.0 <= EXEC_STDIN_PER_OP_MAX_CHUNKS);
     assert!(retained.1 > 0 && retained.1 <= EXEC_STDIN_PER_OP_MAX_BYTES);
     let mut stderr = Vec::new();
-    while let Some(chunk) = output.pop() {
+    let mut offset = output.total() - output.retained() as u64;
+    while let Some(chunk) = output.read_at(offset, crate::output::OUTPUT_CHUNK) {
+        offset = chunk.offset + chunk.bytes.len() as u64;
+        output.discard_through(offset);
         if chunk.stream == CommandStream::Stderr {
             stderr.extend_from_slice(&chunk.bytes);
         }

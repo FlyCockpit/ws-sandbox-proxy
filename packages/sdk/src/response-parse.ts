@@ -115,7 +115,7 @@ export function parseServerData<S extends z.ZodType>(
   for (let pass = 0; pass < 8 && !parsed.success; pass++) {
     const removals = unknownKeysOnly(schema, value, parsed.error.issues);
     if (!removals || removals.length === 0) break;
-    value = structuredClone(value);
+    if (value === json) value = structuredClone(value);
     for (const { path, keys } of removals) {
       let target: unknown = value;
       for (const segment of path)

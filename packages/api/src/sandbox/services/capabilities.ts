@@ -146,10 +146,7 @@ export const getSandboxCapabilities = serviceProcedure(
                 : "host_unavailable",
         limits: {
           ...FS_PROCESS_LIMITS,
-          commandTimeoutZero:
-            FS_PROCESS_LIMITS.commandTimeoutZero &&
-            supported &&
-            features.includes("commands.execute"),
+          commandTimeoutZero: supported && features.includes("commands.execute"),
         },
         // TERM/INT/HUP only where the host has not observed a guest without
         // group signals (kernel < 6.9); unobserved stays checked at call.

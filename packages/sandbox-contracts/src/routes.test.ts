@@ -1,25 +1,15 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { expect, it } from "vitest";
 import { FS_PROCESS_LIMITS, guestApiCapabilities } from "./dto";
 import { commandBodySchema } from "./mutations";
 import { commandOutputPageSchema } from "./output";
 import { enabledSdkFeatures, SDK_ROUTE_IDS, SDK_ROUTES, sdkRouteErrorStatuses } from "./routes";
 
-const zeroPolicy = vi.hoisted(() => ({ enabled: false }));
-vi.mock("./command-timeout-policy", () => ({
-  get commandTimeoutZeroEnabled() {
-    return zeroPolicy.enabled;
-  },
-}));
-afterEach(() => {
-  zeroPolicy.enabled = false;
-});
-it.each([false, true])("reports command zero policy state %s", (enabled) => {
-  zeroPolicy.enabled = enabled;
-  expect(FS_PROCESS_LIMITS.commandTimeoutZero).toBe(enabled);
+it("accepts zero and defaults detached commands to a timerless run", () => {
+  expect(FS_PROCESS_LIMITS.commandTimeoutZero).toBe(true);
   expect(FS_PROCESS_LIMITS.commandTimeoutPositiveMaxMs).toBe(Number.MAX_SAFE_INTEGER);
   const command = { argv: ["true"], detached: true };
-  expect(commandBodySchema.safeParse(command).success).toBe(enabled);
-  expect(commandBodySchema.safeParse({ ...command, timeoutMs: 0 }).success).toBe(enabled);
+  expect(commandBodySchema.safeParse(command).success).toBe(true);
+  expect(commandBodySchema.safeParse({ ...command, timeoutMs: 0 }).success).toBe(true);
   expect(
     commandBodySchema.safeParse({ ...command, timeoutMs: Number.MAX_SAFE_INTEGER }).success,
   ).toBe(true);

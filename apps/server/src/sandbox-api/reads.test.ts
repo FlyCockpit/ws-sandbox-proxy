@@ -27,13 +27,6 @@ import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
 
-const zeroPolicy = vi.hoisted(() => ({ enabled: false }));
-vi.mock("../../../../packages/sandbox-contracts/src/command-timeout-policy", () => ({
-  get commandTimeoutZeroEnabled() {
-    return zeroPolicy.enabled;
-  },
-}));
-
 const state = vi.hoisted(() => ({
   budgetFailure: undefined as unknown,
   /** Keys every /v1 budget consumed, in order (one entry per charge). */
@@ -310,7 +303,6 @@ async function expectError(response: Response, status: number, code: string) {
 }
 
 beforeEach(() => {
-  zeroPolicy.enabled = false;
   vi.clearAllMocks();
   vi.spyOn(console, "log").mockImplementation(() => {});
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -892,9 +884,8 @@ describe("disclosure", () => {
   });
 
   it.each(["startCommand", "getOperation", "writeStdin", "sendProcessStdin"] as const)(
-    "with zero enabled, missing command route %s suppresses the global capability",
+    "missing command route %s suppresses the global capability",
     async (missing) => {
-      zeroPolicy.enabled = true;
       const { sdkReadHandlers } = await import("./reads.js");
       const principal: import("@wssp/api/lib/sdk-key-access").ServicePrincipal = {
         kind: "sdkKey",

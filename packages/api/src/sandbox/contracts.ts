@@ -346,12 +346,6 @@ const runCommandInputFor = <K extends z.ZodType<string>>(key: K) =>
           path: [mode === "script" ? "script" : "argv"],
         });
       }
-      if (
-        input.detached === true &&
-        input.timeoutMs === undefined &&
-        !commandTimeoutSchema.safeParse(0).success
-      )
-        ctx.addIssue({ code: "custom", message: "sandbox.command_invalid", path: ["timeoutMs"] });
     });
 export const runCommandInput = runCommandInputFor(idempotencyKey);
 /** The orchestrator's build step input: a `tb:` key, the rest unchanged. */

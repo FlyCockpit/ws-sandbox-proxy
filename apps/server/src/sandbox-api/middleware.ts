@@ -6,6 +6,7 @@ import { authorizeServiceIntent } from "@wssp/api/lib/sdk-key-access";
 import { env } from "@wssp/env/server";
 import { assertUniqueInputMapKeys, JSON_BODY_MAX_BYTES, SDK_ROUTES } from "@wssp/sandbox-contracts";
 import { Hono, type MiddlewareHandler } from "hono";
+import { createBoundedJsonBodyReader } from "../bounded-json-body.js";
 import { resolveClientIp } from "../client-ip.js";
 import { createPathOnlyRequestLogger } from "../request-logger.js";
 import type { ConnectManager } from "../sandbox-relay/connect-manager.js";
@@ -75,25 +76,11 @@ export function createJsonBodyLimit(options: {
   globalReaders: number;
   ownerReaders: number;
 }): MiddlewareHandler<SandboxApiEnv> {
-  let jsonBodyReaders = 0;
-  const jsonBodyReadersByOwner = new Map<string, number>();
-  /** Acquire one reader slot or throw 429. The returned release is idempotent. */
-  const acquireJsonBodyReader = (ownerId: string): (() => void) => {
-    const owned = jsonBodyReadersByOwner.get(ownerId) ?? 0;
-    if (jsonBodyReaders >= options.globalReaders || owned >= options.ownerReaders)
-      throw new ORPCError("TOO_MANY_REQUESTS");
-    jsonBodyReaders++;
-    jsonBodyReadersByOwner.set(ownerId, owned + 1);
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      jsonBodyReaders--;
-      const left = (jsonBodyReadersByOwner.get(ownerId) ?? 1) - 1;
-      if (left) jsonBodyReadersByOwner.set(ownerId, left);
-      else jsonBodyReadersByOwner.delete(ownerId);
-    };
-  };
+  const read = createBoundedJsonBodyReader({
+    deadlineMs: options.deadlineMs,
+    globalReaders: options.globalReaders,
+    subjectReaders: options.ownerReaders,
+  });
   return async (c, next) => {
     const encoding = c.req.header("content-encoding");
     if (encoding && encoding.toLowerCase() !== "identity")
@@ -108,48 +95,26 @@ export function createJsonBodyLimit(options: {
         message: "Bad Request",
       });
     }
-    const release = acquireJsonBodyReader(c.get("principal").ownerId);
-    const reader = body.getReader();
-    // One fixed buffer also bounds overhead for tiny or zero-length chunks.
-    // A declared length sizes it exactly; a body past that length is refused
-    // as too large, like any body past the cap.
+    // A declared length sizes the buffer exactly; exceeding it is too large.
     const limit = declared ? Number(declared) : SDK_JSON_MAX_BYTES;
-    const buffer = new Uint8Array(limit);
-    let bytes = 0;
-    let timedOut = false;
-    const deadline = setTimeout(() => {
-      timedOut = true;
-      void reader.cancel().catch(() => {});
-    }, options.deadlineMs);
-    deadline.unref?.();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (timedOut || c.req.raw.signal.aborted) throw new ORPCError("BAD_REQUEST");
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > limit) throw new ORPCError("PAYLOAD_TOO_LARGE");
-        buffer.set(value, bytes - value.byteLength);
-      }
-    } catch (error) {
-      void reader.cancel().catch(() => {});
-      throw error instanceof ORPCError ? error : new ORPCError("BAD_REQUEST");
-    } finally {
-      clearTimeout(deadline);
-      reader.releaseLock();
-      release();
+    const result = await read(c.req.raw, limit, c.get("principal").ownerId);
+    if ("status" in result) {
+      if (result.status === 429) throw new ORPCError("TOO_MANY_REQUESTS");
+      if (result.status === 413) throw new ORPCError("PAYLOAD_TOO_LARGE");
+      throw new ORPCError("BAD_REQUEST");
     }
+    const { bytes } = result;
     if (
-      bytes > 0 &&
+      bytes.byteLength > 0 &&
       !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(c.req.header("content-type") ?? "")
     ) {
       throw new ORPCError("UNSUPPORTED_MEDIA_TYPE");
     }
-    c.req.raw = new Request(c.req.raw, { body: buffer.subarray(0, bytes) });
-    if (bytes > 0) {
+    c.req.raw = new Request(c.req.raw, { body: bytes });
+    if (bytes.byteLength > 0) {
       try {
         // Fetch JSON decoding replaces invalid UTF-8; reject it before parsing.
-        const source = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytes));
+        const source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
         assertUniqueInputMapKeys(source, SDK_JSON_MAX_BYTES);
         await c.req.json();
       } catch (error) {

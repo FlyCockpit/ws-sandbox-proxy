@@ -3,8 +3,8 @@
 //! `apps/server/src/sandbox-relay/protocol-census-results.test.ts`.
 
 use sandbox_protocol::{
-    CensusEntryOutcome, DaemonCapabilities, ServerControlMessage,
-    capacity_v11::DaemonCapabilitiesV11, census_results_match, parse_server_control,
+    CensusEntryOutcome, DaemonCapabilities, ServerControlMessage, census_results_match,
+    parse_server_control,
 };
 
 fn fixture() -> serde_json::Value {
@@ -20,7 +20,7 @@ fn hello_caps() -> serde_json::Value {
 #[test]
 fn the_offer_is_an_explicit_true_and_absent_by_default() {
     let fixture = fixture();
-    let parsed: DaemonCapabilitiesV11 = serde_json::from_value(hello_caps()).unwrap();
+    let parsed: DaemonCapabilities = serde_json::from_value(hello_caps()).unwrap();
     assert!(parsed.census_entry_results);
     assert!(
         serde_json::to_string(&DaemonCapabilities::default())
@@ -30,14 +30,15 @@ fn the_offer_is_an_explicit_true_and_absent_by_default() {
     for offer in fixture["validOffers"].as_array().unwrap() {
         let mut caps = hello_caps();
         caps["censusEntryResults"] = offer.clone();
-        let parsed: DaemonCapabilitiesV11 = serde_json::from_value(caps).unwrap();
+        let parsed: DaemonCapabilities = serde_json::from_value(caps).unwrap();
         assert!(parsed.census_entry_results);
     }
     for offer in fixture["rejectedOffers"].as_array().unwrap() {
         let mut caps = hello_caps();
         caps["censusEntryResults"] = offer.clone();
         assert!(
-            serde_json::from_value::<DaemonCapabilitiesV11>(caps).is_err(),
+            !serde_json::from_value::<DaemonCapabilities>(caps)
+                .is_ok_and(|caps| caps.validate().is_ok()),
             "{offer}"
         );
     }

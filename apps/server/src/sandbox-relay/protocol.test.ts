@@ -275,16 +275,8 @@ describe("sandboxRelayProtocol", () => {
   });
 
   it("accepts the current websocket subprotocol and rejects unsupported major versions", () => {
-    expect(parseSandboxRelaySubprotocolHeader(SANDBOX_RELAY_SUBPROTOCOL)).toEqual({
-      ok: true,
-      supported: true,
-      requestedMajorVersions: [1],
-    });
-    expect(parseSandboxRelaySubprotocolHeader("ws-sandbox-proxy.relay.v2")).toEqual({
-      ok: true,
-      supported: false,
-      requestedMajorVersions: [2],
-    });
+    expect(parseSandboxRelaySubprotocolHeader(SANDBOX_RELAY_SUBPROTOCOL)).toBe(true);
+    expect(parseSandboxRelaySubprotocolHeader("ws-sandbox-proxy.relay.v2")).toBe(false);
   });
 
   it("rejects oversized JSON control frames", () => {
@@ -1253,8 +1245,15 @@ it("shares the versioned host result codec with Rust and gates both wire carrier
   }
 });
 
-it("decodes the shared size-wire fixtures with strict version boundaries", async () => {
-  const { launchVmSizeForVersion } = await import("./protocol");
+const fixtureLaunch = () =>
+  (
+    JSON.parse(readFileSync(join(protocolFixtures, "control_build.json"), "utf8")) as {
+      server: Extract<ServerControlMessage, { type: "operation.dispatch" }>[];
+    }
+  ).server[0]!;
+
+it("checks the shared size-wire fixtures with strict version boundaries", () => {
+  const launch = fixtureLaunch();
   const cases = JSON.parse(
     readFileSync(join(protocolFixtures, "vm_size_wire_cases.json"), "utf8"),
   ) as {
@@ -1267,8 +1266,22 @@ it("decodes the shared size-wire fixtures with strict version boundaries", async
   for (const fixture of cases) {
     let accepted = false;
     try {
-      if (fixture.kind === "launch") launchVmSizeForVersion(fixture.input, fixture.version);
-      else
+      if (fixture.kind === "launch") {
+        const { cpuCount, memoryMiB, diskGiB } = fixture.input as {
+          cpuCount: number;
+          memoryMiB: number;
+          diskGiB: number;
+        };
+        encodeServerControlMessage(
+          {
+            ...launch,
+            cpuCount,
+            memoryMiB,
+            allocation: { ...launch.allocation!, cpuCount, memoryMiB, diskGiB },
+          },
+          fixture.version,
+        );
+      } else
         parseDaemonControlFrame(
           JSON.stringify({
             vmCapacity: { memoryBudgetMiB: 65536, maxCpuCount: 32, vcpuBudget: 64 },
@@ -1292,15 +1305,17 @@ it("decodes the shared size-wire fixtures with strict version boundaries", async
   }
 });
 
-it("returns values-free deterministic launch-size failures", async () => {
-  const { launchVmSizeForVersion } = await import("./protocol");
+it("returns values-free deterministic launch-size failures", () => {
   const failure = () =>
-    launchVmSizeForVersion(
-      { diskGiB: 32, cpuCount: 2, memoryMiB: "private-input-sentinel" },
+    encodeServerControlMessage(
+      {
+        ...fixtureLaunch(),
+        memoryMiB: "private-input-sentinel",
+      } as unknown as ServerControlMessage,
       "1.0",
     );
   expect(failure).toThrow(SandboxRelayDispatchValidationError);
-  expect(failure).toThrow("Invalid VM size.");
+  expect(failure).toThrow("Pinned allocation mismatch.");
   try {
     failure();
   } catch (error) {

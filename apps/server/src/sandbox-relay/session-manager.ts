@@ -62,7 +62,6 @@ import { createPrismaClient } from "@wssp/db/client";
 import { env } from "@wssp/env/server";
 import {
   dispatchHasDiskFields,
-  FS_PROCESS_LIMITS,
   type HelloUpdate,
   type HostUpdateOffer,
   hostUpdateHeartbeatSchema,
@@ -1828,12 +1827,6 @@ export class SandboxRelaySessionManager {
         input.continuation !== undefined ||
         input.targetOperationId !== undefined
       ) {
-        if (
-          input.kind === "command.run" &&
-          input.timeoutMs === 0 &&
-          !FS_PROCESS_LIMITS.commandTimeoutZero
-        )
-          return false;
         const supported = await relayTransaction(async (tx) => {
           if (dispatchKeyId !== null)
             await tx.$queryRaw`SELECT id FROM sdk_key WHERE id = ${dispatchKeyId} FOR SHARE`;
@@ -2214,9 +2207,6 @@ export class SandboxRelaySessionManager {
         });
         if (
           !fsProcessHostSupported(host) ||
-          (input.kind === "command.run" &&
-            input.timeoutMs === 0 &&
-            !FS_PROCESS_LIMITS.commandTimeoutZero) ||
           !current() ||
           !this.isCurrentRegistered(session, socket)
         )

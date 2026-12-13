@@ -18,7 +18,7 @@ fn all_host_frames_round_trip_and_refuse_unknown_fields() {
     }
     for v in f["daemon"].as_array().unwrap() {
         let frame = parse_daemon_control(&v.to_string()).unwrap_or_else(|e| panic!("{v}: {e}"));
-        let encoded = WireCodes::CURRENT.encode(&frame, None).unwrap().text;
+        let encoded = sandbox_protocol::encode_daemon_control(&frame).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&encoded).unwrap(), *v);
         let mut extra = v.clone();
         extra["unexpected"] = json!(true);
@@ -118,7 +118,7 @@ fn hello_capabilities_accept_host_access_and_keep_old_fixtures_unchanged() {
     let original: Value =
         serde_json::from_str(include_str!("../fixtures/control_hello_daemon.json")).unwrap();
     let old = parse_daemon_control(&original.to_string()).unwrap();
-    let old_encoded = WireCodes::CURRENT.encode(&old, None).unwrap().text;
+    let old_encoded = sandbox_protocol::encode_daemon_control(&old).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(&old_encoded).unwrap(),
         original
@@ -131,11 +131,10 @@ fn hello_capabilities_accept_host_access_and_keep_old_fixtures_unchanged() {
     caps["agentPolicyRevision"] = json!(1);
     let frame = parse_daemon_control(&value.to_string()).unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(&WireCodes::CURRENT.encode(&frame, None).unwrap().text)
+        serde_json::from_str::<Value>(&sandbox_protocol::encode_daemon_control(&frame).unwrap())
             .unwrap(),
         value
     );
-    let _: capacity_v11::HostHelloV11 = serde_json::from_value(value.clone()).unwrap();
     for (key, bad) in [
         ("hostCommands", json!(false)),
         ("hostCommandMaxMs", json!(0)),
@@ -144,7 +143,6 @@ fn hello_capabilities_accept_host_access_and_keep_old_fixtures_unchanged() {
         let mut invalid = value.clone();
         invalid["daemon"]["capabilities"][key] = bad;
         assert!(parse_daemon_control(&invalid.to_string()).is_err());
-        assert!(serde_json::from_value::<capacity_v11::HostHelloV11>(invalid).is_err());
     }
 }
 

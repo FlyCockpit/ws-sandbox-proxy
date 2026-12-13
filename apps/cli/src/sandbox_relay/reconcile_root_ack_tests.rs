@@ -106,22 +106,23 @@ fn root_retirement_ack_releases_capacity_in_session_and_survives_receipt_recover
         )
         .unwrap();
         let scoped: Arc<dyn SandboxRuntime> = runtime.clone();
-        send_census_judged(
-            &mut socket,
-            &journal,
-            &scoped,
-            entries,
-            &Default::default(),
-            KeyControl {
-                journal: &journal,
-                binding: &binding,
-                epoch: None,
-                credentials: None,
-            },
-            sandbox_protocol::WireCodes::CURRENT,
-            &mut DeferredPushes::default(),
-            None,
-        )
+        with_fixture_adoption(&scoped, &journal, |adoption| {
+            send_census_judged(
+                &mut socket,
+                &journal,
+                &scoped,
+                entries,
+                &Default::default(),
+                KeyControl {
+                    journal: &journal,
+                    binding: &binding,
+                    epoch: None,
+                    credentials: None,
+                },
+                &mut DeferredPushes::default(),
+                adoption,
+            )
+        })
         .unwrap();
         server.join().unwrap();
         assert!(journal.retained_roots().is_empty());

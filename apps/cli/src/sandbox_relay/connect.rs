@@ -37,8 +37,8 @@ use sandbox_protocol::SandboxErrorCode;
 use sandbox_protocol::{
     DaemonCapabilities, DaemonControlMessage, DaemonHello, HostInventorySnapshot,
     OperationDispatch, OperationState, ProtocolErrorDetail, SANDBOX_BINARY_CHUNK_MAX_BYTES,
-    SANDBOX_RELAY_HELLO2_SUBPROTOCOL, SANDBOX_RELAY_PROTOCOL_VERSION, ServerControlMessage,
-    StreamBinaryMetadata, StreamKind, WireCodes, parse_binary_frame_ref,
+    SANDBOX_RELAY_PROTOCOL_VERSION, ServerControlMessage, StreamBinaryMetadata, StreamKind,
+    parse_binary_frame_ref,
 };
 #[cfg(test)]
 use sandbox_protocol::{SANDBOX_RELAY_SUBPROTOCOL, encode_binary_frame, parse_binary_frame};
@@ -538,8 +538,6 @@ fn run_connect_service_with_tls(
         "Authorization",
         format!("Bearer {}", options.host_token).parse()?,
     );
-    // Offer the tolerant hello first; a released 1.5.x server selects the
-    // plain token and gets the 1.5.0 capability keys only (`HelloDialect`).
     request.headers_mut().insert(
         "Sec-WebSocket-Protocol",
         sandbox_protocol::SANDBOX_RELAY_OFFER.parse()?,
@@ -1033,12 +1031,8 @@ fn run_connect_service_with_tls(
     result.and(shutdown_result)
 }
 
-fn send_terminal_frame(
-    socket: &mut RelaySocket,
-    wire: WireCodes,
-    frame: super::terminal::Outgoing,
-) -> Result<()> {
-    write_terminal_frame(socket, wire, frame)?;
+fn send_terminal_frame(socket: &mut RelaySocket, frame: super::terminal::Outgoing) -> Result<()> {
+    write_terminal_frame(socket, frame)?;
     socket.flush()?;
     Ok(())
 }
@@ -1051,7 +1045,6 @@ fn send_terminal_frame(
 /// (`images::replayed_after_failed_write`).
 pub(super) fn send_image_batch<S: std::io::Read + std::io::Write>(
     socket: &mut tungstenite::WebSocket<S>,
-    wire: WireCodes,
     images: &super::images::ImageService,
 ) -> Result<()> {
     let batch = images.take_batch();
@@ -1059,7 +1052,7 @@ pub(super) fn send_image_batch<S: std::io::Read + std::io::Write>(
         return Ok(());
     }
     for message in batch.frames() {
-        match super::spell(wire, message, None) {
+        match super::plain_frame(message) {
             Ok(text) => socket.write(Message::Text(text.into()))?,
             // Never encodable: dropped with the batch once it is sent, not
             // retried on every reconnect.
@@ -1072,14 +1065,10 @@ pub(super) fn send_image_batch<S: std::io::Read + std::io::Write>(
 }
 
 /// Queues a terminal frame without flushing; the caller flushes the batch.
-fn write_terminal_frame(
-    socket: &mut RelaySocket,
-    wire: WireCodes,
-    frame: super::terminal::Outgoing,
-) -> Result<()> {
+fn write_terminal_frame(socket: &mut RelaySocket, frame: super::terminal::Outgoing) -> Result<()> {
     match frame {
         super::terminal::Outgoing::Text(message) => {
-            socket.write(Message::Text(super::spell(wire, &message, None)?.into()))?
+            socket.write(Message::Text(super::plain_frame(&message)?.into()))?
         }
         super::terminal::Outgoing::Binary(bytes) => socket.write(Message::Binary(bytes.into()))?,
     }
@@ -1990,7 +1979,7 @@ fn relay_session(
     // Every failure before the socket carries a session (census, capacity,
     // dial) is local or network, never a server verdict: carried work stays
     // detached for the next attempt (still bounded by the grace).
-    let (mut socket, advertised, observe_after_hello, dialect) = relay_session_prepare(
+    let (mut socket, advertised, observe_after_hello) = relay_session_prepare(
         tls,
         options,
         request,
@@ -2008,7 +1997,6 @@ fn relay_session(
     relay_session_active(
         advertised,
         observe_after_hello.then_some((config, observed)),
-        dialect,
         protocol_runtime,
         binding,
         runtime,
@@ -2098,45 +2086,8 @@ struct HostObservations {
     advertised: Option<HostObservation>,
 }
 
-/// The socket, what its hello advertises, whether the host observation
-/// still has to run after `hello.ok` (a reconnect that dialed at once), and
-/// which hello the server accepts.
-type PreparedSession = (RelaySocket, HostObservation, bool, HelloDialect);
-
-/// Which hello the server accepts, from the subprotocol it selected.
-///
-/// The hello2 token selects the full capability list. The plain token or a
-/// missing protocol header selects the restricted list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HelloDialect {
-    /// Advertise every capability.
-    Tolerant,
-    /// Advertise only `sandbox_protocol::STRICT_SERVER_CAPABILITY_KEYS`.
-    Strict,
-}
-
-impl HelloDialect {
-    pub(super) fn of(response: &tungstenite::handshake::client::Response) -> Self {
-        match response
-            .headers()
-            .get("Sec-WebSocket-Protocol")
-            .and_then(|value| value.to_str().ok())
-        {
-            Some(protocol) if protocol.trim() == SANDBOX_RELAY_HELLO2_SUBPROTOCOL => Self::Tolerant,
-            _ => Self::Strict,
-        }
-    }
-
-    /// The capabilities this session's hello may carry.
-    fn capabilities(self, capabilities: DaemonCapabilities) -> Result<DaemonCapabilities> {
-        match self {
-            Self::Tolerant => Ok(capabilities),
-            Self::Strict => capabilities
-                .for_strict_server()
-                .context("restrict hello capabilities to the 1.5.0 keys"),
-        }
-    }
-}
+/// The socket, its advertised observation, and whether to refresh after hello.
+type PreparedSession = (RelaySocket, HostObservation, bool);
 
 #[allow(clippy::too_many_arguments)]
 fn relay_session_prepare(
@@ -2216,7 +2167,7 @@ fn relay_session_prepare(
         }
     };
     stop_requested()?;
-    let (socket, response) = connect_relay_socket_with_tls(
+    let (socket, _) = connect_relay_socket_with_tls(
         request,
         tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(
@@ -2232,13 +2183,7 @@ fn relay_session_prepare(
         tls,
     )
     .map_err(|error| transport(relay_dial_error(*error, &options.server_url, reconnect)))?;
-    let dialect = HelloDialect::of(&response);
-    if dialect == HelloDialect::Strict {
-        tracing::info!(
-            "the server selected the plain relay subprotocol (a 1.5.x server): advertising only the capabilities it knows; upgrade the server to use every feature of this daemon"
-        );
-    }
-    Ok((socket, advertised, observe_after_hello, dialect))
+    Ok((socket, advertised, observe_after_hello))
 }
 
 /// One host observation: census (and the expiry pass it may need), host
@@ -2403,7 +2348,6 @@ fn observe_after_hello(
 fn relay_session_active(
     advertised: HostObservation,
     observe: Option<(&crate::config::Config, &mut HostObservations)>,
-    dialect: HelloDialect,
     protocol_runtime: sandbox_protocol::RuntimeKind,
     binding: &mut TransportBindingV11,
     runtime: Arc<dyn SandboxRuntime>,
@@ -2423,7 +2367,6 @@ fn relay_session_active(
     let result = relay_session_loop(
         advertised,
         observe,
-        dialect,
         protocol_runtime,
         binding,
         runtime,
@@ -2492,7 +2435,6 @@ impl Drop for SessionServices<'_> {
 fn relay_session_loop(
     advertised: HostObservation,
     mut observe: Option<(&crate::config::Config, &mut HostObservations)>,
-    dialect: HelloDialect,
     protocol_runtime: sandbox_protocol::RuntimeKind,
     binding: &mut TransportBindingV11,
     runtime: Arc<dyn SandboxRuntime>,
@@ -2560,9 +2502,7 @@ fn relay_session_loop(
             label: options.label.clone(),
             version: Some(env!("CARGO_PKG_VERSION").to_string()),
             incus_version,
-            // Built whole, then restricted for a strict server: `hello` is
-            // exactly what was sent (`hello_disk_offload` etc. read it).
-            capabilities: dialect.capabilities(DaemonCapabilities {
+            capabilities: DaemonCapabilities {
                 host_terminal: local_policy.enabled
                     && matches!(protocol_runtime, sandbox_protocol::RuntimeKind::IncusKvm),
                 host_commands: host_policy.agent().enabled,
@@ -2604,7 +2544,7 @@ fn relay_session_loop(
                     sandbox_protocol::RuntimeKind::Unsupported
                 ),
                 ..daemon_capabilities(protocol_runtime.clone(), egress_policy)
-            })?,
+            },
         }),
         inventory: HostInventorySnapshot {
             host_id: options.host_id.clone(),
@@ -2722,7 +2662,6 @@ fn relay_session_loop(
     let mut disk_ready = false;
     let mut last_disk_tick = Instant::now();
     // Every registered session uses the exact 1.0 vocabulary.
-    let mut wire = WireCodes::CURRENT;
     let mut admission_epoch: Option<u64> = None;
     // Dropped on every loop exit: stops every PTY of this connection.
     let mut terminals = super::terminal::TerminalHost::new(
@@ -3058,10 +2997,10 @@ fn relay_session_loop(
             // C55 (C52-TB-3): terminals first, each with its `shutdown` exit
             // on the wire, then a normal close. Nothing reconnects.
             terminals.shutdown(TERMINAL_SHUTDOWN_DRAIN, |frame| {
-                send_terminal_frame(socket, wire, frame)
+                send_terminal_frame(socket, frame)
             })?;
             channels.shutdown(TERMINAL_SHUTDOWN_DRAIN, |frame| {
-                send_terminal_frame(socket, wire, frame)
+                send_terminal_frame(socket, frame)
             })?;
             let _ = socket.close(Some(tungstenite::protocol::CloseFrame {
                 code: tungstenite::protocol::frame::coding::CloseCode::Normal,
@@ -3093,22 +3032,22 @@ fn relay_session_loop(
             // identity, so a lost frame is availability uncertainty only.
             for started in relay.poll_started() {
                 socket.write(Message::Text(
-                    super::spell(wire, &DaemonControlMessage::from(started), None)?.into(),
+                    super::plain_frame(&DaemonControlMessage::from(started))?.into(),
                 ))?;
             }
             for message in observations_rx.try_iter().take(16) {
-                socket.write(Message::Text(super::spell(wire, &message, None)?.into()))?;
+                socket.write(Message::Text(super::plain_frame(&message)?.into()))?;
             }
             // Credential frames precede results (an install's `installed`
             // frames reach the server before the create's READY result).
             if credentials_ready && let Some(credentials) = relay.credentials() {
                 for message in credentials.drain() {
-                    socket.write(Message::Text(super::spell(wire, &message, None)?.into()))?;
+                    socket.write(Message::Text(super::plain_frame(&message)?.into()))?;
                 }
             }
             // Image frames only after reconciliation (the server refuses earlier).
             if images_ready && let Some(images) = relay.images() {
-                send_image_batch(socket, wire, images)?;
+                send_image_batch(socket, images)?;
                 if last_image_sweep.elapsed() >= Duration::from_secs(5) {
                     last_image_sweep = Instant::now();
                     images.resend_reports();
@@ -3135,7 +3074,6 @@ fn relay_session_loop(
             }
             if let Err(error) = drain_finished(
                 socket,
-                wire,
                 &authority,
                 &mut live_admission,
                 relay,
@@ -3156,7 +3094,7 @@ fn relay_session_loop(
                 let receipt = finished.with_context(|| {
                     format!("deferred receipt resolution for {operation_id} failed")
                 })?;
-                super::reconcile::send_receipt(socket, wire, receipt)?;
+                super::reconcile::send_receipt(socket, receipt)?;
             }
             // Per-command proofs for `retireCommand` confirmations.
             super::command_retire::start(&journal, &authority, &runtime, relay, binding);
@@ -3335,8 +3273,7 @@ fn relay_session_loop(
             &authority,
             &journal,
         )? {
-            let kind = journal.lookup(&item.operation_id).map(|r| r.kind);
-            send_finished(socket, wire, kind.as_deref(), item)?;
+            send_finished(socket, item)?;
         }
         for (id, (item, window)) in downloads.iter_mut() {
             if authority
@@ -3352,9 +3289,9 @@ fn relay_session_loop(
         // Bounded per session per tick: a flooding PTY never starves the
         // heartbeat, dispatch or cancellation handling below.
         for frame in terminals.poll()? {
-            write_terminal_frame(socket, wire, frame)?;
+            write_terminal_frame(socket, frame)?;
         }
-        channels.poll_with(&mut |frame| write_terminal_frame(socket, wire, frame))?;
+        channels.poll_with(&mut |frame| write_terminal_frame(socket, frame))?;
         // One flush for the whole batch above (output, starts, observations,
         // credentials, images, expiry and download frames, terminals).
         socket.flush()?;
@@ -3707,7 +3644,6 @@ fn relay_session_loop(
                             bail!("duplicate hello.ok");
                         }
                         hello_accepted = true;
-                        wire = WireCodes::negotiated(&protocol_version);
                         let epoch = connection_epoch.context("hello.ok requires an epoch")?;
                         if let Some(tunnels) = super::tunnel::installed() { tunnels.on_full_hello(); }
                         let quiesce_negotiated = capabilities.quiesce;
@@ -3737,7 +3673,7 @@ fn relay_session_loop(
                         // keep them fresh through reconciliation (an Intent
                         // create's adoption re-runs those gates).
                         if let Some(reports) = deferred.reports() {
-                            reports.attach(epoch, wire)?;
+                            reports.attach(epoch)?;
                             reports.tick(socket)?;
                         }
                         let mut census_busy = authority.pending_lifecycle_sandboxes();
@@ -3818,9 +3754,7 @@ fn relay_session_loop(
                         );
                         admission_epoch = Some(epoch);
                         socket.send(Message::Text(
-                            super::spell(
-                                wire,
-                                &DaemonControlMessage::HostAdmission {
+                            super::plain_frame(&DaemonControlMessage::HostAdmission {
                                     journal_id: journal.instance_id().to_owned(),
                                     vm_capacity: static_capacity.vm_capacity.clone(),
                                     storage_pools: static_capacity.storage_pools.clone(),
@@ -3831,9 +3765,7 @@ fn relay_session_loop(
                                     terminal: runtime.pty_capability(),
                                     image: relay.images().map(|images| images.admission()),
                                     egress_open: egress_capabilities.open,
-                                },
-                                None,
-                            )?
+                                })?
                             .into(),
                         ))?;
                         expiry_reported = reconcile_after_hello(
@@ -3841,15 +3773,14 @@ fn relay_session_loop(
                             binding,
                             &runtime,
                             socket,
-                            wire,
                             expiry,
                             admission_epoch,
-                            Some(&super::reconcile::Adoption {
+                            &super::reconcile::Adoption {
                                 authority: &authority,
                                 relay,
                                 epoch,
                                 resolutions,
-                            }),
+                            },
                             &mut deferred,
                         )?;
                         if let Some(images) = relay.images() {
@@ -3960,7 +3891,6 @@ fn relay_session_loop(
                         if !fs_process_fields_allowed(&dispatch) {
                             refuse_invalid_dispatch(
                                 socket,
-                                wire,
                                 &authority,
                                 &journal,
                                 &dispatch,
@@ -3975,7 +3905,6 @@ fn relay_session_loop(
                         {
                             refuse_invalid_dispatch(
                                 socket,
-                                wire,
                                 &authority,
                                 &journal,
                                 &dispatch,
@@ -3987,10 +3916,9 @@ fn relay_session_loop(
                         // and any terminal supersession: a refused frame (e.g.
                         // a stop/kill missing its allocation) must not end the
                         // sandbox's live PTYs.
-                        if wire.dispatch_size(&dispatch).is_err() {
+                        if sandbox_protocol::dispatch_vm_size(&dispatch, SANDBOX_RELAY_PROTOCOL_VERSION).is_err() {
                             refuse_invalid_dispatch(
                                 socket,
-                                wire,
                                 &authority,
                                 &journal,
                                 &dispatch,
@@ -4000,7 +3928,6 @@ fn relay_session_loop(
                         }
                         handle_dispatch(
                             socket,
-                            wire,
                             &mut authority,
                             &mut live_admission,
                             (&journal, binding),
@@ -4082,7 +4009,7 @@ fn relay_session_loop(
                         }
                         for frame in channels.handle_control(channel)? {
                             if let super::terminal::Outgoing::Text(message) = frame {
-                                socket.send(Message::Text(super::spell(wire, &message, None)?.into()))?;
+                                socket.send(Message::Text(super::plain_frame(&message)?.into()))?;
                             }
                         }
                     }
@@ -4099,7 +4026,7 @@ fn relay_session_loop(
                         for frame in terminals.handle_control(terminal)? {
                             if let super::terminal::Outgoing::Text(message) = frame {
                                 socket.send(Message::Text(
-                                    super::spell(wire, &message, None)?.into(),
+                                    super::plain_frame(&message)?.into(),
                                 ))?;
                             }
                         }
@@ -4133,7 +4060,7 @@ fn relay_session_loop(
                             {
                                 continue;
                             }
-                            super::reconcile::send_receipt(socket, wire, receipt)?;
+                            super::reconcile::send_receipt(socket, receipt)?;
                             continue;
                         }
                         if let Ok(work) = cancellation {
@@ -4145,7 +4072,7 @@ fn relay_session_loop(
                                     Some(SandboxErrorCode::Cancelled),
                                     Some("upload cancelled before write".into()),
                                 )?;
-                                deliver_receipt(socket, wire, &authority, &put.dispatch, receipt)?;
+                                deliver_receipt(socket, &authority, &put.dispatch, receipt)?;
                                 continue;
                             }
                             #[cfg(target_os = "linux")]
@@ -4257,7 +4184,7 @@ fn relay_session_loop(
                         sandbox_ids,
                         allocations,
                     } => {
-                        if !registered || !wire.valid() || admission_epoch != Some(connection_epoch)
+                        if !registered || admission_epoch != Some(connection_epoch)
                         {
                             bail!("unnegotiated allocation attestation");
                         }
@@ -4268,35 +4195,20 @@ fn relay_session_loop(
                         let runtime = runtime.clone();
                         let tx = observations_tx.clone();
                         let _ = relay.observe(move || {
-                            let entries = sandbox_ids
+                            let entries = allocations
                                 .into_iter()
                                 .zip(settled)
-                                .map(|(sandbox_id, clear)| {
-                                    let storage_clear =
-                                        allocations.as_ref().is_some_and(|probes| {
-                                            probes
-                                                .iter()
-                                                .find(|p| p.sandbox_id == sandbox_id)
-                                                .is_some_and(|p| {
-                                                    exact_probe_absent(
-                                                        runtime.as_ref(),
-                                                        &sandbox_id,
-                                                        &p.allocation,
-                                                    )
-                                                })
-                                        });
+                                .map(|(probe, clear)| {
                                     let settled_never_issued = clear
-                                        && storage_clear
-                                        && matches!(runtime.sandbox_exists(&sandbox_id), Ok(false));
+                                        && exact_probe_absent(
+                                            runtime.as_ref(),
+                                            &probe.sandbox_id,
+                                            &probe.allocation,
+                                        )
+                                        && matches!(runtime.sandbox_exists(&probe.sandbox_id), Ok(false));
                                     sandbox_protocol::AllocationVerdict {
-                                        sandbox_owner_id: allocations
-                                            .as_ref()
-                                            .and_then(|probes| {
-                                                probes.iter().find(|p| p.sandbox_id == sandbox_id)
-                                            })
-                                            .map(|p| p.sandbox_owner_id.clone())
-                                            .unwrap_or_default(),
-                                        sandbox_id,
+                                        sandbox_owner_id: probe.sandbox_owner_id,
+                                        sandbox_id: probe.sandbox_id,
                                         settled_never_issued,
                                     }
                                 })
@@ -4474,7 +4386,7 @@ fn relay_session_loop(
                                 Some(SandboxErrorCode::HostCapacity),
                                 Some("host work queue full".into()),
                             )?;
-                            deliver_receipt(socket, wire, &authority, &dispatch, receipt)?;
+                            deliver_receipt(socket, &authority, &dispatch, receipt)?;
                         }
                     }
                     PutChunk::Failed(dispatch, code, message) => {
@@ -4486,7 +4398,7 @@ fn relay_session_loop(
                             Some(code),
                             Some(message),
                         )?;
-                        deliver_receipt(socket, wire, &authority, &dispatch, receipt)?;
+                        deliver_receipt(socket, &authority, &dispatch, receipt)?;
                     }
                     PutChunk::Accepted | PutChunk::Ignored => {}
                 }
@@ -4515,7 +4427,6 @@ fn relay_session_loop(
 #[allow(clippy::too_many_arguments)]
 fn drain_finished(
     socket: &mut RelaySocket,
-    wire: WireCodes,
     authority: &HostAuthority,
     live_admission: &mut LiveSandboxAdmission,
     relay: &RelaySupervisor,
@@ -4525,8 +4436,8 @@ fn drain_finished(
 ) -> Result<()> {
     // These refusals never acquired local execution authority. Their exact
     // operation/generation/attempt still passes the server's epoch/owner fence.
-    for (kind, item) in relay.poll_refusals() {
-        send_finished(socket, wire, Some(&kind), item)?;
+    for item in relay.poll_refusals() {
+        send_finished(socket, item)?;
     }
     let mut batch: std::collections::VecDeque<FinishedOp> = relay.poll_finished().into();
     // E3B-01 step-end barrier. The stub records a refused name before it
@@ -4588,15 +4499,9 @@ fn drain_finished(
         #[cfg(target_os = "linux")]
         let finished_id =
             (item.state != OperationState::UnknownOutcome).then(|| item.operation_id.clone());
-        if let Err(error) = publish_completion(
-            socket,
-            wire,
-            authority,
-            live_admission,
-            journal,
-            downloads,
-            item,
-        ) {
+        if let Err(error) =
+            publish_completion(socket, authority, live_admission, journal, downloads, item)
+        {
             // A socket failure mid-batch: the failed item's ownership token
             // went with it; every untouched completion goes back to the
             // supervisor with its token, never discarded.
@@ -4625,7 +4530,6 @@ pub(super) struct StepEndHints<'a> {
 /// publication, when it moves into a download window, or on failure.
 fn publish_completion(
     socket: &mut RelaySocket,
-    wire: WireCodes,
     authority: &HostAuthority,
     live_admission: &mut LiveSandboxAdmission,
     journal: &HostJournal,
@@ -4643,7 +4547,7 @@ fn publish_completion(
         })
     {
         if current || authority.take_late(&item.operation_id, item.generation, item.attempt) {
-            super::reconcile::send_receipt(socket, wire, receipt)?;
+            super::reconcile::send_receipt(socket, receipt)?;
             if current {
                 authority.complete(&item.operation_id);
             }
@@ -4697,10 +4601,9 @@ fn publish_completion(
         let receipt = (terminal && item.download.is_none())
             .then(|| journal.lookup(&item.operation_id))
             .flatten();
-        let kind = journal.lookup(&item.operation_id).map(|r| r.kind);
-        send_finished(socket, wire, kind.as_deref(), item)?;
+        send_finished(socket, item)?;
         if let Some(receipt) = receipt {
-            super::reconcile::send_receipt(socket, wire, receipt)?;
+            super::reconcile::send_receipt(socket, receipt)?;
         }
     } else if !item.interim
         && authority.take_late(&item.operation_id, item.generation, item.attempt)
@@ -4713,11 +4616,7 @@ fn publish_completion(
         drop(item);
         // M5 late-receipt rule: carried work revoked before it could
         // publish settles through its exact-bound journal Result.
-        super::reconcile::send_receipt(
-            socket,
-            wire,
-            super::reconcile::reportable_receipt(receipt),
-        )?;
+        super::reconcile::send_receipt(socket, super::reconcile::reportable_receipt(receipt))?;
     }
     complete(authority);
     Ok(())
@@ -4886,7 +4785,6 @@ fn fs_process_fields_allowed(dispatch: &OperationDispatch) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn handle_dispatch(
     socket: &mut RelaySocket,
-    wire: WireCodes,
     authority: &mut HostAuthority,
     live_admission: &mut LiveSandboxAdmission,
     receipt_context: (&HostJournal, &TransportBindingV11),
@@ -4903,10 +4801,9 @@ fn handle_dispatch(
     // is one operation's refusal, never the session's end (E4-01). The relay
     // loop also refuses these before calling here, so terminal supersession
     // never runs for them; this check keeps direct callers equally strict.
-    if wire.dispatch_size(dispatch).is_err() {
+    if sandbox_protocol::dispatch_vm_size(dispatch, SANDBOX_RELAY_PROTOCOL_VERSION).is_err() {
         return refuse_invalid_dispatch(
             socket,
-            wire,
             authority,
             journal,
             dispatch,
@@ -4917,7 +4814,7 @@ fn handle_dispatch(
     if dispatch.kind == "command.run"
         && let Err((_, message)) = sandbox_protocol::validate_command_timeout(dispatch.timeout_ms)
     {
-        return refuse_invalid_dispatch(socket, wire, authority, journal, dispatch, &message);
+        return refuse_invalid_dispatch(socket, authority, journal, dispatch, &message);
     }
     // Receipt history must be known BEFORE validation or any digest/key refusal.
     let prior = journal.lookup(&dispatch.operation_id);
@@ -4925,11 +4822,10 @@ fn handle_dispatch(
         Ok(receipt) => receipt,
         Err(code) => {
             if let Some(existing) = prior {
-                return deliver_unknown(socket, wire, authority, dispatch, existing);
+                return deliver_unknown(socket, authority, dispatch, existing);
             }
             return send_operation_result(
                 socket,
-                wire,
                 &dispatch.kind,
                 &dispatch.operation_id,
                 &dispatch.sandbox_id,
@@ -4946,11 +4842,10 @@ fn handle_dispatch(
     };
     if let Err(_err) = super::journal::validate_receipt(&receipt) {
         if let Some(existing) = prior {
-            return deliver_unknown(socket, wire, authority, dispatch, existing);
+            return deliver_unknown(socket, authority, dispatch, existing);
         }
         return send_operation_result(
             socket,
-            wire,
             &dispatch.kind,
             &dispatch.operation_id,
             &dispatch.sandbox_id,
@@ -4975,11 +4870,10 @@ fn handle_dispatch(
             Ok(name) => name,
             Err(err) => {
                 if let Some(existing) = prior {
-                    return deliver_unknown(socket, wire, authority, dispatch, existing);
+                    return deliver_unknown(socket, authority, dispatch, existing);
                 }
                 send_operation_result(
                     socket,
-                    wire,
                     &dispatch.kind,
                     &dispatch.operation_id,
                     &dispatch.sandbox_id,
@@ -5016,7 +4910,7 @@ fn handle_dispatch(
                 message: "pinned allocation differs from retained root".into(),
             },
         ) {
-            send_finished(socket, wire, Some(&dispatch.kind), finished)?;
+            send_finished(socket, finished)?;
         }
         return Ok(());
     }
@@ -5042,7 +4936,7 @@ fn handle_dispatch(
         Ok(decision) => decision,
         Err(error) => {
             if let Some(existing) = prior {
-                return deliver_unknown(socket, wire, authority, dispatch, existing);
+                return deliver_unknown(socket, authority, dispatch, existing);
             }
             tracing::warn!(
                 operation_id = %dispatch.operation_id,
@@ -5062,13 +4956,12 @@ fn handle_dispatch(
                     false,
                     error,
                 ) {
-                    send_finished(socket, wire, Some(&dispatch.kind), finished)?;
+                    send_finished(socket, finished)?;
                 }
                 return Ok(());
             }
             return send_operation_result(
                 socket,
-                wire,
                 &dispatch.kind,
                 &dispatch.operation_id,
                 &dispatch.sandbox_id,
@@ -5083,7 +4976,7 @@ fn handle_dispatch(
         Decision::Capacity | Decision::SandboxReceipts | Decision::Conflict
     ) {
         if let Some(existing) = prior {
-            return deliver_unknown(socket, wire, authority, dispatch, existing);
+            return deliver_unknown(socket, authority, dispatch, existing);
         }
         let code = if matches!(decision, Decision::Conflict) {
             SandboxErrorCode::IdempotencyConflict
@@ -5108,13 +5001,12 @@ fn handle_dispatch(
                 false,
                 error,
             ) {
-                send_finished(socket, wire, Some(&dispatch.kind), finished)?;
+                send_finished(socket, finished)?;
             }
             return Ok(());
         }
         return send_operation_result(
             socket,
-            wire,
             &dispatch.kind,
             &dispatch.operation_id,
             &dispatch.sandbox_id,
@@ -5128,7 +5020,7 @@ fn handle_dispatch(
         && let Decision::Replay(existing) = &decision
         && existing.attempt != dispatch.attempt
     {
-        return super::reconcile::send_receipt(socket, wire, existing.clone());
+        return super::reconcile::send_receipt(socket, existing.clone());
     }
     if dispatch.kind == "command.run"
         && (relay.output_open(
@@ -5154,7 +5046,7 @@ fn handle_dispatch(
             if let Decision::Replay(existing) = decision
                 && authority.pending(&dispatch.operation_id).is_none()
             {
-                deliver_receipt(socket, wire, authority, dispatch, existing)?;
+                deliver_receipt(socket, authority, dispatch, existing)?;
             }
             return Ok(());
         }
@@ -5177,7 +5069,7 @@ fn handle_dispatch(
                             message: err.message,
                         },
                     ) {
-                        send_finished(socket, wire, Some(&dispatch.kind), finished)?;
+                        send_finished(socket, finished)?;
                     }
                     return Ok(());
                 }
@@ -5188,11 +5080,10 @@ fn handle_dispatch(
                     Some(err.code),
                     Some(err.message.clone()),
                 )?;
-                return deliver_receipt(socket, wire, authority, dispatch, stored);
+                return deliver_receipt(socket, authority, dispatch, stored);
             }
             send_operation_result(
                 socket,
-                wire,
                 &dispatch.kind,
                 &dispatch.operation_id,
                 &dispatch.sandbox_id,
@@ -5224,11 +5115,11 @@ fn handle_dispatch(
     match decision {
         Decision::Fresh => {}
         Decision::Replay(existing) => {
-            deliver_receipt(socket, wire, authority, dispatch, existing)?;
+            deliver_receipt(socket, authority, dispatch, existing)?;
             return Ok(());
         }
         Decision::Unknown(existing) => {
-            deliver_unknown(socket, wire, authority, dispatch, existing)?;
+            deliver_unknown(socket, authority, dispatch, existing)?;
             return Ok(());
         }
         Decision::Capacity | Decision::SandboxReceipts => {
@@ -5276,7 +5167,7 @@ fn handle_dispatch(
             Some(code),
             Some(message.into()),
         )?;
-        return deliver_receipt(socket, wire, authority, dispatch, receipt);
+        return deliver_receipt(socket, authority, dispatch, receipt);
     }
     // Live finding B-2: the acceptance frame is sent only after the work has
     // an owner (a queued job, or the upload staging map). A send failure in
@@ -5305,7 +5196,7 @@ fn handle_dispatch(
                 Some(SandboxErrorCode::ProtocolError),
                 Some("file.put requires path".into()),
             )?;
-            return deliver_receipt(socket, wire, authority, dispatch, receipt);
+            return deliver_receipt(socket, authority, dispatch, receipt);
         };
         if pending_puts.len() >= 4 {
             let receipt = journal.record_result(
@@ -5315,7 +5206,7 @@ fn handle_dispatch(
                 Some(SandboxErrorCode::HostCapacity),
                 Some("host upload capacity reached".into()),
             )?;
-            return deliver_receipt(socket, wire, authority, dispatch, receipt);
+            return deliver_receipt(socket, authority, dispatch, receipt);
         }
         let reservation = match relay.reserve_upload(&dispatch.sandbox_id) {
             Ok(reservation) => reservation,
@@ -5327,7 +5218,7 @@ fn handle_dispatch(
                     Some(SandboxErrorCode::HostCapacity),
                     Some("host work queue full".into()),
                 )?;
-                return deliver_receipt(socket, wire, authority, dispatch, receipt);
+                return deliver_receipt(socket, authority, dispatch, receipt);
             }
         };
         let staged = match (dispatch.file_size, dispatch.file_sha256.as_deref()) {
@@ -5351,7 +5242,7 @@ fn handle_dispatch(
                     Some(code),
                     Some(message),
                 )?;
-                return deliver_receipt(socket, wire, authority, dispatch, receipt);
+                return deliver_receipt(socket, authority, dispatch, receipt);
             }
         };
         pending_puts.insert(
@@ -5404,7 +5295,7 @@ fn handle_dispatch(
             Some(code),
             Some(message),
         )?;
-        deliver_receipt(socket, wire, authority, dispatch, receipt)?;
+        deliver_receipt(socket, authority, dispatch, receipt)?;
         return Ok(());
     }
     // The queued job owns the attempt now; a failed send just ends the
@@ -5414,23 +5305,20 @@ fn handle_dispatch(
 
 fn deliver_receipt(
     socket: &mut RelaySocket,
-    wire: WireCodes,
     authority: &HostAuthority,
     dispatch: &OperationDispatch,
     existing: HostReceipt,
 ) -> Result<()> {
     if existing.kind == "file.get" && existing.state == OperationState::Succeeded {
-        return deliver_unknown(socket, wire, authority, dispatch, existing);
+        return deliver_unknown(socket, authority, dispatch, existing);
     }
     authority.complete(&dispatch.operation_id);
     if super::reconcile::output_total(&existing).is_some() {
-        return super::reconcile::send_receipt(socket, wire, existing);
+        return super::reconcile::send_receipt(socket, existing);
     }
     let err = existing.to_dispatch_error();
     send_finished(
         socket,
-        wire,
-        Some(&existing.kind),
         FinishedOp {
             operation_id: dispatch.operation_id.clone(),
             sandbox_id: dispatch.sandbox_id.clone(),
@@ -5456,7 +5344,6 @@ fn deliver_receipt(
 /// can redeliver it, and the relay session stays up (E4-01).
 fn refuse_invalid_dispatch(
     socket: &mut RelaySocket,
-    wire: WireCodes,
     authority: &HostAuthority,
     journal: &HostJournal,
     dispatch: &OperationDispatch,
@@ -5469,11 +5356,10 @@ fn refuse_invalid_dispatch(
         return Ok(());
     }
     if let Some(existing) = journal.lookup(&dispatch.operation_id) {
-        return deliver_unknown(socket, wire, authority, dispatch, existing);
+        return deliver_unknown(socket, authority, dispatch, existing);
     }
     send_operation_result(
         socket,
-        wire,
         &dispatch.kind,
         &dispatch.operation_id,
         &dispatch.sandbox_id,
@@ -5499,7 +5385,6 @@ fn digest_refusal_message(code: SandboxErrorCode) -> &'static str {
 
 fn deliver_unknown(
     socket: &mut RelaySocket,
-    wire: WireCodes,
     authority: &HostAuthority,
     dispatch: &OperationDispatch,
     existing: HostReceipt,
@@ -5508,8 +5393,6 @@ fn deliver_unknown(
     authority.complete(&dispatch.operation_id);
     send_finished(
         socket,
-        wire,
-        Some(&dispatch.kind),
         FinishedOp {
             operation_id: dispatch.operation_id.clone(),
             sandbox_id: dispatch.sandbox_id.clone(),
@@ -6497,12 +6380,7 @@ fn set_ws_timeouts(socket: &mut RelaySocket, read: Duration, write: Duration) ->
 }
 
 /// Preserve precise catalog codes in the strict 1.0 result envelope.
-fn send_finished(
-    socket: &mut RelaySocket,
-    wire: WireCodes,
-    kind: Option<&str>,
-    finished: FinishedOp,
-) -> Result<()> {
+fn send_finished(socket: &mut RelaySocket, finished: FinishedOp) -> Result<()> {
     let error = finished.error.map(|err| {
         let mut error = err.to_protocol_error();
         error.operation_id = Some(finished.operation_id.clone());
@@ -6519,14 +6397,13 @@ fn send_finished(
         error,
         result: finished.payload,
     };
-    socket.send(Message::Text(super::spell(wire, &frame, kind)?.into()))?;
+    socket.send(Message::Text(super::plain_frame(&frame)?.into()))?;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn send_operation_result(
     socket: &mut RelaySocket,
-    wire: WireCodes,
     kind: &str,
     operation_id: &str,
     sandbox_id: &str,
@@ -6567,7 +6444,7 @@ fn send_operation_result(
             owner: None,
         },
     };
-    send_finished(socket, wire, Some(kind), finished)
+    send_finished(socket, finished)
 }
 
 #[cfg(test)]
@@ -8232,15 +8109,14 @@ mod tests {
     }
 
     /// The tolerant hello advertises every capability (here `bootIdentity`).
-    /// The plain token selects the restricted hello.
     #[cfg(unix)]
     #[test]
-    fn the_hello_follows_the_subprotocol_the_server_selected() {
+    fn the_hello_advertises_full_capabilities_on_both_offered_tokens() {
         use std::net::TcpListener;
         let _staging = crate::sandbox_relay::test_support::staging_quota();
-        for (select, tolerant) in [
-            (SANDBOX_RELAY_HELLO2_SUBPROTOCOL, true),
-            (SANDBOX_RELAY_SUBPROTOCOL, false),
+        for select in [
+            sandbox_protocol::SANDBOX_RELAY_HELLO2_SUBPROTOCOL,
+            SANDBOX_RELAY_SUBPROTOCOL,
         ] {
             let shutdown = ShutdownSignal::default();
             let daemon_shutdown = shutdown.clone();
@@ -8248,7 +8124,7 @@ mod tests {
             let address = listener.local_addr().expect("address");
             let client = thread::spawn(move || {
                 let state_dir = std::env::temp_dir().join(format!(
-                    "wssp-hello-dialect-{}-{}",
+                    "wssp-hello-offer-{}-{}",
                     std::process::id(),
                     address.port()
                 ));
@@ -8291,30 +8167,11 @@ mod tests {
             let capabilities = hello["daemon"]["capabilities"]
                 .as_object()
                 .expect("capabilities");
-            // The Fake runtime boots guests, so a tolerant server hears it.
             assert_eq!(
                 capabilities.get("bootIdentity"),
-                tolerant.then_some(&json!(1)),
+                Some(&json!(1)),
                 "{select}"
             );
-            if !tolerant {
-                for key in capabilities.keys() {
-                    assert!(
-                        sandbox_protocol::STRICT_SERVER_CAPABILITY_KEYS.contains(&key.as_str()),
-                        "{key} is not a 1.5.0 capability"
-                    );
-                }
-                for (key, nested) in sandbox_protocol::STRICT_SERVER_NESTED_CAPABILITY_KEYS {
-                    for inner in capabilities
-                        .get(*key)
-                        .and_then(|v| v.as_object())
-                        .map(|o| o.keys().cloned().collect::<Vec<_>>())
-                        .unwrap_or_default()
-                    {
-                        assert!(nested.contains(&inner.as_str()), "{key}.{inner}");
-                    }
-                }
-            }
             crate::sandbox_relay::test_support::send_sized_hello(
                 &mut wire,
                 &TransportBindingV11 {
@@ -10212,7 +10069,6 @@ mod tests {
         assert!(
             handle_dispatch(
                 &mut socket,
-                sandbox_protocol::WireCodes::CURRENT,
                 &mut authority,
                 &mut crate::sandbox_relay::test_support::admission(
                     64,
@@ -11572,7 +11428,6 @@ mod tests {
         );
         drain_finished(
             &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
             &authority,
             &mut live_admission,
             &relay,
@@ -11674,7 +11529,6 @@ mod tests {
                 let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
                 handle_dispatch(
                     &mut socket,
-                    WireCodes::negotiated(version),
                     &mut authority,
                     &mut admission,
                     (&journal, &binding),
@@ -11855,7 +11709,6 @@ exit 1
                     }
                     handle_dispatch(
                         &mut socket,
-                        WireCodes::negotiated("1.0"),
                         &mut authority,
                         &mut admission,
                         (&journal, &binding),
@@ -11876,7 +11729,6 @@ exit 1
                     relay.finished_sender().send(finished).unwrap();
                     drain_finished(
                         &mut socket,
-                        WireCodes::negotiated("1.0"),
                         &authority,
                         &mut admission,
                         &relay,
@@ -11983,7 +11835,6 @@ exit 1
             }
             let result = handle_dispatch(
                 &mut socket,
-                WireCodes::negotiated(version),
                 &mut authority,
                 &mut crate::sandbox_relay::test_support::admission(
                     4,
@@ -12073,7 +11924,6 @@ exit 1
         let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
         handle_dispatch(
             &mut socket,
-            sandbox_protocol::WireCodes::CURRENT,
             &mut authority,
             &mut crate::sandbox_relay::test_support::admission(
                 64,
@@ -12216,7 +12066,6 @@ exit 1
             let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
             handle_dispatch(
                 &mut socket,
-                sandbox_protocol::WireCodes::CURRENT,
                 &mut authority,
                 &mut live,
                 (&journal, &binding),
@@ -12250,7 +12099,6 @@ exit 1
                 assert_eq!(finished.state, OperationState::Succeeded);
                 super::super::reconcile::send_receipt(
                     &mut socket,
-                    sandbox_protocol::WireCodes::CURRENT,
                     journal
                         .lookup(&finished.operation_id)
                         .expect("command receipt"),
@@ -12365,9 +12213,6 @@ exit 1
                 let d = crate::sandbox_relay::test_support::pinned_dispatch(&d);
                 handle_dispatch(
                     &mut socket,
-                    sandbox_protocol::WireCodes::negotiated(
-                        sandbox_protocol::SANDBOX_RELAY_PROTOCOL_VERSION,
-                    ),
                     &mut authority,
                     &mut slots,
                     (&journal, &binding),
@@ -12385,15 +12230,7 @@ exit 1
                     assert!(Instant::now() < until);
                     thread::sleep(Duration::from_millis(2));
                 };
-                send_finished(
-                    &mut socket,
-                    sandbox_protocol::WireCodes::negotiated(
-                        sandbox_protocol::SANDBOX_RELAY_PROTOCOL_VERSION,
-                    ),
-                    Some("sandbox.create"),
-                    finished,
-                )
-                .unwrap();
+                send_finished(&mut socket, finished).unwrap();
                 let result: serde_json::Value =
                     serde_json::from_str(wire.read().unwrap().to_text().unwrap()).unwrap();
                 assert_eq!(result["error"]["code"], "host_capacity");
@@ -12458,9 +12295,6 @@ exit 1
         let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
         handle_dispatch(
             &mut socket,
-            sandbox_protocol::WireCodes::negotiated(
-                sandbox_protocol::SANDBOX_RELAY_PROTOCOL_VERSION,
-            ),
             &mut authority,
             &mut live_admission,
             (&journal, &binding),
@@ -12617,7 +12451,6 @@ exit 1
                         let d = crate::sandbox_relay::test_support::pinned_dispatch(&d);
                         handle_dispatch(
                             &mut socket,
-                            WireCodes::negotiated("1.0"),
                             &mut authority,
                             &mut crate::sandbox_relay::test_support::admission(
                                 4,
@@ -12634,14 +12467,8 @@ exit 1
                         loop {
                             let completed = relay.poll_refusals();
                             if !completed.is_empty() {
-                                for (kind, finished) in completed {
-                                    send_finished(
-                                        &mut socket,
-                                        WireCodes::negotiated("1.0"),
-                                        Some(&kind),
-                                        finished,
-                                    )
-                                    .unwrap();
+                                for finished in completed {
+                                    send_finished(&mut socket, finished).unwrap();
                                 }
                                 break;
                             }
@@ -12786,7 +12613,6 @@ exit 1
                 let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
                 handle_dispatch(
                     &mut socket,
-                    WireCodes::negotiated("1.0"),
                     &mut authority,
                     &mut crate::sandbox_relay::test_support::admission(
                         4,
@@ -12870,9 +12696,6 @@ exit 1
             let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
             handle_dispatch(
                 &mut socket,
-                sandbox_protocol::WireCodes::negotiated(
-                    sandbox_protocol::SANDBOX_RELAY_PROTOCOL_VERSION,
-                ),
                 &mut authority,
                 &mut live_admission,
                 (&journal, &binding),
@@ -12910,9 +12733,6 @@ exit 1
         let full = crate::sandbox_relay::test_support::pinned_dispatch(&full);
         handle_dispatch(
             &mut socket,
-            sandbox_protocol::WireCodes::negotiated(
-                sandbox_protocol::SANDBOX_RELAY_PROTOCOL_VERSION,
-            ),
             &mut authority,
             &mut live_admission,
             (&journal, &binding),
@@ -12926,14 +12746,8 @@ exit 1
         loop {
             let refusals = relay.poll_refusals();
             if !refusals.is_empty() {
-                for (kind, finished) in refusals {
-                    send_finished(
-                        &mut socket,
-                        WireCodes::negotiated("1.0"),
-                        Some(&kind),
-                        finished,
-                    )
-                    .unwrap();
+                for finished in refusals {
+                    send_finished(&mut socket, finished).unwrap();
                 }
                 break;
             }
@@ -12973,9 +12787,6 @@ exit 1
         let stop = crate::sandbox_relay::test_support::pinned_dispatch(&stop);
         handle_dispatch(
             &mut socket,
-            sandbox_protocol::WireCodes::negotiated(
-                sandbox_protocol::SANDBOX_RELAY_PROTOCOL_VERSION,
-            ),
             &mut authority,
             &mut live_admission,
             (&journal, &binding),

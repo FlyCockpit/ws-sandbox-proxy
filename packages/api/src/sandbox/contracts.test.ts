@@ -1,15 +1,5 @@
 import { readFileSync } from "node:fs";
-import { afterEach, describe, expect, it, vi } from "vitest";
-
-const zeroPolicy = vi.hoisted(() => ({ enabled: false }));
-vi.mock("../../../sandbox-contracts/src/command-timeout-policy", () => ({
-  get commandTimeoutZeroEnabled() {
-    return zeroPolicy.enabled;
-  },
-}));
-afterEach(() => {
-  zeroPolicy.enabled = false;
-});
+import { describe, expect, it, vi } from "vitest";
 
 vi.mock("@wssp/env/server", () => ({
   env: {
@@ -61,8 +51,8 @@ describe("runCommandInput timeoutMs", () => {
     ).toBe(SANDBOX_COMMAND_TIMEOUT_MAX_MS);
   });
 
-  it("rejects zero and values above the safe integer limit", () => {
-    expect(runCommandInput.safeParse({ ...base, timeoutMs: 0 }).success).toBe(false);
+  it("accepts zero and rejects values above the safe integer limit", () => {
+    expect(runCommandInput.safeParse({ ...base, timeoutMs: 0 }).success).toBe(true);
     expect(
       runCommandInput.safeParse({ ...base, timeoutMs: SANDBOX_COMMAND_TIMEOUT_MAX_MS + 1 }).success,
     ).toBe(false);
@@ -327,48 +317,42 @@ describe("file-operation guest paths (G4R1-1, G4R1-2)", () => {
   });
 });
 
-describe("D-20 command duration landing switch", () => {
-  it.each([false, true])(
-    "shares public, oRPC and private-default validation (enabled=%s)",
-    async (enabled) => {
-      zeroPolicy.enabled = enabled;
-      const { commandBodySchema, FS_PROCESS_LIMITS } = await import("@wssp/sandbox-contracts");
-      const { validateCommandEnvironmentUnion } = await import("./execution-config");
-      expect(FS_PROCESS_LIMITS.commandTimeoutZero).toBe(enabled);
-      for (const value of [
-        undefined,
-        0,
-        1,
-        120000,
-        1800000,
-        -1,
-        0.5,
-        NaN,
-        Infinity,
-        Number.MAX_SAFE_INTEGER,
-        Number.MAX_SAFE_INTEGER + 1,
-        null,
-        "0",
-      ]) {
-        const valid =
-          value === undefined ||
-          (typeof value === "number" &&
-            Number.isInteger(value) &&
-            value >= (enabled ? 0 : 1) &&
-            value <= Number.MAX_SAFE_INTEGER);
-        expect(commandBodySchema.safeParse({ argv: ["true"], timeoutMs: value }).success).toBe(
-          valid,
-        );
-        expect(runCommandInput.safeParse({ ...base, timeoutMs: value }).success).toBe(valid);
-        const validate = () =>
-          validateCommandEnvironmentUnion({ argv: ["true"], timeoutMs: value }, [
-            ["DEFAULT", "present"],
-          ]);
-        if (valid) expect(validate()).toEqual([["DEFAULT", "present"]]);
-        else expect(validate).toThrow();
-      }
-    },
-  );
+describe("Command duration", () => {
+  it("shares public, oRPC and private-default validation", async () => {
+    const { commandBodySchema, FS_PROCESS_LIMITS } = await import("@wssp/sandbox-contracts");
+    const { validateCommandEnvironmentUnion } = await import("./execution-config");
+    expect(FS_PROCESS_LIMITS.commandTimeoutZero).toBe(true);
+    for (const value of [
+      undefined,
+      0,
+      1,
+      120000,
+      1800000,
+      -1,
+      0.5,
+      NaN,
+      Infinity,
+      Number.MAX_SAFE_INTEGER,
+      Number.MAX_SAFE_INTEGER + 1,
+      null,
+      "0",
+    ]) {
+      const valid =
+        value === undefined ||
+        (typeof value === "number" &&
+          Number.isInteger(value) &&
+          value >= 0 &&
+          value <= Number.MAX_SAFE_INTEGER);
+      expect(commandBodySchema.safeParse({ argv: ["true"], timeoutMs: value }).success).toBe(valid);
+      expect(runCommandInput.safeParse({ ...base, timeoutMs: value }).success).toBe(valid);
+      const validate = () =>
+        validateCommandEnvironmentUnion({ argv: ["true"], timeoutMs: value }, [
+          ["DEFAULT", "present"],
+        ]);
+      if (valid) expect(validate()).toEqual([["DEFAULT", "present"]]);
+      else expect(validate).toThrow();
+    }
+  });
   it("preserves zero and legacy omission in dispatch builders and sizing", async () => {
     const {
       commandRunDispatchBuildInputFromOutboxPayload: fromPayload,

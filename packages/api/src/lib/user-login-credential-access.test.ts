@@ -88,7 +88,7 @@ it.each([undefined, false, true])(
     // Undefined is an approved grant stored before this field existed.
     approved(templates === undefined ? grant : { ...grant, templates });
     const minted = await exchange({ deviceCode: "secret-code" });
-    const scopes = [...userLoginScopes("write", templates ?? false)];
+    const scopes = [...userLoginScopes("write", { templates })];
     expect(minted.scopes).toEqual(scopes);
     expect(insertSdkKey).toHaveBeenCalledWith(
       prisma,
@@ -109,7 +109,7 @@ it.each([undefined, false, true])(
 it("read grants never mint template mutation scopes", async () => {
   approved({ ...grant, access: "read", templates: false });
   expect((await exchange({ deviceCode: "secret-code" })).scopes).toEqual([
-    ...userLoginScopes("read", false),
+    ...userLoginScopes("read"),
   ]);
 });
 
@@ -129,7 +129,7 @@ it.each([undefined, false])(
       "user-login access:write templates",
     );
     const minted = await exchange({ deviceCode: "secret-code" });
-    expect(minted.scopes).toEqual([...userLoginScopes("write", false)]);
+    expect(minted.scopes).toEqual([...userLoginScopes("write")]);
     expect(minted.scopes).not.toContain("templates:write");
     expect(minted.scopes).not.toContain("templates:build");
   },
@@ -209,7 +209,7 @@ it("a CLI request for templates-retire and credentials never mints them when the
     "user-login access:write templates-retire credentials:read,write credentials-use-all",
   );
   const minted = await exchange({ deviceCode: "secret-code" });
-  expect(minted.scopes).toEqual([...userLoginScopes("write", false)]);
+  expect(minted.scopes).toEqual([...userLoginScopes("write")]);
   for (const scope of [
     "templates:retire",
     "credentials:read",

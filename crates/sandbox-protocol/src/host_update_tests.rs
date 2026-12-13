@@ -147,8 +147,8 @@ fn optional_update_fields_accept_null_and_unknown() {
     assert!(crate::parse_daemon_control(&hello.to_string()).is_ok());
     hello["update"] = f["helloUpdate"][0].clone();
     let parsed = crate::parse_daemon_control(&hello.to_string()).unwrap();
-    let encoded = crate::WireCodes::CURRENT.encode(&parsed, None).unwrap();
-    let encoded: serde_json::Value = serde_json::from_str(&encoded.text).unwrap();
+    let encoded = crate::encode_daemon_control(&parsed).unwrap();
+    let encoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
     assert_eq!(encoded["update"], hello["update"]);
     hello["update"]["unrecognized"] = true.into();
     assert!(crate::parse_daemon_control(&hello.to_string()).is_ok());

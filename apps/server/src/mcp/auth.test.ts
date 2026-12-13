@@ -249,33 +249,31 @@ it("enforces legacy 2025-06-18 auth, grant scopes, revocation, batch rejection, 
     expect(unauthBatch.status).toBe(401);
     expect(unauthBatch.headers.get("www-authenticate")).toContain("oauth-protected-resource/mcp");
 
-    // Authenticated JSON-RPC batch -> 400 -32600.
-    const authBatch = await realAuth(
-      legacyReq(
-        [{ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }],
-        "Bearer wssp_agent_token",
-      ),
+    // The endpoint calls auth with a consumed body and its bounded bytes.
+    const batch = legacyReq(
+      [{ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }],
+      "Bearer wssp_agent_token",
     );
+    const authBatch = await realAuth(batch, new Uint8Array(await batch.arrayBuffer()));
     expect(authBatch.status).toBe(400);
     expect(await authBatch.json()).toMatchObject({ error: { code: -32600 } });
 
     // Valid agent token: initialize -> initialized -> tools/list -> tools/call.
-    const init = await realAuth(
-      legacyReq(
-        {
-          jsonrpc: "2.0",
-          id: 1,
-          method: "initialize",
-          params: {
-            protocolVersion: "2025-06-18",
-            capabilities: {},
-            clientInfo: { name: "codex-mcp-client", version: "0.172.0" },
-          },
+    const initRequest = legacyReq(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "codex-mcp-client", version: "0.172.0" },
         },
-        "Bearer wssp_agent_token",
-        {},
-      ),
+      },
+      "Bearer wssp_agent_token",
+      {},
     );
+    const init = await realAuth(initRequest, new Uint8Array(await initRequest.arrayBuffer()));
     expect(init.status).toBe(200);
     expect(init.headers.get("cache-control")).toBe("private, no-store, no-cache, no-transform");
     expect(init.headers.get("mcp-session-id")).toBeNull();

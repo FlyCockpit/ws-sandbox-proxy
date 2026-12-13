@@ -334,7 +334,20 @@ pub(crate) fn allocation() -> sandbox_protocol::capacity_v11::PinnedAllocationV1
     }
 }
 
-/// A fixture journal carries the same frozen pool lineage as a strict hello.
+fn fixture_storage_pool() -> sandbox_protocol::capacity_v11::StoragePoolV11 {
+    let sandbox_protocol::DaemonControlMessage::Hello {
+        mut storage_pools, ..
+    } = sandbox_protocol::parse_daemon_control(include_str!(
+        "../../../../crates/sandbox-protocol/fixtures/control_hello_daemon.json"
+    ))
+    .expect("fixture hello")
+    else {
+        panic!("expected fixture hello");
+    };
+    storage_pools.remove(0)
+}
+
+/// A fixture journal carries the same frozen pool lineage as the hello fixture.
 pub(crate) fn open_journal(
     path: impl AsRef<std::path::Path>,
     binding: &super::journal::TransportBindingV11,
@@ -344,10 +357,7 @@ pub(crate) fn open_journal(
     // per-sandbox cap (DG-10) has its own test, which lowers this again.
     journal.set_max_concurrent_commands(8192);
     if journal.pool_lineages().is_empty() {
-        let hello: sandbox_protocol::capacity_v11::HostHelloV11 = serde_json::from_str(
-            include_str!("../../../../crates/sandbox-protocol/fixtures/control_hello_daemon.json"),
-        )?;
-        let mut pool = hello.storage_pools[0].clone();
+        let mut pool = fixture_storage_pool();
         pool.name = "default".into();
         pool.marker = "a".repeat(32);
         journal.freeze_pool(&mut pool, 8192, true)?;
@@ -384,11 +394,7 @@ pub(crate) fn admission(
     capacity: sandbox_protocol::VmCapacity,
 ) -> super::live_admission::LiveSandboxAdmission {
     let mut admission = super::live_admission::LiveSandboxAdmission::new(vcpu, capacity);
-    let hello: sandbox_protocol::capacity_v11::HostHelloV11 = serde_json::from_str(include_str!(
-        "../../../../crates/sandbox-protocol/fixtures/control_hello_daemon.json"
-    ))
-    .unwrap();
-    let mut pool = hello.storage_pools[0].clone();
+    let mut pool = fixture_storage_pool();
     pool.marker = "a".repeat(32);
     pool.capacity_gi_b = 8192;
     admission.set_pools(vec![pool]);

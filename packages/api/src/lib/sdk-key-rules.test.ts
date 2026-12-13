@@ -143,9 +143,9 @@ it("setup:write is MCP-only: never on a kind API key (SDK key or CLI login)", as
   expect([...API_KEY_SCOPES, ...MCP_ONLY_SCOPES].sort()).toEqual([...SERVICE_SCOPES].sort());
   // All CLI-login variants, including opted-in options, exclude MCP-only scopes.
   for (const scopes of [
-    userLoginScopes("read", false),
-    userLoginScopes("write", false),
-    userLoginScopes("write", true),
+    userLoginScopes("read"),
+    userLoginScopes("write"),
+    userLoginScopes("write", { templates: true }),
     userLoginScopes("write", {
       templates: true,
       templatesRetire: true,

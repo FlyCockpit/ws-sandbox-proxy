@@ -3,7 +3,7 @@
 //! `apps/server/src/sandbox-relay/protocol-output-chunk.test.ts`.
 
 use sandbox_protocol::{
-    SANDBOX_OUTPUT_CHUNK_OFFER_BYTES, ServerControlMessage, capacity_v11::DaemonCapabilitiesV11,
+    DaemonCapabilities, SANDBOX_OUTPUT_CHUNK_OFFER_BYTES, ServerControlMessage,
     negotiated_output_chunk_bytes, parse_server_control,
 };
 
@@ -31,7 +31,7 @@ fn the_daemon_offers_the_shared_ceiling() {
         fixture["daemonOffer"].as_u64(),
         Some(SANDBOX_OUTPUT_CHUNK_OFFER_BYTES as u64)
     );
-    let parsed: DaemonCapabilitiesV11 = serde_json::from_value(hello_caps()).unwrap();
+    let parsed: DaemonCapabilities = serde_json::from_value(hello_caps()).unwrap();
     assert_eq!(
         parsed.max_output_chunk_bytes,
         Some(SANDBOX_OUTPUT_CHUNK_OFFER_BYTES as u32)
@@ -39,7 +39,7 @@ fn the_daemon_offers_the_shared_ceiling() {
     for value in fixture["validOffers"].as_array().unwrap() {
         let mut caps = hello_caps();
         caps["maxOutputChunkBytes"] = value.clone();
-        let parsed: DaemonCapabilitiesV11 =
+        let parsed: DaemonCapabilities =
             serde_json::from_value(caps).unwrap_or_else(|e| panic!("{value}: {e}"));
         assert_eq!(parsed.max_output_chunk_bytes.map(u64::from), value.as_u64());
         assert_eq!(
@@ -51,7 +51,8 @@ fn the_daemon_offers_the_shared_ceiling() {
         let mut caps = hello_caps();
         caps["maxOutputChunkBytes"] = value.clone();
         assert!(
-            serde_json::from_value::<DaemonCapabilitiesV11>(caps).is_err(),
+            !serde_json::from_value::<DaemonCapabilities>(caps)
+                .is_ok_and(|caps| caps.validate().is_ok()),
             "{value}"
         );
     }

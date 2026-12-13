@@ -1194,7 +1194,6 @@ fn receipt_replay_precedes_capacity_after_its_slot_is_reused() {
         );
         handle_dispatch(
             &mut socket,
-            WireCodes::negotiated(sandbox_protocol::SANDBOX_RELAY_PROTOCOL_VERSION),
             &mut authority,
             &mut slots,
             (&journal, &binding),

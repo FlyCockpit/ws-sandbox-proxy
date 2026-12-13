@@ -114,12 +114,7 @@ fn receipt_extensions_and_other_error_codes_survive_rewrite_and_replay() {
 
     // The replayed receipt carries the journaled code byte-identically.
     let (mut socket, mut wire) = sockets();
-    crate::sandbox_relay::reconcile::send_receipt(
-        &mut socket,
-        sandbox_protocol::WireCodes::CURRENT,
-        stored,
-    )
-    .unwrap();
+    crate::sandbox_relay::reconcile::send_receipt(&mut socket, stored).unwrap();
     let frame = wire.read().unwrap();
     let text = frame.to_text().unwrap();
     assert!(text.contains(r#""code":"future_code""#), "{text}");

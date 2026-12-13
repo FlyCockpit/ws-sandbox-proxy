@@ -748,12 +748,11 @@ cells.
 
 ## Command duration
 
-Test modules explicitly mock the internal `commandTimeoutZeroEnabled` constant
-for both states; no environment toggle exists. Clients check
+Clients check
 `limits.commandTimeoutZero` before requesting zero (no separate command timer).
 `contracts.test.ts` covers public/oRPC/private-default validation and the tagged
 resolver. SDK `fs-process.test.ts` covers every command form, bound helpers,
-finite wait detach and pre-IO off-state refusal. Relay `process-send.pg.test.ts`
+finite wait detach and invalid wait-budget refusal. Relay `process-send.pg.test.ts`
 uses production config/key ACK admission and actual serialized socket frames,
 canonical replay and command redispatch fences on disposable PostgreSQL.
 
@@ -863,10 +862,9 @@ revision defaults. The [wire cases](../crates/sandbox-protocol/fixtures/vm_size_
 cover required size pairs/capacity and reject missing or unsupported versions.
 The sole relay contract is 1.0 with its complete required capabilities. Unsized
 fresh launches, malformed frames and unknown future versions fail closed.
-The source guard in `packages/sandbox-contracts/src/relay-version.test.ts`
-checks production consumers, including final sends and Rust WireCodes; encoders
-require explicit session identity. Fixtures for unsupported versions prove
-refusal, never a supported downgrade.
+The shared version test accepts only 1.0. The daemon encoder validates frames
+against that contract, and the server encoder checks the negotiated version
+before sending workload frames. The wire fixtures cover unsupported versions.
 
 SDK regressions use `sandboxes.create` to exercise the mutation retry owner for
 all three size refusals, asserting one fetch and the catalog kind. A separate

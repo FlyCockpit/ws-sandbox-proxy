@@ -1,7 +1,6 @@
 import { z } from "zod";
 import resultLimits from "../../config/src/sandbox-result-limits.json";
 import { CAPACITY_WAIT_MAX_MS } from "./capacity-wait";
-import { commandTimeoutZeroEnabled } from "./command-timeout-policy";
 import { EGRESS_MODES, normalizedEgressPolicySchema } from "./egress";
 import { assertUniqueMetadataKeys } from "./env-json";
 import {
@@ -1145,9 +1144,7 @@ export const FS_PROCESS_LIMITS = {
   observationTimeoutMs: resultLimits.observationTimeoutMs,
   commandTimeoutDefaultMs: 120000,
   commandTimeoutPositiveMaxMs: Number.MAX_SAFE_INTEGER,
-  get commandTimeoutZero(): boolean {
-    return commandTimeoutZeroEnabled;
-  },
+  commandTimeoutZero: true,
 } as const;
 export const fsProcessLimitsSchema = z
   .object({

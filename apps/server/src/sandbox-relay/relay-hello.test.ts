@@ -99,8 +99,8 @@ it("drops unknown capability keys and keeps every other part of the hello strict
     expect(classifyRelayHello(bad, "1.0")).toEqual({ kind: "refuse", reason: "unsupported" });
 });
 
-it("accepts the current daemon's maximal hellos in both dialects", () => {
-  for (const sent of [...variants.hello2, ...variants.strict]) {
+it("accepts the current daemon's maximal hellos", () => {
+  for (const sent of variants.hello2) {
     const frame = { ...sent, daemon: { ...sent.daemon, version: SERVER_VERSION } };
     const verdict = classifyRelayHello(frame, "1.0");
     expect(verdict.kind).toBe("full");

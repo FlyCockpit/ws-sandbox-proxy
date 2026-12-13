@@ -8,12 +8,10 @@ use sandbox_protocol::{
     BOOT_IDENTITY_VERSION, ChannelKind, ChannelsCapability, CredentialCapabilitiesV11,
     DaemonCapabilities, DaemonControlMessage, DaemonHello, EgressCapabilitiesV11, HelloUpdate,
     HostInventorySnapshot, ImageCapabilitiesV11, NestedVirtReason, RuntimeKind,
-    SANDBOX_RELAY_OFFER, STRICT_SERVER_CAPABILITY_KEYS, STRICT_SERVER_NESTED_CAPABILITY_KEYS,
-    TerminalResumeCapabilityV11, TunnelCapabilityV11, WireCodes,
+    SANDBOX_RELAY_OFFER, TerminalResumeCapabilityV11, TunnelCapabilityV11,
     capacity_v11::{StoragePoolV11, VmCapacityV11},
 };
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 
 const FIXTURE: &str = "fixtures/control_hello_daemon_variants.json";
 
@@ -189,77 +187,25 @@ fn hello(capabilities: DaemonCapabilities, update: usize) -> Value {
         quiescing: true,
     };
     // The daemon's own encoder (`sandbox_relay::plain_frame`).
-    let text = WireCodes::CURRENT.encode(&message, None).unwrap().text;
+    let text = sandbox_protocol::encode_daemon_control(&message).unwrap();
     serde_json::from_str(&text).unwrap()
 }
 
 fn hellos() -> Value {
     // Update blocks: a pending action, then a disabled agent with its reason.
-    let built: Vec<(DaemonCapabilities, usize)> = variants()
-        .into_iter()
-        .enumerate()
-        .map(|(i, (runtime, reason))| (capabilities(runtime, reason), [1, 6][i % 2]))
-        .collect();
     json!({
-        // What the daemon offers at the upgrade, hello2 first.
         "offer": SANDBOX_RELAY_OFFER,
-        "hello2": built.iter().map(|(c, u)| hello(c.clone(), *u)).collect::<Vec<_>>(),
-        "strict": built
-            .iter()
-            .map(|(c, u)| hello(c.for_strict_server().unwrap(), *u))
+        "hello2": variants()
+            .into_iter()
+            .enumerate()
+            .map(|(i, (runtime, reason))| hello(capabilities(runtime, reason), [1, 6][i % 2]))
             .collect::<Vec<_>>(),
     })
 }
 
-fn keys(value: &Value) -> BTreeSet<String> {
-    value.as_object().unwrap().keys().cloned().collect()
-}
-
 #[test]
-fn the_strict_hellos_use_exactly_the_frozen_keys_and_the_fixture_is_current() {
+fn current_hellos_match_the_fixture() {
     let hellos = hellos();
-    // Together the strict variants exercise every frozen key, top level and
-    // nested, and nothing else.
-    let mut top = BTreeSet::new();
-    let mut nested = std::collections::BTreeMap::<String, BTreeSet<String>>::new();
-    for hello in hellos["strict"].as_array().unwrap() {
-        let capabilities = &hello["daemon"]["capabilities"];
-        top.extend(keys(capabilities));
-        for (key, _) in STRICT_SERVER_NESTED_CAPABILITY_KEYS {
-            nested
-                .entry((*key).into())
-                .or_default()
-                .extend(keys(&capabilities[*key]));
-        }
-    }
-    let frozen: BTreeSet<String> = STRICT_SERVER_CAPABILITY_KEYS
-        .iter()
-        .map(|k| (*k).to_owned())
-        .collect();
-    assert_eq!(top, frozen);
-    for (key, frozen) in STRICT_SERVER_NESTED_CAPABILITY_KEYS {
-        let frozen: BTreeSet<String> = frozen.iter().map(|k| (*k).to_owned()).collect();
-        assert_eq!(nested[*key], frozen, "{key}");
-    }
-    // The hello2 hellos withhold nothing: the strict ones are a projection.
-    for (full, strict) in hellos["hello2"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .zip(hellos["strict"].as_array().unwrap())
-    {
-        let mut projected = full.clone();
-        let capabilities = projected["daemon"]["capabilities"].as_object_mut().unwrap();
-        capabilities.retain(|key, _| STRICT_SERVER_CAPABILITY_KEYS.contains(&key.as_str()));
-        for (key, nested) in STRICT_SERVER_NESTED_CAPABILITY_KEYS {
-            if let Some(inner) = capabilities.get_mut(*key).and_then(|v| v.as_object_mut()) {
-                inner.retain(|key, _| nested.contains(&key.as_str()));
-            }
-        }
-        assert_eq!(&projected, strict);
-        assert_eq!(full["daemon"]["capabilities"]["bootIdentity"], json!(1));
-    }
-
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
     if std::env::var_os("WSSP_RECORD_DAEMON_HELLO_VARIANTS").is_some() {
         std::fs::write(&path, serde_json::to_string_pretty(&hellos).unwrap() + "\n").unwrap();
