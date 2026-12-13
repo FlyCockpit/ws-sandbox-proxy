@@ -160,6 +160,16 @@ describe("verifyWebhook", () => {
     });
   });
 
+  it("returns a known event typed, without fields a newer server added", () => {
+    const newer = JSON.stringify({
+      ...JSON.parse(body),
+      deliveryHint: "x",
+      data: { endpointId: "whe_1", region: "eu" },
+    });
+    const event = verifyWebhook({ body: newer, headers: sign(newer), secret, now: () => NOW });
+    expect(event).toEqual(JSON.parse(body));
+  });
+
   it("does not throw on an unknown future event type", () => {
     const future = JSON.stringify({
       id: `evt_${"b".repeat(32)}`,

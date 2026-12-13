@@ -1,6 +1,5 @@
 import { expect, it } from "vitest";
 import { createWsspClient } from "./client";
-import { WsspError } from "./errors";
 
 const key = {
   id: "key_1",
@@ -53,9 +52,9 @@ it("accepts /v1/key responses carrying credentialMode and selected credentials",
   expect(await sdk.key.get()).toEqual(withLogins);
 });
 
-it("rejects a key description outside the strict contract", async () => {
+it("drops key description fields outside the contract", async () => {
   const sdk = client(() => Response.json({ ...key, email: "owner@example.test" }));
-  await expect(sdk.key.get()).rejects.toBeInstanceOf(WsspError);
+  expect(await sdk.key.get()).toEqual(key);
 });
 
 it("types a dashboard key's refused self-revoke as an authorization error", async () => {

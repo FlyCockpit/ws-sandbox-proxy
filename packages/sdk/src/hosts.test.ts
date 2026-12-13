@@ -172,7 +172,8 @@ it("validates host identity DTOs and foreign ownership without disclosing policy
   expect(await client.hosts.get("host1")).toEqual(host);
   expect((await client.hosts.list({ limit: 2 })).items).toEqual([host]);
   expect(new URL(fetch.mock.calls[1]?.[0] ?? "").searchParams.get("limit")).toBe("2");
-  await expect(client.hosts.get("host1")).rejects.toMatchObject({ kind: "protocol" });
+  // A foreign host's access never carries policy: the undeclared field is dropped.
+  expect((await client.hosts.get("host1")).agentAccess).toEqual({ owned: false });
   expect((await client.hosts.get("host1")).agentAccess).toEqual({
     owned: true,
     hostCommands: true,
@@ -302,7 +303,7 @@ it("retains a bounded output tail when following a large host command", async ()
 });
 
 it("fails malformed responses and lost start responses without starting again", async () => {
-  const malformed = clientWith({ status: 202, body: { ...status(), private: "no" } });
+  const malformed = clientWith({ status: 202, body: { ...status(), stdoutBytes: "no" } });
   await expect(
     malformed.client.hosts.commands.start(
       "host1",

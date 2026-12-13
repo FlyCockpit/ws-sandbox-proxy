@@ -4,6 +4,7 @@ import {
   SDK_ERROR_CODES,
   SDK_ERRORS,
   type SdkErrorCode,
+  TRANSFER_CHUNK_BYTES,
 } from "@wssp/sandbox-contracts";
 import { describe, expect, it, vi } from "vitest";
 import { isWsspError, WSSP_ERROR_KINDS, WsspError, type WsspErrorKind } from "./errors";
@@ -749,9 +750,15 @@ describe("missing sandbox", () => {
 });
 
 describe("response schema validation", () => {
+  const { generation: _generation, ...withoutGeneration } = sandbox;
   it.each([
-    ["an extra field", () => json(200, { ...sandbox, ownerId: "user_1" })],
     ["a wrong type", () => json(200, { ...sandbox, generation: "1" })],
+    ["a missing required field", () => json(200, withoutGeneration)],
+    [
+      "a wrong type beside an extra field",
+      () => json(200, { ...sandbox, ownerId: 1, generation: "1" }),
+    ],
+    ["an unknown enum value", () => json(200, { ...sandbox, state: "HIBERNATING" })],
     ["invalid JSON", () => new Response("{", { status: 200 })],
     ["invalid UTF-8", () => new Response(new Uint8Array([0xff, 0xfe]), { status: 200 })],
     ["an empty body", () => new Response(null, { status: 200 })],
@@ -762,6 +769,81 @@ describe("response schema validation", () => {
       reason: "invalid_response",
       status: 200,
     });
+  });
+
+  it("drops fields a newer server added to a read, at any depth", async () => {
+    const { transport } = transportWith(
+      json(200, { ...sandbox, ownerId: "user_1", disk: { ...sandbox.disk, tier: "fast" } }),
+      json(200, { items: [{ ...sandbox, zone: "a" }], nextCursor: null, total: 1 }),
+    );
+    const found = await read(transport);
+    expect(found).toEqual(sandbox);
+    expect(found).not.toHaveProperty("ownerId");
+    expect(await transport.request("listSandboxes", {})).toEqual({
+      items: [sandbox],
+      nextCursor: null,
+    });
+  });
+
+  it("drops fields a newer server added to an operation status and a receipt", async () => {
+    const operation = {
+      id: "op_1",
+      sandboxId: "sbx_1",
+      kind: "RUN_COMMAND",
+      leaseIntent: null,
+      failure: null,
+      state: "RUNNING",
+      outcome: "pending",
+      generation: 1,
+      errorCode: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+      dispatchedAt: NOW,
+      runningSince: NOW,
+      completedAt: null,
+    };
+    const { transport } = transportWith(
+      json(200, { ...operation, exitSignalHint: "TERM" }),
+      json(202, { ...receipt, queuePosition: 3 }),
+    );
+    expect(await transport.request("getOperation", { params: { id: "op_1" } })).toEqual(operation);
+    expect(await stop(transport)).toEqual(receipt);
+  });
+
+  it("drops fields a newer server added to upload and build-context chunk receipts", async () => {
+    const transfer = {
+      id: "6f1c2f3a-1b2c-4d5e-8f90-123456789abd",
+      sandboxId: "sbx_1",
+      generation: 1,
+      direction: "UPLOAD",
+      state: "OPEN",
+      totalBytes: 1,
+      receivedBytes: 1,
+      chunkBytes: TRANSFER_CHUNK_BYTES,
+      idleExpiresAt: NOW,
+      expiresAt: NOW,
+    };
+    const context = {
+      buildId: "bld_1",
+      state: "OPEN",
+      totalBytes: 1,
+      receivedBytes: 1,
+      chunkBytes: TRANSFER_CHUNK_BYTES,
+      idleExpiresAt: NOW,
+      expiresAt: NOW,
+      errorCode: null,
+    };
+    const { transport } = transportWith(
+      json(200, { ...transfer, checksum: "x" }),
+      json(200, { ...context, checksum: "x" }),
+    );
+    const chunk = { offset: 0, total: 1, bytes: new Uint8Array(1) };
+    expect(await transport.putUploadChunk({ params: { id: transfer.id }, ...chunk })).toEqual(
+      transfer,
+    );
+    expect(await transport.putBuildContextChunk({ params: { id: "bld_1" }, ...chunk })).toEqual(
+      context,
+    );
   });
 
   it("rejects an oversized body without buffering past the cap", async () => {
@@ -1593,7 +1675,6 @@ describe("E2-B-01 credential.value_invalid", () => {
     for (const extra of [
       {},
       { data: { missingScopes: ["future:scope"] } },
-      { data: { missingScopes: ["templates:retire"], futureField: 1 } },
       { data: { missingScopes: 123 } },
     ]) {
       const { transport: other } = transportWith(envelope("FORBIDDEN", extra));
@@ -1605,11 +1686,26 @@ describe("E2-B-01 credential.value_invalid", () => {
       });
       expect(refused.toJSON()).not.toHaveProperty("missingScopes");
     }
+    // A field a newer server adds inside data is dropped; the scopes survive.
+    const { transport: added } = transportWith(
+      envelope("FORBIDDEN", { data: { missingScopes: ["templates:retire"], futureField: 1 } }),
+    );
+    expect(await failure(write(added))).toMatchObject({ missingScopes: ["templates:retire"] });
     // A required data detail stays strict.
     const { transport: bad } = transportWith(
       envelope("sandbox.key_limit_reached", { data: { maxLiveSandboxes: "x", liveSandboxes: 1 } }),
     );
     expect(await failure(write(bad))).toMatchObject({ code: null, reason: "invalid_response" });
+  });
+  it("a field added inside a typed refusal's detail keeps the typed refusal", async () => {
+    const skipped = { builder: true, capture_policy: false, lease: true };
+    const { transport } = transportWith(
+      envelope("template.build_no_builder", { skipped: { ...skipped, region: true } }),
+    );
+    expect(await failure(write(transport))).toMatchObject({
+      code: "template.build_no_builder",
+      build: { skipped },
+    });
   });
   it("a host capability refusal exposes the capability and its fix (imgcap)", async () => {
     const { transport } = transportWith(

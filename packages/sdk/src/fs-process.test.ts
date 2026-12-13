@@ -342,7 +342,7 @@ describe("rich filesystem results", () => {
       expect(await rejected(h.client.files.stat("sbx", "/a"))).toMatchObject({ code });
     },
   );
-  it.each(["file", "process", "extra"])(
+  it.each(["file", "process", "envelope"])(
     "strict malformed %s validation carries no response details",
     async (shape) => {
       const malformed =
@@ -355,19 +355,24 @@ describe("rich filesystem results", () => {
             ? result(
                 {
                   type: "process.list",
-                  items: [{ ...connection().info, cmd: PRIVATE, unexpected: PRIVATE }],
+                  items: [{ ...connection().info, cmd: PRIVATE, args: PRIVATE }],
                   nextCursor: null,
                   consistency: "live",
                 },
                 { kind: "LIST_PROCESSES", expiresAt: LATER },
               )
-            : { ...commandResult(), [PRIVATE]: PRIVATE };
+            : { ...commandResult(), expiresAt: PRIVATE };
       const h = harness(json(malformed));
       const caught = await rejected(h.client.operations.getResult("op"));
       expect(caught.kind).toBe("protocol");
       safe(caught);
     },
   );
+  it("drops result fields a newer server added", async () => {
+    const h = harness(json({ ...commandResult(), [PRIVATE]: PRIVATE }));
+    const read = await h.client.operations.getResult("op");
+    expect(JSON.stringify(read)).not.toContain(PRIVATE);
+  });
 });
 
 describe("same-key output throttling", () => {
@@ -613,14 +618,13 @@ describe("identity-confirmed handles and attachment", () => {
     expect(await handle.wait()).toMatchObject({ exitCode: 0, process: REF });
   });
   it.each(["script", "argv", "nonce", "envs"])(
-    "forged %s descriptions are absent from validation diagnostics",
+    "forged %s descriptions are dropped, never surfaced",
     async (field) => {
       const h = harness(
         json({ ...connection(), info: { ...connection().info, [field]: PRIVATE } }),
       );
-      const caught = await rejected(h.client.commands.connect(REF));
-      expect(caught.kind).toBe("protocol");
-      safe(caught);
+      const handle = await h.client.commands.connect(REF);
+      expect(JSON.stringify(handle)).not.toContain(PRIVATE);
     },
   );
   it("connect never invents a command replay key", async () => {

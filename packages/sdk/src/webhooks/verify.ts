@@ -4,6 +4,7 @@ import {
   type WebhookEventPayload,
   webhookEventPayloadSchema,
 } from "@wssp/sandbox-contracts";
+import { parseServerData } from "../response-parse";
 
 /**
  * Verify a wssp webhook delivery (Standard Webhooks). Pass the RAW request body
@@ -97,7 +98,7 @@ export function verifyWebhook(input: VerifyWebhookInput): WebhookEvent {
   } catch {
     throw new WebhookVerificationError("malformed_payload");
   }
-  const known = webhookEventPayloadSchema.safeParse(parsed);
+  const known = parseServerData(webhookEventPayloadSchema, parsed);
   if (known.success) return known.data;
   const value = parsed as Record<string, unknown> | null;
   if (

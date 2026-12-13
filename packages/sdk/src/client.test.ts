@@ -818,7 +818,7 @@ it("unknown future receipt codes produce a generic typed failure without retryin
 });
 it("forward-compatible error codes do not relax the rest of an operation", async () => {
   const { client } = harness(
-    json(200, operation("FAILED", { errorCode: "future_code", extra: "unexpected" })),
+    json(200, operation("FAILED", { errorCode: "future_code", generation: "1" })),
   );
   const error = await fails(client.operations.wait("op_1"));
   expect(error.kind).toBe("protocol");

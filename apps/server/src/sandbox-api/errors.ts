@@ -403,12 +403,12 @@ function loggedCause(cause: unknown): string | undefined {
 /** Stands in for the request id when checking an envelope's fields. */
 const CONTRACT_PROBE_REQUEST_ID = "00000000-0000-4000-8000-000000000000";
 /**
- * The public contract is strict and every SDK parses it strictly: an
- * undeclared or malformed field would turn a typed refusal into an untyped
- * `invalid_response` on every client (E2-B-01). The envelope goes out only
- * when it parses; otherwise its extras are dropped and the code kept when
- * the bare envelope is valid, else a bare 500. The parity test in
- * errors.test.ts keeps this fallback unreachable.
+ * The public contract is strict: a malformed field would turn a typed
+ * refusal into an untyped `invalid_response` on every client, and an
+ * undeclared one on older SDKs and other strict clients (E2-B-01). The
+ * envelope goes out only when it parses; otherwise its extras are dropped
+ * and the code kept when the bare envelope is valid, else a bare 500. The
+ * parity test in errors.test.ts keeps this fallback unreachable.
  */
 function contractEnvelope(body: SandboxApiError, requestId: string): SandboxApiError {
   const valid = (candidate: SandboxApiError) =>

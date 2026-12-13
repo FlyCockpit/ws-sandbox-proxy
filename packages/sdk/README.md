@@ -646,7 +646,9 @@ targets. Capture requires `templates:write` and `sandboxes:manage`.
   request fails with `lease_exceeds_policy` (`kind: "invalid_request"`) and
   `error.maxTimeoutMs`, the largest allowed value; nothing is clamped. Accepted
   retries keep their original deadline. Ship this SDK with the matching server:
-  the SDK parses error and operation codes strictly.
+  the SDK parses error and operation codes strictly. It drops response fields
+  it does not know, unless another shape of an untagged union response (pool
+  members, operation status) declares that field.
 - `sandbox.endAt` is host-effective and null before ACK. Unknown timing stays
   null. `sandboxDomain` and `portExposure` are null; advertised ports flags are
   false. Pause, autoResume=true and ingress refuse before allocation.

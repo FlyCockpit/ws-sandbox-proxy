@@ -34,6 +34,7 @@ import {
   type WsspErrorKind,
   type WsspErrorReason,
 } from "./errors";
+import { parseServerData } from "./response-parse";
 
 /** Routes whose body `timeoutMs` is a sandbox lease (create, connect, renew). */
 const LEASE_TIMEOUT_ROUTES: ReadonlySet<string> = new Set([
@@ -70,31 +71,23 @@ const operationReadSchema = z.union([
 
 type ErrorBody = z.output<typeof sdkErrorEnvelopeSchema>["error"];
 /**
- * The strict envelope after dropping fields the code's variant does not
- * declare (a newer server added one this SDK does not know, E2-B-01). Every
- * declared field is still validated strictly and a required one must be
- * present; an unknown code still fails. An OPTIONAL `data` detail this SDK
- * cannot read (e.g. `FORBIDDEN.data.missingScopes` naming a scope added
- * after this release) is dropped rather than failing the whole refusal.
- * Null when that does not parse.
+ * The envelope after dropping an OPTIONAL `data` detail this SDK cannot read
+ * (e.g. `FORBIDDEN.data.missingScopes` naming a scope added after this
+ * release) rather than failing the whole refusal. Unknown fields are already
+ * dropped by `parseServerData`; an unknown code still fails. Null when that
+ * does not parse.
  */
-function envelopeIgnoringUnknownFields(json: unknown): ErrorBody | null {
+function envelopeWithoutUnreadableData(json: unknown): ErrorBody | null {
   if (!json || typeof json !== "object" || !("error" in json)) return null;
   const error = json.error;
-  if (!error || typeof error !== "object" || !("code" in error)) return null;
+  if (!error || typeof error !== "object" || !("code" in error) || !("data" in error)) return null;
   const variant = sdkErrorEnvelopeSchema.shape.error.options.find(
     (option) => option.shape.code.safeParse(error.code).success,
   );
-  if (!variant) return null;
-  const known = Object.fromEntries(
-    Object.entries(error).filter(([key]) => Object.hasOwn(variant.shape, key)),
-  );
-  const parsed = sdkErrorEnvelopeSchema.safeParse({ error: known });
-  if (parsed.success) return parsed.data.error;
-  const data = (variant.shape as Record<string, z.ZodType | undefined>).data;
-  if (!("data" in known) || !data?.safeParse(undefined).success) return null;
-  const { data: _unreadable, ...withoutData } = known;
-  const retried = sdkErrorEnvelopeSchema.safeParse({ error: withoutData });
+  const data = (variant?.shape as Record<string, z.ZodType | undefined> | undefined)?.data;
+  if (!data?.safeParse(undefined).success) return null;
+  const { data: _unreadable, ...withoutData } = error;
+  const retried = parseServerData(sdkErrorEnvelopeSchema, { error: withoutData });
   return retried.success ? retried.data.error : null;
 }
 /** A `template.build_*` refusal with typed fields (narrows the envelope union). */
@@ -716,8 +709,10 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
     status: number,
     info: ResponseInfo,
   ): WsspError {
-    const strict = sdkErrorEnvelopeSchema.safeParse(info.json);
-    const parsed = strict.success ? strict.data.error : envelopeIgnoringUnknownFields(info.json);
+    const envelope = parseServerData(sdkErrorEnvelopeSchema, info.json);
+    const parsed = envelope.success
+      ? envelope.data.error
+      : envelopeWithoutUnreadableData(info.json);
     if (parsed) {
       const { code, requestId: bodyRequestId, retryAfterSeconds } = parsed;
       const [catalogStatus, catalogMessage] = SDK_ERRORS[code];
@@ -892,7 +887,7 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
       const successStatus = route.successStatus ?? (mutation ? 202 : 200);
       if (status === successStatus) {
         const schema = id === "getOperation" ? operationReadSchema : route.response.schema;
-        const parsed = schema.safeParse(info.json);
+        const parsed = parseServerData(schema, info.json);
         if (parsed.success) return parsed.data as RouteResponse<K>;
         throw exchange.fail(
           mutation ? "unknown" : "protocol",
@@ -962,7 +957,7 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
       const status = exchange.response.status;
       const info = await readInfo(exchange);
       if (status === 200) {
-        const parsed = transferReceiptSchema.safeParse(info.json);
+        const parsed = parseServerData(transferReceiptSchema, info.json);
         if (parsed.success) return parsed.data;
         throw exchange.fail(
           "unknown",
@@ -1032,7 +1027,7 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
       const status = exchange.response.status;
       const info = await readInfo(exchange);
       if (status === 200) {
-        const parsed = templateBuildContextSchema.safeParse(info.json);
+        const parsed = parseServerData(templateBuildContextSchema, info.json);
         if (parsed.success) return parsed.data;
         throw exchange.fail(
           "unknown",
@@ -1286,7 +1281,7 @@ export function createWsspTransport(options: WsspTransportOptions): WsspTranspor
       const info = await readInfo(exchange);
       // A bare 416 (no catalog envelope) still means the range cannot be
       // satisfied: the Content-Range header carries the size, not a body.
-      if (status === 416 && !sdkErrorEnvelopeSchema.safeParse(info.json).success) {
+      if (status === 416 && !parseServerData(sdkErrorEnvelopeSchema, info.json).success) {
         throw fail("invalid_request", "the range is not satisfiable (416).", {
           code: "RANGE_NOT_SATISFIABLE",
           status,

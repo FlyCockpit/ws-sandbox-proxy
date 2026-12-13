@@ -8,6 +8,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 - An MCP tool result is withheld when part of the calling credential's grant is removed while the call runs, also when another account removes it. This covers a shared pool deleted by its owner (directly, or with the owner's account), a share removed, a selected host deleted, and a selected CLI login deleted. Retry the call.
 
+### Changed
+
+- `@wssp/sdk` drops fields it does not know from server responses, error responses and webhook payloads, so a field a newer server adds no longer breaks an older SDK. Known fields are still checked: a wrong type or a missing required field still fails, and unknown enum values are handled as before. Where a response can take several shapes without a tag field (pool members, operation status), a field that another of those shapes declares is never dropped, so such a response still fails.
+
 ## 1.7.1 - 2026-12-12
 
 ### Upgrade notes
