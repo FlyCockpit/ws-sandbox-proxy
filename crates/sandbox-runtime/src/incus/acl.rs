@@ -49,10 +49,8 @@ pub(crate) struct CapturedEnforcementLoss {
     intent: Option<Box<dyn crate::EnforcementLossIntent>>,
 }
 
-/// Oldest Incus release whose network ACL enforcement wssp trusts: the
-/// CVE-2025-52890 anti-spoofing fix shipped in 6.14 (see
-/// `server_egress_support`). Operator-facing copy names this floor.
-pub(crate) const MIN_EGRESS_INCUS_VERSION: &str = "6.14";
+/// Oldest Incus release with streamed request bodies and conditional query writes.
+pub(crate) const MIN_EGRESS_INCUS_VERSION: &str = "7.4";
 
 /// Why a daemon can or cannot enforce recorded egress policies. Only
 /// `Supported` grants the capability; every other verdict is a fail-closed
@@ -66,6 +64,8 @@ pub(crate) enum EgressSupport {
     VersionUnknown,
     /// The daemon's release is older than `MIN_EGRESS_INCUS_VERSION`.
     VersionTooOld(String),
+    /// The configured CLI cannot send streamed conditional requests.
+    ClientUnsupported,
 }
 
 impl EgressSupport {
@@ -79,8 +79,11 @@ impl EgressSupport {
             Self::VersionUnknown => Some(format!(
                 "the incus daemon reported no parseable version; egress enforcement needs incus {MIN_EGRESS_INCUS_VERSION} or later"
             )),
+            Self::ClientUnsupported => Some(format!(
+                "the incus CLI lacks streamed conditional queries; use incus {MIN_EGRESS_INCUS_VERSION} or later"
+            )),
             Self::VersionTooOld(version) => Some(format!(
-                "incus {version} is older than {MIN_EGRESS_INCUS_VERSION}; releases before {MIN_EGRESS_INCUS_VERSION} cannot reliably enforce network ACLs (CVE-2025-52890), so this host cannot create sandboxes until incus is upgraded"
+                "incus {version} is older than {MIN_EGRESS_INCUS_VERSION}; upgrade incus to enable conditional network ACL updates and create sandboxes"
             )),
         }
     }
@@ -106,13 +109,6 @@ pub(super) fn server_egress_support(metadata: &serde_json::Value) -> EgressSuppo
     else {
         return EgressSupport::VersionUnknown;
     };
-    // CVE-2025-52890 (GHSA-p7fw-vjjm-2rwp): Incus 6.12 and 6.13 carry an
-    // nftables anti-spoofing bypass on ACL-enabled bridges — the daemon
-    // ACCEPTS the pinned security properties but cannot reliably enforce
-    // them. The fix shipped in 6.14; the daemon exposes no patched-backport
-    // marker, so the release boundary is the only evidence. Unpatched
-    // releases fail closed: advertising enforcement we cannot trust is
-    // worse than declaring the host unsupported.
     let mut parts = version.split(['.', '-', '+']);
     let major = parts.next().and_then(|part| part.parse::<u64>().ok());
     let minor = parts
@@ -120,7 +116,7 @@ pub(super) fn server_egress_support(metadata: &serde_json::Value) -> EgressSuppo
         .and_then(|part| part.parse::<u64>().ok())
         .unwrap_or(0);
     match major {
-        Some(major) if major > 6 || (major == 6 && minor >= 14) => EgressSupport::Supported,
+        Some(major) if major > 7 || (major == 7 && minor >= 4) => EgressSupport::Supported,
         Some(_) => EgressSupport::VersionTooOld(display_version(version)),
         None => EgressSupport::VersionUnknown,
     }
@@ -339,42 +335,17 @@ fn acl_put_body(metadata: &serde_json::Value, revision: &str) -> String {
 }
 
 impl IncusClient {
-    pub(crate) fn supports_atomic_acl_updates(&self) -> bool {
-        self.acl_update_mode
-            .load(std::sync::atomic::Ordering::Acquire)
-            != 1
-    }
-
-    /// An unknown mode permits probing during provisioning. A live tunnel
-    /// offer needs evidence that the client accepts the conditional header
-    /// before a write-ahead record can depend on it for recovery.
+    /// Verify the streamed conditional transport before a tunnel change
+    /// makes its rollback depend on it.
     pub(crate) fn probe_atomic_acl_updates(&self) -> bool {
-        self.probe_acl_transport(false)
-    }
-
-    pub(crate) fn supports_live_tunnel_ports(&self) -> bool {
-        // A first declaration may encounter an ACL enlarged by standing
-        // DNS fences. Taking that contract requires the full-body transport.
-        self.probe_acl_transport(true)
-    }
-
-    fn probe_acl_transport(&self, require_stream: bool) -> bool {
-        use std::sync::atomic::Ordering;
-        match (self.acl_update_mode.load(Ordering::Acquire), require_stream) {
-            (1, false) => false,
-            (2, false) => true,
-            (2, true) if self.query_body_mode.load(Ordering::Acquire) == 2 => true,
-            _ => self
-                .query_body_timed_with_mode(
-                    "GET",
-                    &with_query_params("/1.0", &[("project", self.project.as_str())]),
-                    "",
-                    &["If-Match: *"],
-                    self.agent_timeout.min(std::time::Duration::from_secs(3)),
-                    require_stream,
-                )
-                .is_ok(),
-        }
+        self.query_body_timed(
+            "GET",
+            &with_query_params("/1.0", &[("project", self.project.as_str())]),
+            "",
+            &["If-Match: *"],
+            self.agent_timeout.min(std::time::Duration::from_secs(3)),
+        )
+        .is_ok()
     }
 
     /// One read-modify-PUT under the FIFO lane, with one cumulative call budget.
@@ -391,37 +362,17 @@ impl IncusClient {
             timeout,
             edit,
             None::<fn() -> Result<(), RuntimeError>>,
-            false,
         )
     }
 
     /// Prepare the conditional write before making the tunnel edit durable.
-    /// First enablement requires a full-body transport for later rollback.
     pub(super) fn update_acl_with_intent(
         &self,
         name: &str,
         timeout: std::time::Duration,
         edit: impl FnOnce(&mut serde_json::Value) -> Result<(), RuntimeError>,
         write_ahead: Option<impl FnOnce() -> Result<(), RuntimeError>>,
-        require_stream: bool,
     ) -> Result<(), RuntimeError> {
-        if !self.supports_atomic_acl_updates() {
-            return Err(RuntimeError::new(
-                SandboxErrorCode::HostRuntimeUnsupported,
-                "incus CLI does not support conditional ACL updates",
-            ));
-        }
-        if require_stream
-            && self
-                .query_body_mode
-                .load(std::sync::atomic::Ordering::Acquire)
-                != 2
-        {
-            return Err(RuntimeError::new(
-                SandboxErrorCode::HostRuntimeUnsupported,
-                "live tunnel writes need conditional ACL updates with a streamed body",
-            ));
-        }
         let deadline = std::time::Instant::now() + timeout;
         let _turn = self.acl_edit_turn(name, deadline)?;
         let path = acl_url(name, &self.project);
@@ -441,33 +392,17 @@ impl IncusClient {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let inline_intent = write_ahead.is_some()
-            && self
-                .query_body_mode
-                .load(std::sync::atomic::Ordering::Acquire)
-                != 2;
-        let rollback_too_large = inline_intent
-            && acl_put_body(&metadata, &revision).len() > super::client::INLINE_QUERY_BODY_MAX;
         edit(&mut metadata)?;
         let body = acl_put_body(&metadata, &revision);
-        if rollback_too_large
-            || (inline_intent && body.len() > super::client::INLINE_QUERY_BODY_MAX)
-        {
-            return Err(RuntimeError::new(
-                SandboxErrorCode::HostRuntimeUnsupported,
-                "this Incus CLI cannot send the complete tunnel ACL for an update or rollback",
-            ));
-        }
         if let Some(write_ahead) = write_ahead {
             write_ahead()?;
         }
-        self.query_body_timed_with_mode(
+        self.query_body_timed(
             "PUT",
             &path,
             &body,
             &[&format!("If-Match: \"{etag}\"")],
             deadline.saturating_duration_since(std::time::Instant::now()),
-            require_stream,
         )?;
         Ok(())
     }
@@ -522,7 +457,7 @@ fn acl_url(name: &str, project: &str) -> String {
 fn unsupported_egress() -> RuntimeError {
     RuntimeError::new(
         SandboxErrorCode::UnsupportedCapability,
-        "incus daemon cannot enforce sandbox egress policies (requires network ACLs, stateful bridge ACLs, and the CVE-2025-52890 fix: Incus >= 6.14)",
+        "incus daemon cannot enforce sandbox egress policies (requires network ACLs, stateful bridge ACLs, and conditional ACL updates: Incus >= 7.4)",
     )
 }
 
@@ -778,7 +713,7 @@ impl IncusClient {
         Ok(self.egress_support()? == EgressSupport::Supported)
     }
 
-    /// The daemon's typed egress verdict (one `incus query /1.0`).
+    /// Evidence from both the daemon and the configured CLI.
     pub(crate) fn egress_support(&self) -> Result<EgressSupport, RuntimeError> {
         // The same body carries the release the relay hello reports; a failed
         // read forgets it rather than report a version from before an upgrade.
@@ -789,7 +724,11 @@ impl IncusClient {
             ))
             .inspect_err(|_| self.record_server_version(&serde_json::Value::Null))?;
         self.record_server_version(&metadata);
-        Ok(server_egress_support(&metadata))
+        let support = server_egress_support(&metadata);
+        if support == EgressSupport::Supported && !self.supports_conditional_queries() {
+            return Ok(EgressSupport::ClientUnsupported);
+        }
+        Ok(support)
     }
 
     fn read_acl_metadata(&self, name: &str) -> Result<Option<serde_json::Value>, RuntimeError> {
@@ -1158,7 +1097,7 @@ impl IncusClient {
         plan: &SandboxNetworkPlan,
         attempt: &str,
     ) -> Result<(), RuntimeError> {
-        let result = self.update_acl(&plan.acl_name, self.agent_timeout, |metadata| {
+        self.update_acl(&plan.acl_name, self.agent_timeout, |metadata| {
             let config = &metadata["config"];
             if config[NETWORK_SANDBOX_TAG].as_str() != Some(&plan.sandbox_id)
                 || config[NETWORK_PROJECT_TAG].as_str() != Some(&self.project)
@@ -1189,33 +1128,7 @@ impl IncusClient {
                     .into();
             }
             Ok(())
-        });
-        if let Err(error) = result {
-            if self.supports_atomic_acl_updates() {
-                return Err(error);
-            }
-            // A CLI that predates query --header never issued the PUT. Keep
-            // the supported older CLI's ETag-protected identity edit behavior.
-            for rule in plan.rules.iter().filter(|rule| {
-                !(rule.direction == AclDirection::Egress
-                    && super::network::is_dns_dynamic_tag(&rule.description))
-            }) {
-                let mut args = vec![
-                    "network".to_string(),
-                    "acl".into(),
-                    "rule".into(),
-                    "add".into(),
-                    plan.acl_name.clone(),
-                    rule.direction.as_str().into(),
-                ];
-                args.extend(rule.cli_args());
-                let out = self.run(&args, false)?;
-                if out.exit_code != 0 {
-                    return Err(host_cli_error("network acl rule add", &out));
-                }
-            }
-        }
-        Ok(())
+        })
     }
 
     fn stamp_attempt_acl(&self, name: &str, attempt: &str) -> Result<(), RuntimeError> {
@@ -4870,11 +4783,11 @@ mod host_readiness_tests {
         }
     }
 
-    /// E-06: the gate itself is unchanged (6.14 floor, fail closed); the
+    /// E-06: the gate fails closed below the 7.4 floor; the
     /// verdict now also says WHY, with the detected version.
     #[test]
-    fn egress_verdict_keeps_the_6_14_floor_and_names_the_detected_version() {
-        for version in ["6.14", "6.14.0", "6.15", "7.0", "6.14-rc1"] {
+    fn egress_verdict_requires_7_4_and_names_the_detected_version() {
+        for version in ["7.4", "7.4.0", "7.5", "8.0", "7.4-rc1"] {
             assert_eq!(
                 server_egress_support(&daemon(Some(version), true)),
                 EgressSupport::Supported,
@@ -4885,7 +4798,9 @@ mod host_readiness_tests {
                 None
             );
         }
-        for version in ["6.0.0", "6.0.5", "6.12", "6.13.1", "5.21.2", "6"] {
+        for version in [
+            "6.0.0", "6.0.5", "6.12", "6.13.1", "5.21.2", "6", "6.14", "7.3",
+        ] {
             let verdict = server_egress_support(&daemon(Some(version), true));
             assert_eq!(
                 verdict,
@@ -4894,13 +4809,13 @@ mod host_readiness_tests {
             );
             let reason = verdict.unavailable_reason().expect("reason");
             assert!(
-                reason.starts_with(&format!("incus {version} is older than 6.14"))
-                    && reason.contains("CVE-2025-52890"),
+                reason.starts_with(&format!("incus {version} is older than 7.4"))
+                    && reason.contains("conditional network ACL updates"),
                 "{reason}"
             );
         }
         assert_eq!(
-            server_egress_support(&daemon(Some("6.14"), false)),
+            server_egress_support(&daemon(Some("7.4"), false)),
             EgressSupport::MissingAclExtension
         );
         assert!(

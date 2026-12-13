@@ -3,8 +3,6 @@ import type { SandboxGuestSudoReason } from "@wssp/db";
 /** Host facts read under the host lock (H) at materialization. */
 export type GuestSudoHostFacts = {
   ownerId: string;
-  /** `daemonFeatures.guestSudo` on the current admission. */
-  guestSudo: boolean;
   /** `daemonGuestSudoForOthers` from the current connection's report. */
   guestSudoForOthers: boolean;
 };
@@ -18,7 +16,6 @@ export type GuestSudoHostFacts = {
  * narrowed after placement.
  *
  * - not requested                           → false, no reason
- * - host does not advertise `guestSudo`      → false, HOST_UNSUPPORTED
  * - foreign node whose owner does not allow  → false, NODE_POLICY
  * - otherwise                                → true, no reason
  *
@@ -31,7 +28,6 @@ export function resolveEffectiveGuestSudo(
   sandboxOwnerId: string,
 ): { effective: boolean; reason: SandboxGuestSudoReason | null } {
   if (!requested) return { effective: false, reason: null };
-  if (!host.guestSudo) return { effective: false, reason: "HOST_UNSUPPORTED" };
   if (host.ownerId !== sandboxOwnerId && !host.guestSudoForOthers)
     return { effective: false, reason: "NODE_POLICY" };
   return { effective: true, reason: null };

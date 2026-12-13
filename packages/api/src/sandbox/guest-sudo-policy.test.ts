@@ -31,16 +31,9 @@ function importers(needle: string, self: string) {
 }
 
 describe("resolveEffectiveGuestSudo (OD-2, security-relevant)", () => {
-  const own = { ownerId: "owner", guestSudo: true, guestSudoForOthers: false };
+  const own = { ownerId: "owner", guestSudoForOthers: false };
   it.each([
     ["not requested", false, own, "owner", { effective: false, reason: null }],
-    [
-      "host without the capability",
-      true,
-      { ...own, guestSudo: false },
-      "owner",
-      { effective: false, reason: "HOST_UNSUPPORTED" },
-    ],
     [
       "foreign node without consent",
       true,
@@ -58,16 +51,6 @@ describe("resolveEffectiveGuestSudo (OD-2, security-relevant)", () => {
     ["own node without consent", true, own, "owner", { effective: true, reason: null }],
   ] as const)("%s", (_name, requested, host, sandboxOwner, expected) => {
     expect(resolveEffectiveGuestSudo(requested, host, sandboxOwner)).toEqual(expected);
-  });
-
-  it("the capability check wins over consent (an old daemon never grants)", () => {
-    expect(
-      resolveEffectiveGuestSudo(
-        true,
-        { ownerId: "owner", guestSudo: false, guestSudoForOthers: false },
-        "other",
-      ),
-    ).toEqual({ effective: false, reason: "HOST_UNSUPPORTED" });
   });
 
   it("has exactly one caller outside tests: placement-materialize.ts", () => {

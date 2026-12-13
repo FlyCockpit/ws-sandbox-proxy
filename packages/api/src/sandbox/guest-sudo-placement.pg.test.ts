@@ -1,7 +1,6 @@
 /**
  * guestSudo on real PostgreSQL: the effective value and `guestRoot` are
- * resolved once at materialization (own capable host → on; no capability →
- * HOST_UNSUPPORTED; foreign without consent → NODE_POLICY; consent never
+ * resolved once at materialization (own host → on; foreign without consent → NODE_POLICY; consent never
  * filters), the revision's root taint is read in the same transaction, a
  * queued create keeps its requested value until placement, and the CHECKs
  * refuse managed sandboxes with guestSudo.
@@ -83,12 +82,11 @@ async function grantee(f: Fixture) {
   };
 }
 
-/** The static capability (hello) and live consent (egress-state report). */
-async function setGuestSudo(hostId: string, capable: boolean, consent: boolean) {
+/** Live consent from the egress-state report. */
+async function setGuestSudo(hostId: string, consent: boolean) {
   await db.inspect.sandboxHost.update({
     where: { id: hostId },
     data: {
-      daemonFeatures: { egressPolicy: true, terminal: true, guestSudo: capable },
       daemonGuestSudoForOthers: consent,
     },
   });
@@ -108,9 +106,9 @@ const fields = (sandbox: Awaited<ReturnType<typeof row>>) => ({
 });
 
 describe("resolveEffectiveGuestSudo at materialization", () => {
-  it("own capable host: omitted → on (guestRoot), explicit false → off", async () => {
+  it("own host: omitted → on (guestRoot), explicit false → off", async () => {
     const f = await poolFixture(db);
-    await setGuestSudo(f.host.id, true, false);
+    await setGuestSudo(f.host.id, false);
     const on = await createSandbox(f.owner, direct(f));
     expect(fields(await row(on.id))).toEqual({
       guestSudoRequested: true,
@@ -128,22 +126,10 @@ describe("resolveEffectiveGuestSudo at materialization", () => {
     });
   });
 
-  it("a host without the capability degrades with HOST_UNSUPPORTED", async () => {
-    const f = await poolFixture(db);
-    await setGuestSudo(f.host.id, false, true);
-    const created = await createSandbox(f.owner, direct(f));
-    expect(fields(await row(created.id))).toEqual({
-      guestSudoRequested: true,
-      guestSudo: false,
-      guestSudoReason: "HOST_UNSUPPORTED",
-      guestRoot: false,
-    });
-  });
-
   it("foreign node: NODE_POLICY without consent, on with consent; consent never filters", async () => {
     const f = await poolFixture(db);
     const g = await grantee(f);
-    for (const host of f.hosts) await setGuestSudo(host.id, true, false);
+    for (const host of f.hosts) await setGuestSudo(host.id, false);
     const denied = await createSandbox(g.owner, g.input());
     expect(fields(await row(denied.id))).toEqual({
       guestSudoRequested: true,
@@ -151,14 +137,14 @@ describe("resolveEffectiveGuestSudo at materialization", () => {
       guestSudoReason: "NODE_POLICY",
       guestRoot: false,
     });
-    for (const host of f.hosts) await setGuestSudo(host.id, true, true);
+    for (const host of f.hosts) await setGuestSudo(host.id, true);
     const allowed = await createSandbox(g.owner, g.input());
     expect(fields(await row(allowed.id))).toMatchObject({ guestSudo: true, guestRoot: true });
   });
 
   it("the revision's root taint sets guestRoot with guestSudo off; the wssp recipe waives builtWithRoot", async () => {
     const f = await poolFixture(db);
-    await setGuestSudo(f.host.id, true, false);
+    await setGuestSudo(f.host.id, false);
     const build = {
       sourceKind: "BUILD" as const,
       buildId: randomUUID(),
@@ -190,7 +176,7 @@ describe("resolveEffectiveGuestSudo at materialization", () => {
   it("a queued create keeps its requested value and resolves it when placed", async () => {
     const f = await poolFixture(db);
     const g = await grantee(f);
-    for (const host of f.hosts) await setGuestSudo(host.id, true, false);
+    for (const host of f.hosts) await setGuestSudo(host.id, false);
     await db.inspect.sandboxHost.updateMany({
       where: { userId: f.id },
       data: { memoryReservedMiB: 65536 },
@@ -219,7 +205,7 @@ describe("resolveEffectiveGuestSudo at materialization", () => {
 describe("CHECKs", () => {
   it("refuse guestSudo on a managed sandbox, without guestRoot, and a reason with guestSudo on", async () => {
     const f = await poolFixture(db);
-    await setGuestSudo(f.host.id, true, false);
+    await setGuestSudo(f.host.id, false);
     const created = await createSandbox(f.owner, direct(f));
     const refused = (data: Record<string, unknown>) =>
       expect(db.inspect.sandbox.update({ where: { id: created.id }, data })).rejects.toThrow(

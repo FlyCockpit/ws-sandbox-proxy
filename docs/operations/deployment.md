@@ -417,8 +417,8 @@ Every sandbox host needs, before it can create a single sandbox (details and
 Ubuntu 24.04 steps in [host requirements](../guide/hosts.md#requirements)):
 
 - Linux with KVM.
-- Incus 6.14 or newer (tested through Incus 7.7). Earlier releases cannot
-  reliably enforce the per-sandbox network ACLs (CVE-2025-52890), so the daemon
+- Incus 7.4 or newer (tested through Incus 7.7). Earlier releases cannot
+  stream conditional ACL updates, so the daemon
   never advertises egress enforcement on them and every create is refused with
   `UNSUPPORTED_CAPABILITY`. Ubuntu 24.04 ships Incus 6.0.0; install the Zabbly
   stable packages instead. (`br_netfilter` is no longer required because the

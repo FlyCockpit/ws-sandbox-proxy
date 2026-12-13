@@ -269,6 +269,15 @@ pub(super) fn client_for(mode: &str) -> IncusClient {
 }
 
 /// Client plus the shim log path (the shim dir hosts the test journal).
+/// Model a previous lease-fence release whose CLI did not confirm completion.
+/// The fence has disappeared, but the durable release intent still exists.
+pub(super) fn seed_unconfirmed_fence_release(client: &IncusClient, sandbox_id: &str) {
+    let dir = client.dns_revocations_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let fence = super::network::dns_lease_fence_tag("128.66.255.254/32", 1);
+    fs::write(dir.join(format!("{sandbox_id}.lease-releases")), fence).unwrap();
+}
+
 pub(super) fn client_for_with_log(mode: &str) -> (IncusClient, PathBuf) {
     client_for_project(mode, "default")
 }
@@ -1610,13 +1619,6 @@ PYRM
                   ;;
               esac
             fi
-            if [ "$mode" = "egress_rule_partial" ]; then
-              existing=$(cat "$statedir/acls/$name.ingress" "$statedir/acls/$name.egress" | wc -l)
-              if [ "$existing" -ge 1 ]; then
-                echo "Error: rule rejected mid-apply" >&2
-                exit 1
-              fi
-            fi
             # Same serialization as removals (C36 r19): a rule add racing
             # a removal's read-modify-write must not be lost.
             (
@@ -1685,6 +1687,11 @@ PYRM
   query)
     if [ -f "$statedir/cli-query-exits-before-parsing" ]; then
       exit 137
+    fi
+    if [ "${{1-}}" = "--help" ]; then
+      if [ ! -f "$statedir/cli-without-query-headers" ]; then printf '  --header strings\n'; fi
+      if [ ! -f "$statedir/cli-without-data-file" ]; then printf '  --data-file string\n'; fi
+      exit 0
     fi
     if [ -n "$project" ]; then
       echo "Error: --project cannot be used with the query command" >&2
@@ -2057,11 +2064,8 @@ PYCODE
         exit 0
         ;;
       /1.0|/1.0\?*)
-        # CVE-2025-52890 (GHSA-p7fw-vjjm-2rwp): 6.12/6.13 advertise
-        # network_acl but cannot reliably enforce anti-spoofing; the fixed
-        # boundary is 6.14.
         if [ "$mode" = "egress_daemon_unsupported" ]; then
-          printf '{{"type":"sync","status_code":200,"error_code":0,"metadata":{{"api_extensions":[],"environment":{{"server_version":"6.14","server_name":"%s"}}}}}}\n' "shim-$(basename "$statedir")"
+          printf '{{"type":"sync","status_code":200,"error_code":0,"metadata":{{"api_extensions":[],"environment":{{"server_version":"7.4","server_name":"%s"}}}}}}\n' "shim-$(basename "$statedir")"
         elif [ "$mode" = "egress_old_daemon" ]; then
           printf '{{"type":"sync","status_code":200,"error_code":0,"metadata":{{"api_extensions":["network_acl"],"environment":{{"server_version":"5.21.2","server_name":"%s"}}}}}}\n' "shim-$(basename "$statedir")"
         elif [ "$mode" = "egress_vulnerable_6_12" ]; then
@@ -2069,7 +2073,7 @@ PYCODE
         elif [ "$mode" = "egress_vulnerable_6_13" ]; then
           printf '{{"type":"sync","status_code":200,"error_code":0,"metadata":{{"api_extensions":["network_acl"],"environment":{{"server_version":"6.13.1","server_name":"%s"}}}}}}\n' "shim-$(basename "$statedir")"
         else
-          printf '{{"type":"sync","status_code":200,"error_code":0,"metadata":{{"api_extensions":["network_acl"],"environment":{{"server_version":"6.14","server_name":"%s"}}}}}}\n' "shim-$(basename "$statedir")"
+          printf '{{"type":"sync","status_code":200,"error_code":0,"metadata":{{"api_extensions":["network_acl"],"environment":{{"server_version":"7.4","server_name":"%s"}}}}}}\n' "shim-$(basename "$statedir")"
         fi
         exit 0
         ;;

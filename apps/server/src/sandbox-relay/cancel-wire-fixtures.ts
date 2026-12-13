@@ -1297,11 +1297,15 @@ if cmd == "network":
             p.unlink()
             sys.exit(0)
     raise RuntimeError("unsupported network shim call: " + str(args))
+if cmd == "query" and args[-1] == "--help":
+    print("  --header strings")
+    print("  --data-file string")
+    sys.exit(0)
 if cmd == "query" and (args[-1].startswith("/1.0?") or "/1.0/networks/" in args[-1] or "/1.0/network-acls/" in args[-1]):
     path = args[-1]
     name = path.split("?")[0].rsplit("/", 1)[-1]
     if path.startswith("/1.0?"):
-        print(json.dumps({"type":"sync","metadata":{"api_extensions":["network_acl"],"environment":{"server_version":"6.14"}}}))
+        print(json.dumps({"type":"sync","metadata":{"api_extensions":["network_acl"],"environment":{"server_version":"7.4"}}}))
         sys.exit(0)
     if "/1.0/networks/" in path:
         p = root / "networks" / (name + ".json")

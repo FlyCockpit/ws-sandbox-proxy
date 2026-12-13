@@ -60,16 +60,11 @@ draining is `sandbox.pool_unavailable`; the revision registered but not
 verified on any online member's current connection is
 `sandbox.template_image_missing`. `sandbox.pool_full`,
 `sandbox.pool_unavailable`, `sandbox.member_quota` and `sandbox.share_quota`
-may carry `skipped: ["template_startup" | "template_unavailable" |
-"lease_policy" | "vm_size"]`: some hosts you can see were excluded for that
-static reason, for example "full among hosts that have your template; some
-other hosts lack it". `template_startup` means the revision has a start
-command and some hosts' daemons do not run start/ready commands; such a
-revision is placed only on hosts that do, and a pool with none of them is
-`sandbox.pool_no_compatible_host` (a direct host target is
-`UNSUPPORTED_CAPABILITY`). It never
-carries counts and never reflects a foreign member's online status. Only hosts
-your session or key can see are evaluated.
+may carry `skipped: ["template_unavailable" | "lease_policy" | "vm_size" |
+"credential_policy"]` when visible hosts were excluded for a static reason.
+For example, all hosts with the requested template may be full while others
+satisfy the resource requirements. Only hosts your session or key can see
+are evaluated. The reasons omit host counts and foreign online status.
 
 Create resolves each optional `cpuCount` / `memoryMiB` / `diskGiB` override from the selected
 revision before checking any candidate. A valid large VM can consume the whole
@@ -145,7 +140,7 @@ between the read and request, or refuse requested credentials/lease policy.
 - `hosts`: only YOUR OWN member hosts, only with `hosts:read`, after the key's
   host allowlist: budgets, reservations, storage pools, member caps, `fits`,
   `dominantShareAfter` (the ranking value) and `excludedBy`
-  (`template_startup`, `template_unavailable`, `lease_policy`, `vm_size`,
+  (`nested_virt`, `template_unavailable`, `lease_policy`, `vm_size`,
   `draining`, `offline` or
   `reserved`). A template you cannot resolve is `sandbox.template_not_found`.
 

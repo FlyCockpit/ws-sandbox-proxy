@@ -7867,7 +7867,7 @@ mod tests {
             message
                 .starts_with("egress enforcement unavailable; this host cannot create sandboxes: ")
                 && message.contains("the fake runtime never enforces egress policies")
-                && message.contains("incus 6.14 or later"),
+                && message.contains("incus 7.4 or later"),
             "{message}"
         );
         let unsupported = sandbox_runtime::UnsupportedRuntime;

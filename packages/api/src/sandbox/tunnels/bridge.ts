@@ -13,9 +13,6 @@ export type TunnelHostLink = {
   reconciledAt: number;
   /** The session's hello advertised a verified tunnel client. */
   capable: boolean;
-  /** The daemon records tunnel plans (hello `tunnelPorts`): it takes a
-   * launch's declared ports and `tunnel.ports`. */
-  plan: boolean;
   send(frame: TunnelApplyV11 | TunnelClearV11 | TunnelPortsV11): boolean;
 };
 

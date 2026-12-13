@@ -412,7 +412,7 @@ export class TunnelController {
       live.add(sandbox.id);
       if (held.has(sandbox.id)) continue;
       const link = bridge.link(sandbox.sandboxHostId);
-      if (!link?.plan) continue;
+      if (!link) continue;
       const last = this.portsSent.get(sandbox.id);
       if (
         last &&

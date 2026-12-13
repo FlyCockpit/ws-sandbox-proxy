@@ -116,10 +116,9 @@ link you gave them: `DELETE /v1/sandboxes/{id}/tunnel/links/{linkId}` (scope
 - **Who:** the owner or an API key with `sandboxes:tunnel` (the same
   per-account budget as expose, close and link mints). Adding the first port
   on a running workload enables tunnels if its node has a verified tunnel
-  client and supports live enablement. If the API returns
-  `tunnel_live_ports_unsupported`, update the host daemon and its Incus CLI
-  so it can use `incus query --header` and `--data-file` to enable live ports,
-  then retry. Launch-time declarations continue to use the launch plan.
+  client and can stream conditional ACL updates. If it returns
+  `tunnel_live_ports_unsupported`, use Incus 7.4 or later for both the
+  daemon and CLI. Launch-time declarations use the launch plan.
   A tunnel-enabled sandbox can still change its ports while stopped or
   offloaded. Every change is one
   transaction that re-checks the caller's authority, bumps the sandbox's

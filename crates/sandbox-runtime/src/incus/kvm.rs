@@ -612,22 +612,7 @@ impl SandboxRuntime for IncusKvmRuntime {
     }
 
     fn supports_live_tunnel_ports(&self) -> bool {
-        // Hello qualifies the CLI itself. A temporary failure to reach
-        // Incus must not freeze the offer off for this relay connection.
-        self.client
-            .run_bounded(
-                &["query", "--help"],
-                false,
-                std::time::Duration::from_secs(3),
-            )
-            .is_ok_and(|out| {
-                out.exit_code == 0
-                    && ["--header", "--data-file"].iter().all(|flag| {
-                        out.stdout
-                            .split_ascii_whitespace()
-                            .any(|word| word == *flag)
-                    })
-            })
+        self.client.supports_conditional_queries()
     }
 
     fn update_tunnel_ports(

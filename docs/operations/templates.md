@@ -1108,13 +1108,11 @@ sandbox into a new revision of its template (or another template you own).
 
 ### Host capability of captured revisions
 
-Every revision a capture or build publishes records
-`requiredCapabilities: ["image.bootIdentity"]` (shown on the revision in `/v1`
-and as **Needs an updated host** in the dashboard). The server sets it; no
-request can set or clear it. A registered image inherits the requirement when
-wssp ever published the same fingerprint. Placement creates sandboxes from such
-a revision only on hosts whose current connection admitted the capability; see
-`docs/guide/hosts.md` (Host updates and template images).
+Every revision published by capture or build records
+`requiredCapabilities: ["image.bootIdentity"]` in `/v1`. A registered
+image inherits the requirement when wssp has published the same fingerprint.
+Every supported workload daemon gives a new sandbox its own identity when
+it boots a published image. See [Host updates and template images](../guide/hosts.md#host-updates-and-template-images).
 
 ## Image store
 

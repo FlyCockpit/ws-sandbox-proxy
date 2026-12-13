@@ -16,21 +16,13 @@ use super::dns::{FakeDnsOutcome, FakeDnsRecord, FakeDnsTransport, unix_now};
 use super::network::{
     dns_lease_fence_tag, dns_rule_tag, policy_hash_hex, sandbox_network_names, test_plan,
 };
-use super::shim_tests::{DnsTestClock, client_for_with_log};
+use super::shim_tests::{DnsTestClock, client_for_with_log, seed_unconfirmed_fence_release};
 use crate::r#trait::SandboxRuntime;
 
-// These historical fault histories include accepted, deferred per-rule daemon
-// requests. Keep exercising their upgrade recovery even when a phase is clean.
 fn runtime_for(mode: &str) -> (super::kvm::IncusKvmRuntime, std::path::PathBuf) {
-    let (mut runtime, log) = super::shim_tests::runtime_for(mode);
-    runtime.client_mut().force_legacy_dns_recovery = true;
+    let (runtime, log) = super::shim_tests::runtime_for(mode);
+    seed_unconfirmed_fence_release(runtime.client(), "sbx-1");
     (runtime, log)
-}
-
-fn legacy_client(binary: impl Into<String>, project: impl Into<String>) -> IncusClient {
-    let mut client = IncusClient::new(binary, project);
-    client.force_legacy_dns_recovery = true;
-    client
 }
 
 const SERVER: Ipv4Addr = Ipv4Addr::new(128, 66, 2, 53);
@@ -49,12 +41,15 @@ fn domain_policy(domains: &[&str], cidrs: &[&str]) -> (EgressPolicy, String) {
     (policy, hash)
 }
 
-/// A client whose sandbox network+ACL were applied (deny-all plan).
+/// The per-identity recovery tests begin with an unfinished fence release.
 fn applied_client(mode: &str, sandbox_id: &str) -> (IncusClient, std::path::PathBuf) {
-    let (mut client, log) = client_for_with_log(mode);
-    // These cases reproduce pre-batching request histories, including late
-    // identity-specific daemon requests that remain recoverable after upgrade.
-    client.force_legacy_dns_recovery = true;
+    let (client, log) = clean_applied_client(mode, sandbox_id);
+    seed_unconfirmed_fence_release(&client, sandbox_id);
+    (client, log)
+}
+
+fn clean_applied_client(mode: &str, sandbox_id: &str) -> (IncusClient, std::path::PathBuf) {
+    let (client, log) = client_for_with_log(mode);
     client
         .apply_sandbox_network(&test_plan(sandbox_id))
         .expect("apply");
@@ -104,7 +99,7 @@ fn acl_egress(log: &Path, acl: &str) -> String {
 
 /// Land accepted daemon requests at a controlled point in a fault history.
 fn apply_queued_acl_adds(statedir: &Path) -> usize {
-    let client = legacy_client(statedir.join("incus").to_str().unwrap(), "default");
+    let client = IncusClient::new(statedir.join("incus").to_str().unwrap(), "default");
     let queued: Vec<_> = fs::read_dir(statedir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -135,7 +130,7 @@ fn apply_queued_acl_adds(statedir: &Path) -> usize {
 /// = `queue`) at a controlled point. Like the delayed applier, a removal
 /// whose rule is already gone is a no-op.
 fn apply_queued_acl_removes(statedir: &Path) -> usize {
-    let client = legacy_client(statedir.join("incus").to_str().unwrap(), "default");
+    let client = IncusClient::new(statedir.join("incus").to_str().unwrap(), "default");
     let queued: Vec<_> = fs::read_dir(statedir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -206,8 +201,7 @@ fn applied_client_with_cidrs(
     sandbox_id: &str,
     cidrs: &[&str],
 ) -> (IncusClient, std::path::PathBuf) {
-    let (mut client, log) = client_for_with_log(mode);
-    client.force_legacy_dns_recovery = true;
+    let (client, log) = client_for_with_log(mode);
     let (policy, hash) = domain_policy(&[], cidrs);
     let mut plan = super::network::compile_network_plan(
         sandbox_id,
@@ -223,6 +217,7 @@ fn applied_client_with_cidrs(
     .expect("plan compiles");
     plan.binding = test_plan(sandbox_id).binding;
     client.apply_sandbox_network(&plan).expect("apply");
+    seed_unconfirmed_fence_release(&client, sandbox_id);
     (client, log)
 }
 
@@ -802,7 +797,7 @@ fn reconnect_after_a_committed_refresh_verifies() {
     // domain A drops .10 and gains .20; B is untouched (rules retained in
     // place, so live order is B's rules before A's new ones).
     let statedir = log.parent().expect("log parent").to_path_buf();
-    let mut client = legacy_client(
+    let mut client = IncusClient::new(
         statedir.join("incus").to_string_lossy().into_owned(),
         "default".to_string(),
     );
@@ -1475,7 +1470,7 @@ fn interrupted_revocation_is_never_restored_by_a_transient_retry() {
         .expect("old state survives");
     assert!(old_state.contains("128.66.0.7"), "{old_state}");
     // RESTART: a fresh client over the same host state.
-    let mut restarted = legacy_client(client.binary.clone(), "default".to_string());
+    let mut restarted = IncusClient::new(client.binary.clone(), "default".to_string());
     restarted.state_dir = Some(statedir.join("host-state"));
     // Transient failure on the retry: WITHOUT the marker, plan_refresh would
     // retain the old grant and REINSTALL its allow rules.
@@ -1538,7 +1533,7 @@ fn reconnect_refuses_readiness_while_a_revocation_is_pending() {
     assert!(marker_path.exists(), "durable revocation marker");
     // RESTART + recovery/readiness verification (NOT another refresh): the
     // pending marker must refuse the Ready gate.
-    let mut restarted = legacy_client(client.binary.clone(), "default".to_string());
+    let mut restarted = IncusClient::new(client.binary.clone(), "default".to_string());
     restarted.state_dir = Some(statedir.join("host-state"));
     let err = restarted
         .verify_provisioned_enforcement("sbx-1")
@@ -1728,7 +1723,7 @@ fn successive_interrupted_refreshes_keep_the_full_revocation_set() {
     // RESTART, second interruption: the name resolves a NEW address; this
     // retry denies nothing, yet publication fails again. The earlier
     // revocation must survive (union, not overwrite).
-    let mut restarted = legacy_client(client.binary.clone(), "default".to_string());
+    let mut restarted = IncusClient::new(client.binary.clone(), "default".to_string());
     restarted.state_dir = Some(statedir.join("host-state"));
     transport.script(
         "grants.example.com",
@@ -2152,7 +2147,7 @@ fn an_unreadable_revocation_marker_refuses_mutation() {
     // Corrupt the marker: invalid UTF-8.
     fs::write(&marker_path, [0xffu8, 0xfe, 0xfd]).unwrap();
     // RESTART + transient retry: the refresh must REFUSE to mutate.
-    let mut restarted = legacy_client(client.binary.clone(), "default".to_string());
+    let mut restarted = IncusClient::new(client.binary.clone(), "default".to_string());
     restarted.state_dir = Some(statedir.join("host-state"));
     transport.script("grants.example.com", [FakeDnsOutcome::TransportError]);
     let before = log_lines(&log).len();
@@ -2220,7 +2215,7 @@ fn an_unstatable_revocation_marker_fails_readiness_closed() {
     let mut perms = fs::metadata(&marker_dir).unwrap().permissions();
     perms.set_mode(0o000);
     fs::set_permissions(&marker_dir, perms.clone()).unwrap();
-    let mut restarted = legacy_client(client.binary.clone(), "default".to_string());
+    let mut restarted = IncusClient::new(client.binary.clone(), "default".to_string());
     restarted.state_dir = Some(statedir.join("host-state"));
     // C37 R5: an unstatable marker is unavailable evidence — readiness
     // still refuses (fail closed), but the observation is INCONCLUSIVE
@@ -3321,82 +3316,25 @@ fn shim_rejects_the_at_stdin_data_form() {
     assert_eq!(raw_dnsmasq(&log, &network), before, "nothing was published");
 }
 
-/// E-26: an incus CLI older than 7.4 has no `query --data-file`. It rejects
-/// the flag while parsing arguments (no request sent), and an in-bound
-/// small policy is retried as an inline `-d <json>` body that publishes and
-/// reads back exactly.
 #[test]
-fn publication_without_data_file_falls_back_to_an_inline_body() {
+fn publication_without_data_file_fails_without_retrying_inline() {
     let (client, log) = applied_client("running", "sbx-1");
-    let (network, _acl) = sandbox_network_names("sbx-1");
-    fs::write(
-        log.parent()
-            .expect("statedir")
-            .join("cli-without-data-file"),
-        "",
-    )
-    .expect("old cli knob");
-    let answers = vec![(
-        "example.com".to_string(),
-        vec![Ipv4Addr::new(128, 66, 1, 7)],
-    )];
-    let content = super::dns::render_dnsmasq_config(&answers, 60);
-    let before = log_lines(&log).len();
-    client
-        .publish_dnsmasq_config_within(&network, &content, Some(Duration::from_secs(20)))
-        .expect("inline publication on a pre-7.4 CLI");
-    assert_eq!(raw_dnsmasq(&log, &network), content, "readback is exact");
-    client
-        .clone()
-        .publish_dnsmasq_config_within(&network, &content, Some(Duration::from_secs(20)))
-        .expect("cached inline publication on a cloned client");
-    let window = &log_lines(&log)[before..];
-    let publishes: Vec<&String> = window
-        .iter()
+    let (network, _) = sandbox_network_names("sbx-1");
+    fs::write(log.parent().unwrap().join("cli-without-data-file"), "").unwrap();
+    let before = raw_dnsmasq(&log, &network);
+    let calls = log_lines(&log).len();
+    let error = client
+        .publish_dnsmasq_config_within(&network, "server=/example.com/", None)
+        .expect_err("a streamed body is required");
+    assert_eq!(error.code, SandboxErrorCode::HostRuntimeUnsupported);
+    assert_eq!(raw_dnsmasq(&log, &network), before);
+    let publications: Vec<_> = log_lines(&log)
+        .into_iter()
+        .skip(calls)
         .filter(|line| is_dns_publish(line, &network))
         .collect();
-    assert_eq!(
-        publishes.len(),
-        3,
-        "two publications: one rejected data-file attempt, then two inline spawns: {window:?}"
-    );
-    assert!(publishes[0].contains(" --data-file - "), "{window:?}");
-    for publish in &publishes[1..] {
-        assert!(
-            publish.contains(" -d {") && !publish.contains("--data-file"),
-            "{window:?}"
-        );
-    }
-}
-
-/// E-26: on a pre-7.4 CLI a body past `INLINE_QUERY_BODY_MAX` cannot travel
-/// at all; it fails closed with a message naming the requirement, and is
-/// never put on argv.
-#[test]
-fn oversize_publication_without_data_file_fails_closed() {
-    let (client, log) = applied_client("running", "sbx-1");
-    let (network, _acl) = sandbox_network_names("sbx-1");
-    fs::write(
-        log.parent()
-            .expect("statedir")
-            .join("cli-without-data-file"),
-        "",
-    )
-    .expect("old cli knob");
-    let before_raw = raw_dnsmasq(&log, &network);
-    let content = "x".repeat(super::client::INLINE_QUERY_BODY_MAX + 1);
-    let before = log_lines(&log).len();
-    let err = client
-        .publish_dnsmasq_config_within(&network, &content, None)
-        .expect_err("cannot carry the body");
-    assert_eq!(err.code, SandboxErrorCode::Internal, "{err}");
-    assert!(err.message.contains("Incus 7.4"), "{err}");
-    assert_eq!(raw_dnsmasq(&log, &network), before_raw, "unchanged");
-    let window = &log_lines(&log)[before..];
-    assert!(
-        !window.iter().any(|line| line.contains(" -d ")),
-        "the oversize body never reaches argv: {window:?}"
-    );
+    assert_eq!(publications.len(), 1);
+    assert!(publications[0].contains(" --data-file - "));
 }
 
 #[test]
@@ -5822,7 +5760,7 @@ fn a_restarted_daemon_settles_expired_obligations_and_rearms_live_grants() {
     // Re-TTL the grants: a expires in 40s, b in 75s. Same addresses, same
     // identities — only the lease obligations change.
     let statedir = log.parent().expect("statedir").to_path_buf();
-    let mut client = legacy_client(
+    let mut client = IncusClient::new(
         statedir.join("incus").to_string_lossy().into_owned(),
         "default".to_string(),
     );
@@ -6465,7 +6403,7 @@ fn recovery_refuses_to_ratify_acl_drift() {
     runtime.create_bound(&request).expect("create");
     let (_network, acl) = sandbox_network_names("sbx-1");
     let statedir = log.parent().expect("statedir").to_path_buf();
-    let mut client = legacy_client(
+    let mut client = IncusClient::new(
         statedir.join("incus").to_string_lossy().into_owned(),
         "default".to_string(),
     );
@@ -6588,7 +6526,7 @@ fn a_settled_expiry_commits_the_lifecycle_transition() {
     runtime.create_bound(&request).expect("create");
     let (_network, acl) = sandbox_network_names("sbx-1");
     let statedir = log.parent().expect("statedir").to_path_buf();
-    let mut client = legacy_client(
+    let mut client = IncusClient::new(
         statedir.join("incus").to_string_lossy().into_owned(),
         "default".to_string(),
     );
@@ -7543,7 +7481,7 @@ fn an_initial_grant_is_fenced_at_expiry_when_its_withdrawal_fails() {
         serde_json::to_string_pretty(&expired).unwrap(),
     )
     .unwrap();
-    let mut daemon = legacy_client(
+    let mut daemon = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -7632,7 +7570,7 @@ fn a_covering_static_cidr_suppresses_the_initial_expiry_fence() {
         serde_json::to_string_pretty(&expired).unwrap(),
     )
     .unwrap();
-    let mut daemon = legacy_client(
+    let mut daemon = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -8035,7 +7973,7 @@ fn a_cancelled_revocation_still_fences_the_destination() {
     // fence — no residue.
     fs::remove_file(statedir.join("fail-acl-allow-remove")).unwrap();
     fs::remove_file(statedir.join("slow-acl-removals")).unwrap();
-    let mut recovered = legacy_client(
+    let mut recovered = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -8154,7 +8092,7 @@ fn an_interrupted_initial_allow_is_fenced_journaled_and_never_effective() {
     // unresolved mutation becomes a STANDING fence obligation and the
     // create succeeds. The old destination is never effective (the
     // standing fence denies it) and generation 1 stays tombstoned.
-    let mut daemon = legacy_client(
+    let mut daemon = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -9262,7 +9200,7 @@ fn a_deferred_allow_landing_after_recreate_never_becomes_effective() {
     // TEARDOWN the rolled-back sandbox and recreate BEFORE the deferred
     // apply fires: the marker survives the teardown, and the recreate
     // reconciles the unresolved mutation into a standing fence.
-    let mut daemon = legacy_client(
+    let mut daemon = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -9305,7 +9243,7 @@ fn a_deferred_allow_landing_after_recreate_never_becomes_effective() {
     // EXPLICITLY AUTHORIZES the destination suppresses the fence — and
     // the obligation itself survives (only positive withdrawal evidence
     // retires it).
-    let mut daemon_free = legacy_client(
+    let mut daemon_free = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -9338,7 +9276,7 @@ fn a_deferred_allow_landing_after_recreate_never_becomes_effective() {
             })),
         "authorization suppresses the fence, never the obligation: {marker}"
     );
-    let mut daemon_post = legacy_client(
+    let mut daemon_post = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -9381,7 +9319,7 @@ fn a_deferred_allow_landing_after_recreate_never_becomes_effective() {
     );
     // Inverse: a CLEAN teardown/recreate (no unresolved mutations beyond
     // the standing obligation) stays plainly usable.
-    let mut daemon2 = legacy_client(
+    let mut daemon2 = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -9411,7 +9349,7 @@ fn a_deferred_allow_landing_after_recreate_never_becomes_effective() {
     // preserved identity retires it, and the old allow vanished with the
     // torn-down ACL — no evidence exists.
     *answers.lock().unwrap() = vec![std::net::IpAddr::V4(Ipv4Addr::new(128, 66, 0, 7))];
-    let mut daemon3 = legacy_client(
+    let mut daemon3 = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -9467,7 +9405,7 @@ fn a_deferred_allow_landing_after_recreate_never_becomes_effective() {
         serde_json::to_string_pretty(&expired).unwrap(),
     )
     .unwrap();
-    let mut daemon4 = legacy_client(
+    let mut daemon4 = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -9503,7 +9441,7 @@ fn a_deferred_allow_landing_after_recreate_never_becomes_effective() {
     // (the expired reauthorization's): only evidence for the PRESERVED
     // identity may retire the obligation.
     *answers.lock().unwrap() = vec![std::net::IpAddr::V4(Ipv4Addr::new(128, 66, 0, 8))];
-    let mut daemon5 = legacy_client(
+    let mut daemon5 = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -9775,7 +9713,7 @@ fn a_revocation_without_pending_mutations_still_blocks_readiness() {
     );
     // A restart (fresh client, same state dir) refuses identically — the
     // decision is durable, not in-memory.
-    let mut restarted = legacy_client(client.binary.clone(), "default".to_string());
+    let mut restarted = IncusClient::new(client.binary.clone(), "default".to_string());
     restarted.state_dir = Some(statedir.join("host-state"));
     let err = restarted
         .verify_provisioned_enforcement("sbx-1")
@@ -9884,7 +9822,7 @@ fn a_crash_between_fence_releases_reissues_under_a_fresh_epoch() {
     // expiry attempt: the release is journaled, the removal is killed at
     // the round deadline, and the attempt fails. Releasing the barrier
     // must produce a fresh-epoch fence install before the grant retires.
-    let (client, log) = applied_client("running", "sbx-1");
+    let (client, log) = clean_applied_client("running", "sbx-1");
     let (_network, acl) = sandbox_network_names("sbx-1");
     let (policy, hash) = domain_policy(&["a.example.com"], &[]);
     bind_recorded_policy(&log, "sbx-1", &hash);
@@ -10356,7 +10294,7 @@ fn a_failed_initial_settlement_still_retries_autonomously() {
     )
     .unwrap();
     fs::write(statedir.join("fail-acl-read"), "50").unwrap();
-    let mut daemon = legacy_client(
+    let mut daemon = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -11327,7 +11265,7 @@ fn a_crashed_first_issuance_never_reuses_its_identity_across_recreate() {
     // Teardown preserves the journal (C36 r22 F2); the recreate
     // reconciles the unresolved mutation into a STANDING obligation
     // carrying the ORIGINAL identity.
-    let mut daemon = legacy_client(
+    let mut daemon = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -11380,7 +11318,7 @@ fn a_crashed_first_issuance_never_reuses_its_identity_across_recreate() {
         serde_json::to_string_pretty(&expired).unwrap(),
     )
     .unwrap();
-    let mut daemon2 = legacy_client(
+    let mut daemon2 = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -11412,7 +11350,7 @@ fn a_crashed_first_issuance_never_reuses_its_identity_across_recreate() {
     // standing obligation here and nothing protects the destination when
     // the deferred original lands.)
     *answers.lock().unwrap() = vec![std::net::IpAddr::V4(Ipv4Addr::new(128, 66, 0, 8))];
-    let mut daemon3 = legacy_client(
+    let mut daemon3 = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -11559,7 +11497,7 @@ fn a_crashed_first_issuance_never_reuses_its_identity_across_recreate() {
     // autonomous boundary must enforce it against the uncommitted
     // identity (pre-r32 it skipped the generation mismatch and the
     // denied destination stayed reachable until the TTL).
-    let mut daemon4 = legacy_client(
+    let mut daemon4 = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "default".to_string(),
     );
@@ -14412,7 +14350,7 @@ fn dns_recovery_never_adopts_another_projects_lease_ledger() {
     // runs startup recovery: the foreign ledger is left exactly as
     // found — never adopted, never purged — and its absence in the
     // tenant's own project is not an error.
-    let mut tenant = legacy_client(
+    let mut tenant = IncusClient::new(
         statedir.join("incus").to_str().unwrap(),
         "tenant".to_string(),
     );
@@ -16578,8 +16516,7 @@ fn a_refresh_expired_after_commit_lock_does_not_persist() {
 /// recovery path. These cases use production's atomic policy publication path.
 #[test]
 fn atomic_acl_policy_batches_thirty_domains_and_rotation_without_partial_rules() {
-    let (mut client, log) = applied_client("running", "sbx-1");
-    client.force_legacy_dns_recovery = false;
+    let (client, log) = clean_applied_client("running", "sbx-1");
     let names: Vec<String> = (0..30).map(|n| format!("d{n}.example.com")).collect();
     let (policy, hash) = domain_policy(&names.iter().map(String::as_str).collect::<Vec<_>>(), &[]);
     bind_recorded_policy(&log, "sbx-1", &hash);
@@ -16635,8 +16572,7 @@ fn atomic_acl_policy_batches_thirty_domains_and_rotation_without_partial_rules()
 
 #[test]
 fn atomic_acl_rotation_retires_superseded_leases_across_multiple_ttls() {
-    let (mut client, log) = applied_client("running", "sbx-1");
-    client.force_legacy_dns_recovery = false;
+    let (mut client, log) = clean_applied_client("running", "sbx-1");
     let clock = super::shim_tests::DnsTestClock::install(&mut client);
     let (policy, hash) = domain_policy(&["rotate.example.com"], &[]);
     bind_recorded_policy(&log, "sbx-1", &hash);
@@ -16687,8 +16623,7 @@ fn atomic_acl_rotation_retires_superseded_leases_across_multiple_ttls() {
 #[test]
 fn atomic_acl_policy_refuses_static_and_duplicate_drift_without_ratification() {
     for duplicate in [false, true] {
-        let (mut client, log) = applied_client("running", "sbx-1");
-        client.force_legacy_dns_recovery = false;
+        let (client, log) = clean_applied_client("running", "sbx-1");
         let (policy, hash) = domain_policy(&["grants.example.com"], &[]);
         bind_recorded_policy(&log, "sbx-1", &hash);
         let transport = FakeDnsTransport::new();
@@ -16742,8 +16677,7 @@ fn atomic_acl_policy_refuses_static_and_duplicate_drift_without_ratification() {
 
 #[test]
 fn atomic_acl_timeout_is_bounded_journaled_and_recovers_without_partial_publication() {
-    let (mut client, log) = applied_client("running", "sbx-1");
-    client.force_legacy_dns_recovery = false;
+    let (mut client, log) = clean_applied_client("running", "sbx-1");
     let (policy, hash) = domain_policy(&["grants.example.com"], &[]);
     bind_recorded_policy(&log, "sbx-1", &hash);
     let transport = FakeDnsTransport::new();
@@ -16808,8 +16742,7 @@ fn atomic_acl_timeout_is_bounded_journaled_and_recovers_without_partial_publicat
 
 #[test]
 fn atomic_acl_grants_expire_without_a_renewal_pass() {
-    let (mut client, log) = applied_client("running", "sbx-1");
-    client.force_legacy_dns_recovery = false;
+    let (mut client, log) = clean_applied_client("running", "sbx-1");
     let clock = super::shim_tests::DnsTestClock::install(&mut client);
     let (policy, hash) = domain_policy(&["grants.example.com"], &[]);
     bind_recorded_policy(&log, "sbx-1", &hash);
@@ -16846,43 +16779,8 @@ fn atomic_acl_grants_expire_without_a_renewal_pass() {
 }
 
 #[test]
-fn atomic_acl_old_cli_parser_refusal_keeps_supported_legacy_enforcement() {
-    let (mut client, log) = client_for_with_log("running");
-    fs::write(log.parent().unwrap().join("cli-without-query-headers"), "").unwrap();
-    client.apply_sandbox_network(&test_plan("sbx-1")).unwrap();
-    assert!(!client.supports_atomic_acl_updates());
-    client.force_legacy_dns_recovery = false;
-    let (policy, hash) = domain_policy(&["grants.example.com"], &[]);
-    bind_recorded_policy(&log, "sbx-1", &hash);
-    let transport = FakeDnsTransport::new();
-    transport.script(
-        "grants.example.com",
-        [FakeDnsOutcome::Answer(vec![FakeDnsRecord::A(
-            Ipv4Addr::new(128, 66, 0, 7),
-            300,
-        )])],
-    );
-    let before = log_lines(&log).len();
-    refresh(&client, "sbx-1", &policy, &hash, &transport).unwrap();
-    assert!(
-        !log_lines(&log)[before..]
-            .iter()
-            .any(|line| line.contains("-X PUT")),
-        "do not repeatedly probe a known old CLI"
-    );
-    let (_, acl) = sandbox_network_names("sbx-1");
-    assert_eq!(
-        acl_egress(&log, &acl)
-            .lines()
-            .filter(|line| line.contains("destination=128.66.0.7/32"))
-            .count(),
-        4
-    );
-}
-
-#[test]
 fn atomic_acl_body_above_the_argv_limit_uses_stdin() {
-    let (client, log) = applied_client("running", "sbx-1");
+    let (client, log) = clean_applied_client("running", "sbx-1");
     let (_, acl) = sandbox_network_names("sbx-1");
     let rules: Vec<serde_json::Value> = (0..1000)
         .map(|n| {

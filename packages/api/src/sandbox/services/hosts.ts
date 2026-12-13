@@ -60,7 +60,7 @@ import {
   tryFinalizeTombstonedHost,
 } from "../host-admission";
 import { hostCredentialLabels } from "../host-audit";
-import { admittedHostCapabilities } from "../host-capabilities";
+import { publishedImageCapabilities } from "../host-capabilities";
 import { auditHostDrain, setHostDrainInTransaction } from "../host-drain";
 import { readHostExpiryObservation } from "../host-expiry-observation";
 import { hostRelayStatus, hostRelayStatusSelect } from "../host-relay-status";
@@ -146,6 +146,7 @@ const hostSelect = {
   daemonMemoryBudgetMiB: true,
   daemonMaxCpuCount: true,
   admissionEpoch: true,
+  admissionRuntime: true,
   admissionReportedAt: true,
   daemonSchedulable: true,
   liveCount: true,
@@ -188,6 +189,7 @@ function hostView(
     daemonMemoryBudgetMiB,
     daemonMaxCpuCount,
     admissionEpoch,
+    admissionRuntime,
     admissionReportedAt,
     connectionEpoch,
     inventoryAcknowledgedEpoch,
@@ -262,7 +264,10 @@ function hostView(
     nestedVirt,
     nestedVirtForOthers: nestedVirt && features.nestedVirtForOthers === true,
     // Same currency as nesting: only this admitted connection's report.
-    hostCapabilities: nestedCurrent ? admittedHostCapabilities(features) : [],
+    hostCapabilities:
+      nestedCurrent && (admissionRuntime === "FAKE" || admissionRuntime === "INCUS_KVM")
+        ? publishedImageCapabilities()
+        : [],
     ...(nestedVirtReason === undefined ? {} : { nestedVirtReason }),
     updateOnly: relayUpdateOnly,
     relayStatus: hostRelayStatus(row),

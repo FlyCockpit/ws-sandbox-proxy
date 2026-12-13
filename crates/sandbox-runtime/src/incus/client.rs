@@ -671,13 +671,6 @@ pub struct IncusClient {
     pub(crate) inspection_permit: Option<std::sync::Arc<crate::RuntimePermit>>,
     /// FIFO serialization for whole-ACL CLI rewrites, shared by clones.
     pub(crate) acl_edits: AclEditQueues,
-    /// 0 unknown, 1 old CLI without query headers, 2 conditional PUT supported.
-    pub(crate) acl_update_mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
-    /// Exercise recovery of pre-batching, per-identity journal histories even
-    /// when a test starts from a clean ACL. Production selects this path only
-    /// while unresolved mutation/fence obligations exist.
-    #[cfg(test)]
-    pub(crate) force_legacy_dns_recovery: bool,
     /// Operation-scoped expected binding, supplied by storage-aware callers.
     pub(crate) expected_root: Option<crate::RootDisk>,
     /// Requirement supplied by the daemon for this operation, never an image.
@@ -742,9 +735,6 @@ pub struct IncusClient {
     pub reboot_settle: Duration,
     /// Default supervised-command bound when `timeout_ms` is omitted.
     pub command_timeout: Duration,
-    /// query body mode: 0 unknown, 1 pre-7.4 inline-only, 2 data-file capable.
-    /// Clones share the detection; no extra version/probe process is needed.
-    pub(crate) query_body_mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
     pub(crate) dns_priority: super::dns_refresh::DnsPriorityRegistry,
     /// Durable host-side state (pending network cleanups). Tests point this at
     /// a scratch directory; production resolves the data dir per invocation.
@@ -1532,9 +1522,6 @@ impl IncusClient {
             host_children: Default::default(),
             inspection_permit: None,
             acl_edits: Default::default(),
-            acl_update_mode: Default::default(),
-            #[cfg(test)]
-            force_legacy_dns_recovery: false,
             expected_root: None,
             expected_nested_virt: None,
             nested_virt_consent: None,
@@ -1566,7 +1553,6 @@ impl IncusClient {
             unbounded_timeout: None,
             reboot_settle: REBOOT_SETTLE,
             command_timeout: Duration::from_secs(120),
-            query_body_mode: Default::default(),
             dns_priority: Default::default(),
             state_dir: None,
             host_routes: None,
@@ -4525,19 +4511,24 @@ impl IncusClient {
         self.query_patch_timed(path, body, self.host_call_timeout())
     }
 
-    /// Caller-bounded PATCH (C36 r17 F3).
-    ///
-    /// E-26: `incus query` has never read stdin for `-d @-` — every release
-    /// from 6.0 through 7.5.1 json-decodes the `-d` value and otherwise sends
-    /// it as a JSON string, so `@-` reached the daemon as the body `"@-"`
-    /// (HTTP 400 "cannot unmarshal string into Go value of type
-    /// api.NetworkPut"). The only stdin form is `--data-file -`, added in
-    /// Incus 7.4.0. So the body goes on stdin via `--data-file -` first;
-    /// a CLI older than 7.4 rejects the unknown flag during argument parsing,
-    /// before it connects to the daemon (no request is sent), and the body
-    /// is then retried inline as `-d <json>` when it fits
-    /// `INLINE_QUERY_BODY_MAX`. A larger body on such a CLI fails closed.
-    /// Both attempts share the one caller deadline.
+    /// Both Incus flags must be available on the configured CLI.
+    pub(super) fn supports_conditional_queries(&self) -> bool {
+        self.read_bounded(
+            &["query", "--help"],
+            self.agent_timeout.min(Duration::from_secs(3)),
+            8192,
+        )
+        .is_ok_and(|out| {
+            out.exit_code == 0
+                && ["--header", "--data-file"].iter().all(|flag| {
+                    out.stdout
+                        .split_ascii_whitespace()
+                        .any(|word| word == *flag)
+                })
+        })
+    }
+
+    /// Caller-bounded PATCH with its JSON body on stdin.
     pub(super) fn query_patch_timed(
         &self,
         path: &str,
@@ -4555,117 +4546,27 @@ impl IncusClient {
         headers: &[&str],
         timeout: Duration,
     ) -> Result<serde_json::Value, RuntimeError> {
-        self.query_body_timed_with_mode(method, path, body, headers, timeout, false)
-    }
-
-    pub(super) fn query_body_timed_with_mode(
-        &self,
-        method: &str,
-        path: &str,
-        body: &str,
-        headers: &[&str],
-        timeout: Duration,
-        require_stream: bool,
-    ) -> Result<serde_json::Value, RuntimeError> {
-        let started = Instant::now();
-        use std::sync::atomic::Ordering;
         let mut args = vec!["query", "--raw", "-X", method];
         for header in headers {
             args.extend(["--header", header]);
         }
-        let attempted = if !require_stream && self.query_body_mode.load(Ordering::Acquire) == 1 {
-            None
-        } else {
-            Some(self.run_with_stdin_timed(
-                &[args.as_slice(), &["--data-file", "-", path]].concat(),
-                body.as_bytes(),
-                false,
-                timeout,
-            )?)
-        };
-        let (out, streamed) = match attempted {
-            Some(out) if !rejects_data_file_flag(&out) => (out, true),
-            _ => {
-                self.query_body_mode.store(1, Ordering::Release);
-                if require_stream {
-                    return Err(RuntimeError::new(
-                        SandboxErrorCode::HostRuntimeUnsupported,
-                        "incus CLI did not send the request because it lacks streamed bodies",
-                    ));
-                }
-                if body.len() > INLINE_QUERY_BODY_MAX {
-                    return Err(RuntimeError::new(
-                        SandboxErrorCode::Internal,
-                        format!(
-                            "incus query {method} needs `--data-file` (Incus 7.4 or newer) for a \
-                         {}-byte request body; this incus CLI only accepts an inline body \
-                         of at most {INLINE_QUERY_BODY_MAX} bytes",
-                            body.len()
-                        ),
-                    ));
-                }
-                let remaining = timeout.saturating_sub(started.elapsed());
-                if remaining.is_zero() {
-                    return Err(RuntimeError::new(
-                        SandboxErrorCode::Timeout,
-                        format!("incus query {method} deadline elapsed before the inline retry"),
-                    ));
-                }
-                (
-                    self.run_bounded(
-                        &[args.as_slice(), &["-d", body, path]].concat(),
-                        false,
-                        remaining,
-                    )?,
-                    false,
-                )
-            }
-        };
-        if !headers.is_empty()
-            && out.exit_code != 0
-            && out.stderr.contains("unknown flag: --header")
+        args.extend(["--data-file", "-", path]);
+        let out = self.run_with_stdin_timed(&args, body.as_bytes(), false, timeout)?;
+        if out.exit_code != 0
+            && (out.stderr.contains("unknown flag: --data-file")
+                || (!headers.is_empty() && out.stderr.contains("unknown flag: --header")))
         {
-            // Flag parsing fails before any daemon request. Retain the
-            // established identity-specific writer on older supported CLIs.
-            self.acl_update_mode.store(1, Ordering::Release);
             return Err(RuntimeError::new(
                 SandboxErrorCode::HostRuntimeUnsupported,
-                "incus CLI does not support conditional ACL updates",
+                "streamed and conditional query writes require Incus 7.4 or later",
             ));
         }
-        let response = parse_query_envelope(&out);
-        // A successful daemon request proves that the CLI parsed these
-        // flags. A child that died early cannot seed positive caches.
-        if matches!(&response, QueryEnvelope::Sync(_)) {
-            if streamed {
-                self.query_body_mode.store(2, Ordering::Release);
-            }
-            if !headers.is_empty() {
-                self.acl_update_mode.store(2, Ordering::Release);
-            }
-        }
-        match response {
+        match parse_query_envelope(&out) {
             QueryEnvelope::Error(err) => Err(api_status_error(err)),
             QueryEnvelope::Sync(metadata) => Ok(metadata),
             QueryEnvelope::Unparseable => Err(host_cli_error("query", &out)),
         }
     }
-}
-
-/// Largest request body `query_patch_timed` passes inline (`-d <json>`) to an
-/// incus CLI without `--data-file` (< 7.4). The kernel caps one argument at
-/// MAX_ARG_STRLEN (32 pages: 128 KiB on 4 KiB-page Linux, never smaller) and
-/// all of argv plus the environment at max(RLIMIT_STACK / 4, 128 KiB).
-/// 96 KiB leaves 32 KiB for the remaining argv and the environment even at
-/// that 128 KiB floor. DNS policies under ~1400 rendered records fit; the
-/// record bound (~280 KiB) needs `--data-file`.
-pub(super) const INLINE_QUERY_BODY_MAX: usize = 96 * 1024;
-
-/// An incus CLI that predates `query --data-file` (added in 7.4.0) fails
-/// flag parsing (cobra/pflag `unknown flag: --data-file`) before RunE, so
-/// the request never reached the daemon and retrying inline is safe.
-fn rejects_data_file_flag(out: &IncusCommandOutput) -> bool {
-    out.exit_code != 0 && out.stderr.contains("unknown flag: --data-file")
 }
 
 /// HR-R5: the Incus CLI translates its messages from the caller's locale
@@ -7343,7 +7244,8 @@ mod tests {
 
     #[test]
     fn concurrent_acl_cli_edits_cannot_overwrite_each_other() {
-        let dir = probe_dir();
+        let dir = unique_temp_path("wssp-query-stdin");
+        fs::create_dir_all(&dir).unwrap();
         let count = dir.join("count");
         fs::write(&count, "0").unwrap();
         // Model the CLI's GET -> PUT, with no daemon-side compare-and-swap.
@@ -7461,120 +7363,6 @@ mod tests {
             "unconfirmed after the deadline: {err}"
         );
         let _ = fs::remove_file(script);
-    }
-
-    // ---- reviewer probes (incus7-query-r1) ----
-    fn probe_dir() -> std::path::PathBuf {
-        let d = unique_temp_path("wssp-probe");
-        fs::create_dir_all(&d).unwrap();
-        d
-    }
-    const OK_ENV: &str = "{\"type\":\"sync\",\"status_code\":200,\"error_code\":0,\"metadata\":{}}";
-
-    #[test]
-    fn unknown_flag_text_with_exit_zero_does_not_fall_back() {
-        let d = probe_dir();
-        let script = fake_incus_script(&format!(
-            "#!/bin/sh\necho \"$*\" >> {log}\necho 'Error: unknown flag: --data-file' >&2\nexit 0\n",
-            log = d.join("calls").display()
-        ));
-        let client = IncusClient::new(script.to_str().unwrap(), "default");
-        let err = client
-            .query_patch_timed("/1.0/networks/n", "{\"config\":{}}", Duration::from_secs(5))
-            .expect_err("exit 0 with no envelope is unparseable");
-        let calls = fs::read_to_string(d.join("calls")).unwrap();
-        assert_eq!(calls.lines().count(), 1, "no retry: {calls}");
-        eprintln!("PROBE A err={err}");
-    }
-
-    #[test]
-    fn daemon_side_unknown_flag_text_after_apply_resends_same_body() {
-        // A first attempt that "applied" and then failed with matching
-        // stderr: the fallback re-sends the IDENTICAL body inline.
-        let d = probe_dir();
-        let script = fake_incus_script(&format!(
-            "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$*\" in *--data-file*) cat >> {applied}; echo 'Error: daemon said unknown flag: --data-file' >&2; exit 1;; esac\nprintf '%s' '{ok}'\n",
-            log = d.join("calls").display(),
-            applied = d.join("applied").display(),
-            ok = OK_ENV
-        ));
-        let client = IncusClient::new(script.to_str().unwrap(), "default");
-        let body = "{\"config\":{\"raw.dnsmasq\":\"a\"}}";
-        client
-            .query_patch_timed("/1.0/networks/n", body, Duration::from_secs(5))
-            .expect("fallback succeeded");
-        let calls = fs::read_to_string(d.join("calls")).unwrap();
-        assert_eq!(calls.lines().count(), 2, "{calls}");
-        assert_eq!(fs::read_to_string(d.join("applied")).unwrap(), body);
-        assert!(calls.lines().nth(1).unwrap().contains(body), "{calls}");
-        eprintln!("PROBE B calls={calls}");
-    }
-
-    #[test]
-    fn shared_deadline_bounds_both_attempts() {
-        let d = probe_dir();
-        let script = fake_incus_script(&format!(
-            "#!/bin/sh\necho \"$*\" >> {log}\ncase \"$*\" in *--data-file*) sleep 1; echo 'Error: unknown flag: --data-file' >&2; exit 1;; esac\nsleep 30\n",
-            log = d.join("calls").display()
-        ));
-        let client = IncusClient::new(script.to_str().unwrap(), "default");
-        let started = Instant::now();
-        let err = client
-            .query_patch_timed(
-                "/1.0/networks/n",
-                "{\"config\":{}}",
-                Duration::from_millis(1800),
-            )
-            .expect_err("second attempt must be killed at the shared deadline");
-        let el = started.elapsed();
-        assert_eq!(err.code, SandboxErrorCode::Timeout, "{err}");
-        assert!(el < Duration::from_millis(2600), "{el:?}");
-        eprintln!("PROBE C elapsed={el:?} err={err}");
-        // Deadline consumed entirely by the first attempt: no second spawn.
-        let d2 = probe_dir();
-        let script2 = fake_incus_script(&format!(
-            "#!/bin/sh\necho \"$*\" >> {log}\nsleep 0.6; echo 'Error: unknown flag: --data-file' >&2; exit 1\n",
-            log = d2.join("calls").display()
-        ));
-        let client2 = IncusClient::new(script2.to_str().unwrap(), "default");
-        let err2 = client2
-            .query_patch_timed(
-                "/1.0/networks/n",
-                "{\"config\":{}}",
-                Duration::from_millis(500),
-            )
-            .expect_err("first attempt killed");
-        assert_eq!(err2.code, SandboxErrorCode::Timeout, "{err2}");
-        let calls2 = fs::read_to_string(d2.join("calls")).unwrap();
-        assert_eq!(calls2.lines().count(), 1, "{calls2}");
-    }
-
-    #[test]
-    fn inline_body_at_the_cap_spawns_and_arrives_intact() {
-        let d = probe_dir();
-        let script = fake_incus_script(&format!(
-            "#!/bin/sh\ncase \"$*\" in *--data-file*) echo 'Error: unknown flag: --data-file' >&2; exit 1;; esac\nprintf '%s' \"$6\" > {got}\nprintf '%s' '{ok}'\n",
-            got = d.join("got").display(),
-            ok = OK_ENV
-        ));
-        let client = IncusClient::new(script.to_str().unwrap(), "default");
-        let prefix = "{\"config\":{\"raw.dnsmasq\":\"";
-        let suffix = "\"}}";
-        let body = format!(
-            "{prefix}{}{suffix}",
-            "x".repeat(INLINE_QUERY_BODY_MAX - prefix.len() - suffix.len())
-        );
-        assert_eq!(body.len(), INLINE_QUERY_BODY_MAX);
-        client
-            .query_patch_timed("/1.0/networks/n", &body, Duration::from_secs(10))
-            .expect("96 KiB inline argv spawns");
-        assert_eq!(fs::read_to_string(d.join("got")).unwrap(), body);
-        let over = format!("{body}x");
-        let err = client
-            .query_patch_timed("/1.0/networks/n", &over, Duration::from_secs(10))
-            .expect_err("one byte over fails closed");
-        assert_eq!(err.code, SandboxErrorCode::Internal);
-        eprintln!("PROBE D over-err={err}");
     }
 }
 

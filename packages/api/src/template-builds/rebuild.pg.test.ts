@@ -166,39 +166,30 @@ describe("rebuild on miss: dedupe (§3.9)", () => {
   });
 });
 
-describe("rebuild on miss: host capabilities (imgcap)", () => {
-  it.each([
-    { label: "an old builder", builder: true, leaseMs: undefined },
-    // Another acceptance refusal never stands in for the capability verdict.
-    { label: "an old non-builder", builder: false, leaseMs: undefined },
-    { label: "an old builder whose lease is too short", builder: true, leaseMs: 600_000 },
-  ])("never starts a rebuild on $label: typed refusal, no row, no wait", async (c) => {
-    const { f, revisionId, pool } = await missingBuiltImage();
-    // The target host was rolled back to a daemon without image.bootIdentity.
-    const host = await db.inspect.sandboxHost.findUniqueOrThrow({ where: { id: f.host.id } });
-    const { bootIdentity: _admitted, ...older } = host.daemonFeatures as Record<string, unknown>;
-    const image = (older.image ?? {}) as Record<string, unknown>;
-    await db.inspect.sandboxHost.update({
-      where: { id: f.host.id },
-      data: {
-        daemonFeatures: { ...older, image: { ...image, build: c.builder } },
-        ...(c.leaseMs === undefined ? {} : { daemonMaxLeaseMs: c.leaseMs }),
-      },
-    });
-    for (const extra of [{}, { waitForCapacityMs: 3_600_000 }])
-      await expect(
-        createSandbox(f.session, {
-          template: "built",
-          poolId: pool.id,
-          idempotencyKey: randomUUID(),
-          ...extra,
-        }),
-      ).rejects.toMatchObject({
-        data: { code: "sandbox.host_capability_missing", capability: "image.bootIdentity" },
-      });
-    expect(await rebuilds(revisionId)).toHaveLength(0);
-    expect(await db.inspect.sandboxCapacityWait.count({ where: { userId: f.id } })).toBe(0);
+it("does not queue a rebuild on the original pool after its only member is disabled", async () => {
+  const { f, sourceBuildId, revisionId, pool } = await missingBuiltImage();
+  const disabled = await db.inspect.sandboxPool.create({
+    data: { userId: f.id, slug: "disabled", label: "Disabled" },
   });
+  await db.inspect.sandboxPoolMember.create({
+    data: {
+      userId: f.id,
+      hostOwnerId: f.id,
+      poolId: disabled.id,
+      sandboxHostId: f.host.id,
+      enabled: false,
+    },
+  });
+  await db.inspect.sandboxTemplateBuild.update({
+    where: { id: sourceBuildId },
+    data: { poolId: disabled.id, requestedHostId: null, targetKey: disabled.id },
+  });
+
+  await expect(createSandbox(f.session, waitCreate(pool.id))).rejects.toMatchObject({
+    data: { code: "sandbox.template_image_unavailable" },
+  });
+  expect(await rebuilds(revisionId)).toHaveLength(0);
+  expect(await db.inspect.sandboxCapacityWait.count({ where: { userId: f.id } })).toBe(0);
 });
 
 describe("rebuild on miss: the template owner's quota (§3.9)", () => {

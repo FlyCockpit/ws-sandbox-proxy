@@ -6,13 +6,12 @@ const member = (
   image: Record<string, boolean> | null,
   openEgress = false,
   guestSudo = true,
-  capable: { egressOpen?: boolean; guestSudo?: boolean } = {},
+  capable: { egressOpen?: boolean } = {},
 ): PoolHostPolicyMember => ({
   hostOwnerId,
   Host: {
     daemonFeatures: {
       egressOpen: capable.egressOpen ?? true,
-      guestSudo: capable.guestSudo ?? true,
       ...(image ? { image } : {}),
     },
     daemonOpenEgressForOthers: openEgress,
@@ -28,7 +27,7 @@ describe("summarizePoolHostPolicy", () => {
       "member",
       "owner",
       [
-        member("owner", open, true, true, { egressOpen: false, guestSudo: false }),
+        member("owner", open, true, false, { egressOpen: false }),
         member("owner", open, true, true),
       ],
       true,

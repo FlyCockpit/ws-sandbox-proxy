@@ -43,12 +43,7 @@ import {
 import { leaseRequestOf, readLockedPathLimit, requireLeaseWithinPolicy } from "../lease-policy";
 import { createSandboxOutboxEvent, sandboxOutboxTransaction } from "../outbox";
 import { lockPoolGraph } from "../pool-locks";
-import {
-  PLACEMENT_STAGES,
-  type PlacementStage,
-  revisionNeedsStartup,
-  selectPoolTarget,
-} from "../pool-placement";
+import { PLACEMENT_STAGES, type PlacementStage, selectPoolTarget } from "../pool-placement";
 import { attributionOf, type PlacementViewer, recordedKeyIdOf, viewerOf } from "../principal-kinds";
 import { hostDatabaseNow, lockCurrentHostEpoch, retireSupersededOperations } from "../relay-fence";
 import { safeOperationError } from "../sensitive-errors";
@@ -191,11 +186,7 @@ type RestoreTarget = {
  * image host capabilities (imgcap I3a: a restore boots its stored disk, whose
  * identity its first boot already set; the runtime skips the identity step). */
 const RESTORE_POOL_STAGES: readonly PlacementStage[] = PLACEMENT_STAGES.filter(
-  (stage) =>
-    stage !== "templateKnown" &&
-    stage !== "templateCurrent" &&
-    stage !== "builder" &&
-    stage !== "hostCapability",
+  (stage) => stage !== "templateKnown" && stage !== "templateCurrent" && stage !== "builder",
 );
 /** Own-host candidates one page of a selection reads. */
 const OWN_HOST_CANDIDATES = 64;
@@ -366,11 +357,6 @@ async function selectRestoreTargetOrNull(
   const root = vmRootChargeGiB(size.diskGiB);
   const now = await hostDatabaseNow(tx);
   const hint = request.target;
-  // Declared tunnel ports ride the restore's dispatch: only daemons that
-  // compile them into the network plan can take it.
-  const tunnelGate = sandbox.tunnelEnabled
-    ? PrismaValue.sql`AND h."daemonTunnelPorts"`
-    : PrismaValue.empty;
   const poolId = hint && "poolId" in hint ? hint.poolId : hint ? null : sandbox.originPoolId;
   // G before any H: the pool path the lease policy reads (own host: the
   // origin pool) and the pool a pool target is placed through.
@@ -395,7 +381,7 @@ async function selectRestoreTargetOrNull(
         SELECT h.id FROM sandbox_host h
         WHERE h."userId" = ${ownerId} AND h.status::text = 'CONNECTED'
           AND h."deletionRequestedAt" IS NULL ${hostFilter} AND h.id > ${after}
-          AND h."daemonDiskOffload" ${tunnelGate}
+          AND h."daemonDiskOffload"
           AND h."daemonMemoryBudgetMiB" IS NOT NULL AND h."daemonVcpuBudget" IS NOT NULL
           AND h."memoryReservedMiB"::bigint + ${charge}::bigint <= h."daemonMemoryBudgetMiB"
           AND h."vcpuReserved" + ${size.cpuCount} <= h."daemonVcpuBudget"
@@ -427,7 +413,6 @@ async function selectRestoreTargetOrNull(
               credential,
               nestedVirt: sandbox.nestedVirt,
               // I3a: the stored disk boots, never the revision image.
-              requiredCapabilities: [],
             }),
           seen,
         );
@@ -459,7 +444,7 @@ async function selectRestoreTargetOrNull(
     select: { id: true, incusFingerprint: true, architecture: true, manifestDigest: true },
   });
   if (!row) return null;
-  // I3a: no image host capability applies to a restore (stage excluded too).
+  // A restore boots the sandbox's disk and can only use admitted hosts.
   const revision = { ...row, requiredCapabilities: [] };
   const selected = await selectPoolTarget(
     tx,
@@ -472,13 +457,12 @@ async function selectRestoreTargetOrNull(
       lease: leaseRequestOf(request.timeoutMs),
       plan: null,
       nestedVirt: sandbox.nestedVirt,
-      startup: await revisionNeedsStartup(tx, ownerId, revision.id, null),
       credential,
     },
     {
       stages: RESTORE_POOL_STAGES,
       // Restore eligibility's capability gate in SQL; the rest per candidate.
-      where: PrismaValue.sql`h."daemonDiskOffload" ${tunnelGate}`,
+      where: PrismaValue.sql`h."daemonDiskOffload"`,
       admit: async (candidate) => {
         const own = candidate.hostOwnerId === ownerId;
         const restriction = candidateRestriction(legs, { hostId: candidate.id, own, poolId });
@@ -514,7 +498,6 @@ async function selectRestoreTargetOrNull(
       size,
       credential,
       nestedVirt: sandbox.nestedVirt,
-      requiredCapabilities: [],
     });
     await requirePoolMemberAcquisition(
       tx,

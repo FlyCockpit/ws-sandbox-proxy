@@ -128,7 +128,7 @@ narrow) and records a warning.
 
 ## Requirements
 
-- A host must prove it can enforce policies: Incus 6.14+ (tested through Incus
+- A host must prove it can enforce policies: Incus 7.4+ (tested through Incus
   7.7) with network ACLs (see [host requirements](./hosts.md#requirements))
   **and a healthy egress guard (v2+)**, which owns per-sandbox L2/L3
   anti-spoofing as well as L3 egress drops.

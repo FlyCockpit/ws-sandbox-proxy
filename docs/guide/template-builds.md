@@ -247,14 +247,6 @@ stopped sandbox. It is not a snapshot resume; the process starts fresh.
   command does not succeed in time (`startup_timeout`), the launch fails with
   that code. A new sandbox is destroyed; a reconnected one is stopped and keeps
   its disk.
-- Only hosts whose daemon supports start commands run these sandboxes.
-  Placement skips the others: a pool with no such host refuses the create
-  with `sandbox.pool_no_compatible_host`, a capacity refusal may carry
-  `skipped: ["template_startup"]`, and an explicit host without support
-  refuses it with `UNSUPPORTED_CAPABILITY`. If the daemon changes after
-  placement (a reconnect, or a downgrade), the launch is still refused with
-  `unsupported_capability` instead of booting without its start command.
-
 ## Egress
 
 A build VM gets network access like any sandbox ([network egress](./network.md)).

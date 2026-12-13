@@ -1197,8 +1197,7 @@ const negotiatedCapabilitiesSchema = z
      * `sandbox.expiry_status` then carries a `batch`, answered by one
      * `sandbox.expiry_status.ack` judging each entry. */
     expiryStatusResults: z.literal(true),
-    /** Echoed only to daemons that offered `expiryObservationStatus`: enables
-     * `sandbox.expiry_observation` in-flight status frames. */
+    /** Enables `sandbox.expiry_observation` in-flight status frames. */
     expiryObservationStatus: z.literal(true).optional(),
     /** WP2 follow-up: sent only together with `expiryStatusResults`, to a
      * daemon that offered both: every batch then carries `observation`. */
@@ -1491,7 +1490,6 @@ export function negotiatedCapabilities(
   /** The daemon's hello offer: optional features echoed only when offered. */
   offered?: {
     channels?: NegotiatedCapabilities["channels"];
-    expiryObservationStatus?: boolean;
   },
 ): NegotiatedCapabilities {
   return {
@@ -1504,7 +1502,7 @@ export function negotiatedCapabilities(
     censusEntryResults: true,
     pendingReceipts: true,
     expiryStatusResults: true,
-    ...(offered?.expiryObservationStatus ? { expiryObservationStatus: true as const } : {}),
+    expiryObservationStatus: true,
     observationFence: true,
     commandRetire: true,
     ...(offered?.channels === undefined ? {} : { channels: offered.channels }),

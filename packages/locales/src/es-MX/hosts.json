@@ -87,7 +87,7 @@
   },
   "egress": {
     "badge": "Sin control de salida",
-    "incusHint": "Este host no puede crear sandboxes: su daemon informó que no puede aplicar las reglas de red saliente. El registro del daemon indica el motivo, por ejemplo una versión de Incus anterior a 6.14, una extensión de ACL de red que falta, o un daemon de Incus que no pudo consultar. Corrígelo y reinicia el daemon.",
+    "incusHint": "Este host no puede crear sandboxes: su daemon informó que no puede aplicar las reglas de red saliente. El registro del daemon indica el motivo, por ejemplo una versión de Incus anterior a 7.4, una extensión de ACL de red que falta, o un daemon de Incus que no pudo consultar. Corrígelo y reinicia el daemon.",
     "fakeHint": "Este host no puede crear sandboxes: el runtime simulado nunca aplica reglas de red saliente. Ejecuta <code>wssp host run --runtime incus</code> para ejecutar sandboxes.",
     "title": "Red",
     "guard": {
@@ -150,7 +150,7 @@
     },
     "action": "Agregar host",
     "steps": {
-      "install": "En una máquina Linux con KVM, Incus 6.14 o posterior y el módulo br_netfilter, instala wssp desde este servidor como el usuario que ejecutará el daemon (no root). El instalador verifica la suma de comprobación de la descarga y muestra los siguientes pasos.",
+      "install": "En una máquina Linux con KVM, Incus 7.4 o posterior y el módulo br_netfilter, instala wssp desde este servidor como el usuario que ejecutará el daemon (no root). El instalador verifica la suma de comprobación de la descarga y muestra los siguientes pasos.",
       "enroll": "El comando imprime un enlace y un código. Abre el enlace con la sesión iniciada aquí y apruébalo.",
       "guard": "Instala la protección de salida una vez, como root. Sin ella el host se conecta pero no puede iniciar ningún sandbox.",
       "run": "Inicia el daemon. Para que siga funcionando tras cerrar sesión y reiniciar, ejecútalo como servicio de usuario de systemd."

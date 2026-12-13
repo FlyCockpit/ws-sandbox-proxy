@@ -15,7 +15,6 @@ import {
   buildCommandRunOperationDispatchMessage,
   commandRunDispatchBuildInputFromOutboxPayload,
 } from "@wssp/api/sandbox/dispatch-control-envelope";
-import { helloHostCapabilities, runtimeBootsGuests } from "@wssp/api/sandbox/host-capabilities";
 import type { LiveHostExpiryObservation } from "@wssp/api/sandbox/host-expiry-observation";
 import {
   HostImageMissing,
@@ -318,21 +317,13 @@ type SessionState = {
   registered: boolean;
   /** Hello image capability; null for daemons without the image cache. */
   imageFeatures?: import("@wssp/sandbox-contracts").ImageCapabilitiesV11 | null;
-  /** Hello `templateStartup` (B9): the daemon runs start/ready commands. */
-  templateStartup?: boolean;
-  /** Hello `guestSudo`: the daemon accepts `guestSudo`/`guestRoot`. */
-  guestSudo?: boolean;
   nestedVirt?: boolean;
   nestedVirtForOthers?: boolean;
-  /** Hello `image.bootIdentity` (host-capabilities.ts), as admitted. */
-  hostCapabilities?: readonly string[];
   /** Hello `diskOffload`: the daemon speaks the `disk.*`
    * frames and accepts the reconnect disk fields. */
   diskOffload?: boolean;
   /** Hello `tunnel`: the daemon runs a verified preview-tunnel client. */
   tunnelCapable?: boolean;
-  /** Hello `tunnelPorts`: the daemon accepts a launch's `tunnelPorts`. */
-  tunnelPorts?: boolean;
   /** When reconciliation completed (ms): tunnel applies wait briefly after it. */
   reconciledAt?: number;
   /** `disk.offload.inventory` pages of this connection in its current budget window. */
@@ -400,8 +391,6 @@ type SessionState = {
   observationFence?: ObservationFence;
   /** Last accepted `sandbox.expiry_status` batch (strictly increasing). */
   expiryStatusBatch?: number;
-  /** Hello `expiryObservationStatus` capability; absent refuses `sandbox.expiry_observation`. */
-  expiryObservationCapable?: boolean;
   /** Live connected expiry observation reported by this host (in-memory only). */
   expiryObservation?: LiveHostExpiryObservation;
   /** D11: re-runs settlement of `pendingReceipts` holds while the session
@@ -493,9 +482,9 @@ export type DispatchOperationInput = {
   /** Build step fields (`command.run` on a build VM only; D1). */
   runAs?: import("@wssp/sandbox-contracts").RunAsV11;
   buildCopy?: import("@wssp/sandbox-contracts").BuildCopyV11;
-  /** Template start/ready commands (launches on `templateStartup` daemons; B9). */
+  /** Template start/ready commands. */
   startup?: import("@wssp/sandbox-contracts").DispatchStartupV11;
-  /** Guest privilege from the sandbox row (launches on `guestSudo` daemons). */
+  /** Guest privilege from the sandbox row. */
   guestSudo?: true;
   guestRoot?: true;
   nestedVirt?: true;
@@ -1751,25 +1740,6 @@ export class SandboxRelaySessionManager {
       )
         return "refused_before_frame";
     }
-    // Template startup requires runtime support for start and ready commands.
-    if (input.startup !== undefined) {
-      const socket = this.socketByHostId.get(hostId);
-      if (!socket || this.sessionsBySocket.get(socket)?.templateStartup !== true)
-        return "refused_before_frame";
-    }
-    // Guest privilege fields require runtime support for guest sudo.
-    if (input.guestSudo !== undefined || input.guestRoot !== undefined) {
-      const socket = this.socketByHostId.get(hostId);
-      if (!socket || this.sessionsBySocket.get(socket)?.guestSudo !== true)
-        return "refused_before_frame";
-    }
-    // Declared tunnel ports require runtime support for the tunnel plan
-    // (an older daemon's strict dispatch parser would drop the relay).
-    if (input.tunnelPorts !== undefined) {
-      const socket = this.socketByHostId.get(hostId);
-      if (!socket || this.sessionsBySocket.get(socket)?.tunnelPorts !== true)
-        return "refused_before_frame";
-    }
     // Disk offload requires runtime support for stopped-disk transfer.
     if (dispatchHasDiskFields(input)) {
       const socket = this.socketByHostId.get(hostId);
@@ -1868,20 +1838,10 @@ export class SandboxRelaySessionManager {
               currentPlacementId: true,
               nestedVirt: true,
               purpose: true,
-              SandboxTemplateRevision: { select: { requiredCapabilities: true } },
             },
           });
           // Missing or superseded S is stale dispatch, not allocation evidence.
           if (!sandbox) return null;
-          // imgcap I3, second layer behind the outbox gate: a create boots
-          // the revision's image on this session's daemon.
-          if (
-            input.kind === "sandbox.create" &&
-            sandbox.SandboxTemplateRevision.requiredCapabilities.some(
-              (capability) => !session.hostCapabilities?.includes(capability),
-            )
-          )
-            return null;
           if (
             (sandbox.nestedVirt === true) !== (input.nestedVirt === true) ||
             (input.nestedVirt === true && sandbox.purpose !== "WORKLOAD")
@@ -3242,8 +3202,6 @@ export class SandboxRelaySessionManager {
           await session.allocationAttestation?.accept(message);
           return;
         case "sandbox.expiry_observation": {
-          if (!session.expiryObservationCapable)
-            throw new Error("unnegotiated expiry observation status");
           if (!session.reconciled) return;
           if (message.state === "idle") {
             session.expiryObservation = undefined;
@@ -3397,7 +3355,7 @@ export class SandboxRelaySessionManager {
           return;
         }
         case "tunnel.portsStatus":
-          if (session.tunnelPorts && session.registered)
+          if (session.registered)
             await tunnelController().onPortsStatus(
               session.identity.hostId,
               session.connectionEpoch,
@@ -3431,12 +3389,7 @@ export class SandboxRelaySessionManager {
           );
           return;
         case "host.admission":
-          if (await recordHostAdmission(sender, message, now, session.admissionState))
-            // Admission decides the runtime the capability is admitted for
-            // (inventory-reconcile.ts): keep this session's view the same.
-            session.hostCapabilities = runtimeBootsGuests(message.runtimeKind)
-              ? (session.hostCapabilities ?? [])
-              : [];
+          await recordHostAdmission(sender, message, now, session.admissionState);
           return;
         case "availability.result":
           await session.availabilityCensus?.accept(message);
@@ -4230,7 +4183,6 @@ export class SandboxRelaySessionManager {
       epoch: session.connectionEpoch,
       reconciledAt: session.reconciledAt,
       capable: session.tunnelCapable === true,
-      plan: session.tunnelPorts === true,
       send: (frame) => {
         if (
           socket.readyState !== WS_READY_STATE_OPEN ||
@@ -4775,24 +4727,19 @@ export class SandboxRelaySessionManager {
     session.channelKinds = full.daemon.capabilities.channels?.kinds;
     session.imageFeatures = full.daemon.capabilities.image ?? null;
     session.egressRefusedHints = full.daemon.capabilities.egressRefusedHints === true;
-    session.templateStartup = full.daemon.capabilities.templateStartup === true;
-    session.guestSudo = full.daemon.capabilities.guestSudo === true;
     session.nestedVirt =
       full.daemon.capabilities.runtimeKind === "incus_kvm" &&
       full.daemon.capabilities.nestedVirt === true;
     session.nestedVirtForOthers =
       session.nestedVirt && full.daemon.capabilities.nestedVirtForOthers === true;
-    session.hostCapabilities = helloHostCapabilities(full.daemon);
     session.diskOffload = full.daemon.capabilities.diskOffload === true;
     session.tunnelCapable = full.daemon.capabilities.tunnel !== undefined;
-    session.tunnelPorts = full.daemon.capabilities.tunnelPorts === true;
     session.credentialFeatures = full.daemon.capabilities.credentials ?? null;
     const outputChunkBytes = negotiatedOutputChunkBytes(
       full.daemon.capabilities.maxOutputChunkBytes,
     );
     session.outputChunkBytes = outputChunkBytes;
     session.quiesceCapable = full.daemon.capabilities.quiesce === true;
-    session.expiryObservationCapable = full.daemon.capabilities.expiryObservationStatus === true;
     // WP7: set with registration (no await between), so neither a server
     // restart nor a reconnect during a quiesce can dispatch a new command.
     session.quiescing = full.quiescing === true;

@@ -1122,7 +1122,7 @@ A create or cold start refused with `UNSUPPORTED_CAPABILITY` carries a
 A failed operation reports the same codes as its `operationErrorCode`. Without
 a `reason`, the host does not enforce egress policies at all: `GET /v1/hosts`
 reports it as `egressEnforcement: false`, and the cause (for example an Incus
-release older than 6.14, or a missing network ACL extension) is in the
+release older than 7.4, or a missing network ACL extension) is in the
 daemon's log; the requirements are in the
 [hosts guide](../../docs/guide/hosts.md#requirements).
 

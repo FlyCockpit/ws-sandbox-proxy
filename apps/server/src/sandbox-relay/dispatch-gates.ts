@@ -2,7 +2,6 @@ import { checkAcceptedDispatchAuthority } from "@wssp/api/lib/sdk-key-access";
 import { type AuthorizingPrincipal, KEY_FREE_CLEANUP_KINDS } from "@wssp/api/sandbox/contracts";
 import { egressGuardLeased } from "@wssp/api/sandbox/egress-guard";
 import { requireRetainedStorage } from "@wssp/api/sandbox/host-admission";
-import { missingHostCapability } from "@wssp/api/sandbox/host-capabilities";
 import { hostAdmitsNestedVirt } from "@wssp/api/sandbox/nested-virt";
 import { decodeOutboxPrincipal, systemDispatchAllowed } from "@wssp/api/sandbox/outbox";
 import { dispatchClassOf, recordedKeyIdOf } from "@wssp/api/sandbox/principal-kinds";
@@ -109,44 +108,6 @@ export function nestedVirtHostAdmits(
     host.admissionRuntime === "INCUS_KVM" &&
     hostAdmitsNestedVirt(host.daemonFeatures, foreign)
   );
-}
-
-/**
- * imgcap I3 backstop for every create (workload, build VM, verify VM): the
- * host's current admitted epoch must have every capability the sandbox's
- * revision requires. Not for restores (I3a). Caller holds the host's current
- * epoch lock; `pending` while the epoch's admission has not landed (retried,
- * like nested virt).
- */
-export async function launchCapabilityVerdict(
-  tx: Prisma.TransactionClient,
-  hostId: string,
-  hostOwnerId: string,
-  sandbox: { userId: string; templateRevisionId: string },
-): Promise<"admitted" | "pending" | { refused: string }> {
-  const revision = await tx.sandboxTemplateRevision.findFirst({
-    where: { id: sandbox.templateRevisionId, userId: sandbox.userId },
-    select: { requiredCapabilities: true },
-  });
-  // A launch never outlives its revision (FK); a missing row is a fence.
-  if (!revision) return { refused: "unknown" };
-  if (revision.requiredCapabilities.length === 0) return "admitted";
-  const host = await tx.sandboxHost.findFirst({
-    where: { id: hostId, userId: hostOwnerId },
-    select: {
-      status: true,
-      connectionEpoch: true,
-      admissionEpoch: true,
-      admissionRuntime: true,
-      daemonFeatures: true,
-    },
-  });
-  if (host?.status !== "CONNECTED" || host.admissionEpoch !== host.connectionEpoch)
-    return "pending";
-  if (host.admissionRuntime !== "FAKE" && host.admissionRuntime !== "INCUS_KVM")
-    return { refused: revision.requiredCapabilities[0] ?? "unknown" };
-  const missing = missingHostCapability(host.daemonFeatures, revision.requiredCapabilities);
-  return missing ? { refused: missing } : "admitted";
 }
 
 /** Caller holds the host's current epoch lock. */
@@ -322,15 +283,6 @@ export async function intentReclaimGates(
     if (verdict === "pending") return "indeterminate";
     if (verdict === "refused") return "refused";
   }
-  // imgcap I3: an adopted create still boots the revision image here.
-  if (input.kind === "sandbox.create") {
-    const verdict = await launchCapabilityVerdict(tx, input.hostId, input.hostOwnerId, {
-      userId: input.ownerId,
-      templateRevisionId: input.sandbox.templateRevisionId,
-    });
-    if (verdict === "pending") return "indeterminate";
-    if (verdict !== "admitted") return "refused";
-  }
   // §1.4 (M7): consent and guard gate creates (and restores, which boot a
   // new VM here), never an ordinary reconnect.
   if (
@@ -434,55 +386,6 @@ export async function launchStartup(
 }
 
 /**
- * Caller holds H. DG-8: `guestSudo`/`guestRoot` go only to daemons that
- * admitted `guestSudo` on this epoch. A launch that needs this runtime
- * feature is refused (`unsupported_capability`) on
- * positive current-epoch evidence only; a disconnected or not yet admitted
- * host proves nothing.
- */
-export function guestSudoHostUnsupported(
-  host: {
-    status: string;
-    connectionEpoch: number;
-    admissionEpoch: number | null;
-    daemonFeatures: Prisma.JsonValue | null;
-  } | null,
-): boolean {
-  if (host?.status !== "CONNECTED" || host.admissionEpoch !== host.connectionEpoch) return false;
-  const features = host.daemonFeatures;
-  return !(
-    features != null &&
-    typeof features === "object" &&
-    !Array.isArray(features) &&
-    features.guestSudo === true
-  );
-}
-
-/**
- * Caller holds H. Startup goes only to daemons that admitted `templateStartup`
- * on this epoch; a launch that needs it is refused (`unsupported_capability`)
- * on positive current-epoch evidence only. A disconnected or not yet admitted
- * host proves nothing, so the launch stays pending until it reconnects.
- */
-export function templateStartupHostUnsupported(
-  host: {
-    status: string;
-    connectionEpoch: number;
-    admissionEpoch: number | null;
-    daemonFeatures: Prisma.JsonValue | null;
-  } | null,
-): boolean {
-  if (host?.status !== "CONNECTED" || host.admissionEpoch !== host.connectionEpoch) return false;
-  const features = host.daemonFeatures;
-  return !(
-    features != null &&
-    typeof features === "object" &&
-    !Array.isArray(features) &&
-    features.templateStartup === true
-  );
-}
-
-/**
  * Caller holds H. (U9.2): the disk fields (`restore`,
  * `launchMode`, `expectDisk`, `diskBaseFingerprint`) go only to daemons whose
  * hello on this epoch advertised `diskOffload`. A dispatch that needs
@@ -500,22 +403,4 @@ export function diskOffloadHostUnsupported(
 ): boolean {
   if (host?.status !== "CONNECTED" || host.admissionEpoch !== host.connectionEpoch) return false;
   return !host.daemonDiskOffload;
-}
-
-/**
- * Caller holds H. Declared tunnel ports (`tunnelPorts`) go only to daemons
- * whose hello on this epoch advertised `tunnelPorts` (an older daemon's
- * strict dispatch parser would refuse the frame and drop the relay). Refused
- * (`unsupported_capability`) on positive current-epoch evidence only.
- */
-export function tunnelPortsHostUnsupported(
-  host: {
-    status: string;
-    connectionEpoch: number;
-    admissionEpoch: number | null;
-    daemonTunnelPorts: boolean;
-  } | null,
-): boolean {
-  if (host?.status !== "CONNECTED" || host.admissionEpoch !== host.connectionEpoch) return false;
-  return !host.daemonTunnelPorts;
 }

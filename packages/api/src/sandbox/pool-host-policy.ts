@@ -32,7 +32,7 @@ export type PoolHostPolicy = {
   openEgress: HostPolicyLevel;
   /**
    * Guest root (sudo) for other accounts' sandboxes: `allow_guest_sudo_for_others`
-   * on a host that advertises `daemonFeatures.guestSudo`, as guest-sudo-policy.ts decides.
+   * as guest-sudo-policy.ts decides.
    */
   guestSudo: HostPolicyLevel;
   /** Member view only: the caller's own "Run my builds on other people's builder hosts". */
@@ -100,12 +100,7 @@ export function summarizePoolHostPolicy(
         member.Host.daemonOpenEgressForOthers &&
         featureFlag(member.Host.daemonFeatures, "egressOpen"),
     ),
-    guestSudo: level(
-      described,
-      (member) =>
-        member.Host.daemonGuestSudoForOthers &&
-        featureFlag(member.Host.daemonFeatures, "guestSudo"),
-    ),
+    guestSudo: level(described, (member) => member.Host.daemonGuestSudoForOthers),
     allowForeignBuilds: viewer === "member" ? allowForeignBuilds : null,
   };
 }

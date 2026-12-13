@@ -396,20 +396,6 @@ export function unsupportedCapability(
   );
 }
 
-/**
- * No eligible host admits a capability the revision's image needs (imgcap
- * I5): `data.capability` names it (`host-capabilities.ts`); the fix is to
- * update the host daemons. Static, never a capacity wait.
- */
-export function hostCapabilityMissing(capability: string) {
-  return sandboxOrpcError(
-    SandboxErrorCode.hostCapabilityMissing,
-    `No eligible host supports ${capability}, which this template's image needs. Update the host daemon (wssp host update) or use an updated host, then retry.`,
-    "CONFLICT",
-    { capability, fix: "upgrade_host" },
-  );
-}
-
 /** A preview-tunnel refusal: `UNSUPPORTED_CAPABILITY` for capability `tunnel`. */
 export function tunnelRefused(reason: TunnelRefusalReason) {
   const messages: Record<TunnelRefusalReason, string> = {

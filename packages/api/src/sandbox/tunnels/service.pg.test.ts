@@ -107,7 +107,6 @@ beforeEach(async () => {
             epoch: f.host.connectionEpoch,
             reconciledAt: Date.now(),
             capable: true,
-            plan: true,
             send: () => true,
           }
         : null,
@@ -192,7 +191,6 @@ function controller(now = () => Date.now(), send?: TunnelHostLink["send"]) {
                     epoch: f.host.connectionEpoch,
                     reconciledAt: 0,
                     capable: true,
-                    plan: true,
                     send,
                   }
                 : null,
@@ -303,7 +301,6 @@ function connectedController(send: TunnelHostLink["send"], host = f.host) {
               epoch: host.connectionEpoch,
               reconciledAt: 0,
               capable: true,
-              plan: true,
               send,
             }
           : null,
@@ -906,7 +903,7 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
     ).resolves.toMatchObject({ tunnelEnabled: true, tunnelPorts: [], tunnelPortsRevision: 2 });
   });
 
-  it("refuses first enablement with a released daemon while preserving existing updates", async () => {
+  it("refuses first enablement when the client cannot stream conditional ACL updates", async () => {
     await db.inspect.sandboxHost.update({
       where: { id: f.host.id },
       data: {
@@ -1177,7 +1174,6 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
                   epoch: f.host.connectionEpoch,
                   reconciledAt: 0,
                   capable: true,
-                  plan: true,
                   send: () => true,
                 }
               : null,
@@ -1365,7 +1361,6 @@ describe("runtime tunnel-port changes (PostgreSQL)", () => {
                 epoch: f.host.connectionEpoch,
                 reconciledAt: 0,
                 capable: true,
-                plan: true,
                 send: (frame) => {
                   if (frame.type === "tunnel.ports" && frame.sandboxId === s.id)
                     plans.push(frame.revision);
@@ -1551,7 +1546,6 @@ describe("carried (c) interleavings on real PostgreSQL", () => {
       epoch: f.host.connectionEpoch,
       reconciledAt: t0 - 60_000,
       capable: true,
-      plan: true,
       send: () => true,
     };
     await db.inspect.sandboxHost.update({
@@ -1689,7 +1683,6 @@ describe("a closed tunnel's clean-up (PostgreSQL)", () => {
           epoch: 1,
           reconciledAt: 0,
           capable: true,
-          plan: true,
           send: (frame) => {
             sent.push(frame as (typeof sent)[number]);
             return true;

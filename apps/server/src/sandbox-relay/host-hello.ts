@@ -1,8 +1,4 @@
 import { bindHostStaticCapacity } from "@wssp/api/sandbox/host-admission";
-import {
-  helloHostCapabilityEvidence,
-  withoutHostCapabilityEvidence,
-} from "@wssp/api/sandbox/host-capabilities";
 import { requestDigestMetadata } from "@wssp/api/sandbox/idempotency";
 import { sandboxOutboxTransaction } from "@wssp/api/sandbox/outbox";
 import { hostDatabaseNow, lockHostForHello } from "@wssp/api/sandbox/relay-fence";
@@ -77,17 +73,11 @@ export async function commitHostHello(input: {
         daemonSchedulable: null,
         // Hello-time image capabilities ride along until host.admission
         // folds them into the admitted feature set for this epoch.
-        // B9 start/ready support rides along the same way.
         daemonFeatures: {
           ...incusVersionFeatures(message.daemon.incusVersion),
           ...(message.daemon.capabilities.image
             ? { helloImage: message.daemon.capabilities.image }
             : {}),
-          ...(message.daemon.capabilities.templateStartup === true
-            ? { helloTemplateStartup: true }
-            : {}),
-          // guestSudo rides along the same way; admitted as `guestSudo`.
-          ...(message.daemon.capabilities.guestSudo === true ? { helloGuestSudo: true } : {}),
           ...(message.daemon.capabilities.nestedVirt === true
             ? {
                 helloNestedVirt: true,
@@ -97,9 +87,6 @@ export async function commitHostHello(input: {
           ...(message.daemon.capabilities.nestedVirtReason
             ? { helloNestedVirtReason: message.daemon.capabilities.nestedVirtReason }
             : {}),
-          // Host capabilities (`image.bootIdentity`: advertised, or a release
-          // at or above its first release), admitted for this epoch.
-          ...helloHostCapabilityEvidence(message.daemon),
           // CLI logins: folded into `credentials` at admission (placement §8).
           ...(message.daemon.capabilities.credentials
             ? { helloCredentials: message.daemon.capabilities.credentials }
@@ -135,13 +122,12 @@ export async function commitHostHello(input: {
         // the egress capability never is (refused, not downgraded).
         daemonOpenEgressForOthers: false,
         // Same for guestSudo consent: fail closed until this connection
-        // reports it (the resolver also needs the admitted capability).
+        // reports it.
         daemonGuestSudoForOthers: false,
         // Disk offload is optional runtime support, refreshed on every hello.
         daemonDiskOffload: message.daemon.capabilities.diskOffload === true,
         // Preview tunnels: the hello capability, refreshed on every hello.
         daemonTunnel: message.daemon.capabilities.tunnel ?? Prisma.DbNull,
-        daemonTunnelPorts: message.daemon.capabilities.tunnelPorts === true,
         daemonEgressGuardOk: message.daemon.capabilities.egress.guard === true,
         daemonEgressGuardReason: null,
         daemonEgressGuardLeaseUntil: null,
@@ -199,22 +185,12 @@ export async function commitUpdateOnlyHello(input: {
     await lockOwnerForAdmission(tx, identity.userId);
     await lockHostForHello(tx, identity.hostId, identity.userId);
     const now = await hostDatabaseNow(tx);
-    // Under the host lock: the previous epoch's capability evidence (e.g.
-    // `image.bootIdentity`) must not outlive it (host-capabilities.ts).
-    const previous = await tx.sandboxHost.findFirst({
-      where: { id: identity.hostId, userId: identity.userId },
-      select: { daemonFeatures: true },
-    });
     const host = await tx.sandboxHost.update({
       where: { id: identity.hostId, userId: identity.userId, deletionRequestedAt: null },
       data: {
         status: "CONNECTED",
         relayUpdateOnly: true,
-        ...(previous?.daemonFeatures != null
-          ? { daemonFeatures: withoutHostCapabilityEvidence(previous.daemonFeatures) }
-          : {}),
         daemonTunnel: Prisma.DbNull,
-        daemonTunnelPorts: false,
         daemonVersion: message.daemon.version ?? null,
         daemonUpdate: message.update,
         relayProtocolVersion: message.protocolVersion,

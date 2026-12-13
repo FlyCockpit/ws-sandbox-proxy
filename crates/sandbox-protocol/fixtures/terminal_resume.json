@@ -68,6 +68,7 @@
       "censusEntryResults": true,
       "pendingReceipts": true,
       "expiryStatusResults": true,
+      "expiryObservationStatus": true,
       "observationFence": true,
       "commandRetire": true
     },

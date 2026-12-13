@@ -1735,12 +1735,8 @@ describe("ordered socket authority", () => {
     ]);
   });
 
-  it("sends startup only to a session that advertised templateStartup (B9)", async () => {
+  it("sends startup on a workload launch", async () => {
     const host = await registered();
-    const sessions = Reflect.get(manager, "sessionsBySocket") as Map<
-      FakeSocket,
-      { templateStartup?: boolean }
-    >;
     Object.assign(store.sandboxes.get("sbx-1")!, { diskGiB: 32, cpuCount: 2, memoryMiB: 2048 });
     Object.assign(store.placements.get("placement:sbx-1")!, {
       diskGiB: 32,
@@ -1770,10 +1766,6 @@ describe("ordered socket authority", () => {
       host.sends
         .map((frame) => JSON.parse(frame))
         .filter((frame) => frame.type === "operation.dispatch");
-    sessions.get(host)!.templateStartup = false;
-    expect(await manager.dispatchOperation("host-1", create)).toBe("refused_before_frame");
-    expect(dispatches()).toHaveLength(0);
-    sessions.get(host)!.templateStartup = true;
     expect(await manager.dispatchOperation("host-1", create)).toBe("sent");
     expect(dispatches()[0].startup).toEqual(create.startup);
   });
@@ -3633,25 +3625,28 @@ function allocationFixture() {
   };
 }
 
-it.each([
-  [undefined, []],
-  [1, ["image.bootIdentity"]],
-] as const)(
-  "the relay create backstop respects image.bootIdentity advertisement %s",
-  async (bootIdentity, expected) => {
-    const host = socket();
-    const hello = JSON.parse(helloFrame("host-1"));
-    if (bootIdentity) hello.daemon.capabilities.bootIdentity = bootIdentity;
-    manager.handleTextFrame(host, JSON.stringify(hello));
-    await manager.drain(host);
-    expect(host.closes).toEqual([]);
-    const sessions = Reflect.get(manager, "sessionsBySocket") as Map<
-      FakeSocket,
-      { hostCapabilities?: readonly string[] }
-    >;
-    expect(sessions.get(host)?.hostCapabilities).toEqual(expected);
-  },
-);
+it("accepts the 1.7.1 workload hello with preview tunnels enabled", async () => {
+  const host = socket();
+  const hello = JSON.parse(helloFrame("host-1"));
+  hello.daemon.version = "1.7.1";
+  hello.daemon.incusVersion = "7.7";
+  Object.assign(hello.daemon.capabilities, {
+    bootIdentity: 1,
+    templateStartup: true,
+    guestSudo: true,
+    tunnelPorts: true,
+    expiryObservationStatus: true,
+    tunnel: { clientSha256: "a".repeat(64), maxTunnels: 4, allowForOthers: false, livePorts: true },
+  });
+  manager.handleTextFrame(host, JSON.stringify(hello));
+  await manager.drain(host);
+  expect(host.closes).toEqual([]);
+  expect(JSON.parse(host.sends[0]!)).toMatchObject({
+    type: "hello.ok",
+    capabilities: { expiryObservationStatus: true },
+  });
+  expect(store.hosts.get("host-1")?.daemonTunnel).toEqual(hello.daemon.capabilities.tunnel);
+});
 
 it("T2 host repair PTY frames do not depend on guest census reconciliation", async () => {
   const host = socket();
@@ -4315,25 +4310,8 @@ describe("D3b command-output throughput", () => {
     expect(host.closes.length).toBe(1);
   });
   it("tracks negotiated expiry observation status without starving other hosts", async () => {
-    // Unnegotiated peer: offering no expiryObservationStatus rejects the frame.
-    const legacy = await registered(false, true);
-    const legacyHelloOk = legacy.sends
-      .map((text) => JSON.parse(text))
-      .find((f) => f.type === "hello.ok");
-    expect(legacyHelloOk.capabilities).not.toHaveProperty("expiryObservationStatus");
-    manager.handleTextFrame(
-      legacy,
-      JSON.stringify({
-        type: "sandbox.expiry_observation",
-        state: "checking",
-        sandboxIds: ["sbx-1"],
-      }),
-    );
-    await manager.drain(legacy);
-    expect(legacy.closes.length).toBe(1);
-
-    // Register slow host-1 with expiryObservationStatus enabled.
-    const slowHost = await registered(false, true, { expiryObservationStatus: true });
+    // Every workload hello enables expiry observation.
+    const slowHost = await registered(false, true);
     const slowHelloOk = slowHost.sends
       .map((text) => JSON.parse(text))
       .find((f) => f.type === "hello.ok");
@@ -5099,7 +5077,6 @@ describe("frozen host update channel", () => {
     await updateOnly();
     expect(store.hosts.get("host-1")).toMatchObject({
       relayUpdateOnly: true,
-      daemonTunnelPorts: false,
     });
     expect(store.hosts.get("host-1")?.daemonTunnel).toBeNull();
     expect(manager.isHostUpdateOnly("host-1")).toBe(true);

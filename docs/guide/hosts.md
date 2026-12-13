@@ -15,7 +15,7 @@ the details; the dashboard's **Settings → Hosts → Add host** shows the same
 steps with copyable commands.
 
 1. **Check the machine** ([requirements](#requirements)): Linux with KVM and
-   Incus 6.14 or newer with the `network_acl` extension (preferably a
+   Incus 7.4 or newer with the `network_acl` extension (preferably a
    [tested series](#tested-incus-versions), with the package held). The user
    that will run the daemon must be an Incus admin.
 2. **Install `wssp`** ([install](#install)) as that user, from your server:
@@ -162,36 +162,21 @@ sandbox:
 - **Linux with KVM** (x86_64 or aarch64), with `/dev/kvm` usable by the Incus
   daemon. Sandboxes are Incus `virtual-machine` instances only, never
   containers.
-- **Incus 6.14 or newer with the `network_acl` API extension.** Every sandbox
-  gets an enforced network policy (open internet by default, or an allowlist), so the daemon advertises egress
-  enforcement only when the daemon proves support. Releases before 6.14 are
-  refused: 6.12 and 6.13 accept the bridge anti-spoofing settings but cannot
-  reliably enforce them (CVE-2025-52890), and no daemon reports a patched
-  backport. On such a host the dashboard's host card shows **No egress
-  enforcement**, the daemon log prints the version it found (`egress
-  enforcement unavailable; this host cannot create sandboxes: incus 6.0.0 is
-  older than 6.14 …`), and every create or cold start is refused with
-  `UNSUPPORTED_CAPABILITY`. `GET /v1/hosts` reports it as
-  `egressEnforcement: false`.
-
-  Very large domain allow-lists need an `incus` CLI of 7.4 or newer on the
-  host. Older clients can only pass the network update on the command line,
-  so a create whose resolved domain records exceed about 96 KiB (roughly
-  1,400 records) is refused instead of being partly applied. If a running
-  sandbox's records grow past that limit, its DNS refresh fails and the
-  grants it already has lapse at their normal expiry.
-  Restart the node daemon after upgrading the Incus CLI to 7.4 or newer:
-  inline-only detection is cached for the client's lifetime, shared by its
-  clones. Until restart, the daemon keeps the inline query fallback and its
-  size limit; allowlisted names and resolved addresses also remain visible
-  in the query process's arguments to host users permitted to read them.
+- **Incus 7.4 or newer**, for both the daemon and the `incus` CLI, with
+  the `network_acl` API extension. Every sandbox gets an enforced network
+  policy. The daemon uses `incus query --header` for conditional ACL
+  updates and `--data-file` to stream policy bodies. A host with an older
+  Incus daemon reports `egressEnforcement: false` in `GET /v1/hosts` and
+  refuses creates and cold starts with `UNSUPPORTED_CAPABILITY`. The
+  dashboard shows **No egress enforcement** and the daemon log names the
+  detected Incus version.
 - **No `br_netfilter` kernel module required.** The root egress guard owns
   per-sandbox L2/L3 anti-spoofing (MAC, ARP, DHCP `chaddr`, IPv4 source, and
   dropping IPv6 and non-ARP/IPv4 frames) directly in `table netdev wssp_guard`,
   so sandbox NICs no longer enable Incus's `security.mac_filtering`,
   `security.ipv4_filtering` or `security.ipv6_filtering` and do not depend on
   `br_netfilter` or how Incus implements per-NIC nftables chains across Incus
-  6.14–7.7+.
+  7.4–7.7+.
 - **External VPN / firewall managers (NetBird).** Do not run a manager that
   injects rules into foreign `inet` nftables tables alongside `wssp-guard`.
   NetBird's default nftables backend inserts `wt0` `accept` rules into every
@@ -508,7 +493,7 @@ list only while it is covered by the release's qualification.
 | 7.6          | Production hosts until 2026-12-05.         |
 | 7.7          | Needs the guard v2 from this release.      |
 
-The runtime requires Incus 6.14 or later with `network_acl` (see
+The runtime requires Incus 7.4 or later with `network_acl` (see
 [requirements](#requirements)). The tested list is advisory for a running
 host. A version warning leaves existing work running and does not change
 sandbox admission.
@@ -1594,31 +1579,13 @@ header through unchanged for the WebSocket upgrade.
 
 ### Host updates and template images
 
-Newly captured or built revisions require the host capability
-`image.bootIdentity` (daemons since 1.5.0 publish them in this format): their
-images have no Incus templates and boot with cloud-init turned off, so the
-daemon's readiness gives each new sandbox its own hostname, `/etc/hosts` entry
-and SSH host keys. A host has the capability when its current connection's hello
-either advertises it (daemons built after the 1.5.0 release) or reports a final
-release version of 1.5.0 or later: 1.5.0 was the first release with boot
-identity and predates the advertisement. Only an exact `MAJOR.MINOR.PATCH`
-version counts; a pre-release or development version such as `1.5.0-rc.1` or
-`1.6.0-dev` counts only when it advertises the capability, because development
-builds of the new image format still reported 1.4.1. Hosts without the
-capability (1.4.x and older) are skipped when a sandbox, build VM or verify VM
-is created from such a revision. If no eligible host is left, the
-create fails with `sandbox.host_capability_missing` (`capability:
-"image.bootIdentity"`) instead of waiting; template builds end with
-`build_placement_failed` or `build_verify_failed` and detail
-`host_capability_missing`. [Upgrade the host](#by-hand) if it needs a newer
-release to provide the capability. The host page shows
-**Template images** for each connected host. Existing revisions keep running on every
-host, except capture/build revisions captured on a host whose latest confirmed
-dashboard update before the capture installed 1.5.0 or later: the upgrade marks
-those as well. Revisions captured on 1.5.x hosts updated by hand are not
-recorded and stay unmarked, so update every host before capturing templates you
-share across hosts. Starting or restoring an existing sandbox is
-never refused for this: its disk already has its identity.
+Captured and built images boot with cloud-init off. On first boot, the
+daemon gives each new sandbox its own hostname, `/etc/hosts` entry and
+SSH host keys. The revision records this as `image.bootIdentity`.
+Every workload-capable daemon at the supported version provides this
+feature. The host page reports it after the current connection completes
+admission and inventory. A start or restore uses the sandbox's disk and
+keeps its existing identity.
 
 ### Dashboard updates
 

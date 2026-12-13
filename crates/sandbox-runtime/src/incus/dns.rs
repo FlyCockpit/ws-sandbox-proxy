@@ -3374,79 +3374,77 @@ impl IncusClient {
                 });
             }
         }
-        // Ordinary publication replaces the complete ruleset in one atomic
-        // request. Recovery of uncertain legacy mutations still uses the proven
-        // identity-specific fence/withdrawal boundary below: those obligations
-        // must settle before a clean whole-policy replacement is safe.
+        // A clean publication replaces the ruleset atomically. Outstanding
+        // denials and uncertain writes need identity-specific recovery. The
+        // expiry owner can withdraw a denied rule while a refresh is reading
+        // the ACL, so a whole-policy snapshot cannot also settle that denial.
         let marker = self.read_dns_revocation_record(sandbox_id, hash)?;
-        let clean = self.supports_atomic_acl_updates()
-            && !revoke_only
+        let clean = !revoke_only
             && marker.as_ref().is_none_or(|record| {
-                record.pending.is_empty() && record.standing_fences.is_empty()
+                record.revoked.is_empty()
+                    && record.pending.is_empty()
+                    && record.standing_fences.is_empty()
             })
             && self.read_dns_lease_releases(sandbox_id)?.is_empty()
             && !observed
                 .egress
                 .iter()
                 .any(|rule| super::network::is_dns_fence_tag(&rule.description));
-        #[cfg(test)]
-        let clean = clean && !self.force_legacy_dns_recovery;
         if clean {
-            'atomic: {
+            let now = self.dns_clock.unix_now()?;
+            // The whole-policy write also withdraws superseded identities.
+            // Serialize with expiry until that withdrawal is durably retired.
+            let lease_owner = self.dns_lease_owner(sandbox_id);
+            let mut lease_state = self.lock_runtime(&lease_owner.state)?;
+            let obligations = lease_state.armed.clone();
+            let lifetime = expiries
+                .values()
+                .map(|(_, expires_at, _)| *expires_at)
+                .chain(obligations.iter().map(|entry| entry.expires_at))
+                .map(|expiry| expiry.saturating_sub(now))
+                .min();
+            if lifetime.is_none_or(|remaining| remaining > 0) {
+                let mut identities = BTreeSet::new();
+                if observed
+                    .egress
+                    .iter()
+                    .filter(|rule| is_dynamic(rule))
+                    .any(|rule| !identities.insert(observed_id(rule)))
+                {
+                    return Err(internal_error(
+                        "duplicate dynamic ACL rule; refusing to ratify drift",
+                    ));
+                }
+                let intents: Vec<PendingMutation> = dynamic_rules
+                    .iter()
+                    .filter(|rule| rule.action.as_str() == "allow")
+                    .filter_map(|rule| {
+                        expiries
+                            .get(&rule.description)
+                            .map(|(domain, _, _)| PendingMutation {
+                                name: domain.clone(),
+                                destination: rule.destination.clone().unwrap_or_default(),
+                                description: rule.description.clone(),
+                                kind: PendingKind::Allow,
+                            })
+                    })
+                    .collect();
+                // Journal every allow carried by the snapshot, including
+                // renewals. A timed-out PUT may still land at the daemon.
+                self.extend_dns_pending(sandbox_id, hash, &intents)?;
                 let now = self.dns_clock.unix_now()?;
-                // The whole-policy write also withdraws superseded identities.
-                // Serialize with expiry until that withdrawal is durably retired.
-                let lease_owner = self.dns_lease_owner(sandbox_id);
-                let mut lease_state = self.lock_runtime(&lease_owner.state)?;
-                let obligations = lease_state.armed.clone();
                 let lifetime = expiries
                     .values()
-                    .map(|(_, expires_at, _)| *expires_at)
+                    .map(|(_, expiry, _)| *expiry)
                     .chain(obligations.iter().map(|entry| entry.expires_at))
                     .map(|expiry| expiry.saturating_sub(now))
                     .min();
-                if lifetime.is_none_or(|remaining| remaining > 0) {
-                    let mut identities = BTreeSet::new();
-                    if observed
-                        .egress
-                        .iter()
-                        .filter(|rule| is_dynamic(rule))
-                        .any(|rule| !identities.insert(observed_id(rule)))
-                    {
-                        return Err(internal_error(
-                            "duplicate dynamic ACL rule; refusing to ratify drift",
-                        ));
-                    }
-                    let intents: Vec<PendingMutation> = dynamic_rules
-                        .iter()
-                        .filter(|rule| rule.action.as_str() == "allow")
-                        .filter_map(|rule| {
-                            expiries
-                                .get(&rule.description)
-                                .map(|(domain, _, _)| PendingMutation {
-                                    name: domain.clone(),
-                                    destination: rule.destination.clone().unwrap_or_default(),
-                                    description: rule.description.clone(),
-                                    kind: PendingKind::Allow,
-                                })
-                        })
-                        .collect();
-                    // Journal every allow carried by the snapshot, including
-                    // renewals. A timed-out PUT may still land at the daemon.
-                    self.extend_dns_pending(sandbox_id, hash, &intents)?;
-                    let now = self.dns_clock.unix_now()?;
-                    let lifetime = expiries
-                        .values()
-                        .map(|(_, expiry, _)| *expiry)
-                        .chain(obligations.iter().map(|entry| entry.expires_at))
-                        .map(|expiry| expiry.saturating_sub(now))
-                        .min();
-                    let budget = lifetime
-                        .map(Duration::from_secs)
-                        .unwrap_or(self.agent_timeout)
-                        .min(self.agent_timeout);
-                    let deadline = Instant::now() + budget;
-                    let updated = self.update_acl(acl_name, budget, |metadata| {
+                let budget = lifetime
+                    .map(Duration::from_secs)
+                    .unwrap_or(self.agent_timeout)
+                    .min(self.agent_timeout);
+                let deadline = Instant::now() + budget;
+                self.update_acl(acl_name, budget, |metadata| {
                     if expiries.values().any(|(_, expiry, _)| {
                         *expiry <= self.dns_clock.unix_now().unwrap_or(u64::MAX)
                     }) {
@@ -3488,100 +3486,88 @@ impl IncusClient {
                         .collect::<Vec<_>>()
                         .into();
                     Ok(())
-                });
-                    if let Err(error) = updated {
-                        if self.supports_atomic_acl_updates() {
-                            return Err(error);
-                        }
-                        // A parser refusal proves no request was sent. No atomic
-                        // uncertainty remains; use the older CLI's proven writer.
-                        self.retire_dns_pending(sandbox_id, hash, &intents)?;
-                        break 'atomic;
-                    }
-                    let after = self
-                        .read_sandbox_acl_within(
-                            acl_name,
-                            Some(deadline.saturating_duration_since(Instant::now())),
-                        )?
-                        .ok_or_else(|| {
-                            internal_error("sandbox ACL vanished after atomic update")
-                        })?;
-                    let desired: Vec<AclRule> = observed
+                })?;
+                let after = self
+                    .read_sandbox_acl_within(
+                        acl_name,
+                        Some(deadline.saturating_duration_since(Instant::now())),
+                    )?
+                    .ok_or_else(|| internal_error("sandbox ACL vanished after atomic update"))?;
+                let desired: Vec<AclRule> = observed
+                    .egress
+                    .iter()
+                    .filter(|rule| !is_dynamic(rule))
+                    .map(|rule| rule.as_acl_rule(super::network::AclDirection::Egress))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .chain(dynamic_rules.iter().cloned())
+                    .collect();
+                if after.sandbox_tag != observed.sandbox_tag
+                    || after.project_tag != observed.project_tag
+                    || after.ingress != observed.ingress
+                    || after.egress.len() != desired.len()
+                    || !after
                         .egress
                         .iter()
-                        .filter(|rule| !is_dynamic(rule))
-                        .map(|rule| rule.as_acl_rule(super::network::AclDirection::Egress))
-                        .collect::<Result<Vec<_>, _>>()?
-                        .into_iter()
-                        .chain(dynamic_rules.iter().cloned())
-                        .collect();
-                    if after.sandbox_tag != observed.sandbox_tag
-                        || after.project_tag != observed.project_tag
-                        || after.ingress != observed.ingress
-                        || after.egress.len() != desired.len()
-                        || !after
+                        .zip(&desired)
+                        .all(|(actual, wanted)| actual.matches_plan(wanted))
+                {
+                    return Err(internal_error(
+                        "atomic ACL update differs from the refreshed plan",
+                    ));
+                }
+                if expiries
+                    .values()
+                    .any(|(_, expiry, _)| *expiry <= self.dns_clock.unix_now().unwrap_or(u64::MAX))
+                {
+                    return Err(internal_error("DNS grant expired during atomic ACL update"));
+                }
+                self.retire_dns_pending(sandbox_id, hash, &intents)?;
+                // No unresolved write entered this path. The
+                // successful conditional PUT and exact readback prove all
+                // omitted identities absent; the revision fences late PUTs.
+                // Keeping their leases would trigger redundant per-rule
+                // expiry work on every subsequent rotation and restart.
+                let current_tags: BTreeSet<&str> = expiries.keys().map(String::as_str).collect();
+                let retired: BTreeSet<(String, String)> = lease_state
+                    .armed
+                    .iter()
+                    .filter(|entry| !current_tags.contains(entry.allow_tag.as_str()))
+                    .flat_map(|entry| {
+                        entry
+                            .destinations
+                            .iter()
+                            .map(|dest| (entry.allow_tag.clone(), dest.clone()))
+                    })
+                    .collect();
+                self.persist_dns_lease_withdrawals(sandbox_id, &retired)?;
+                let survivors: Vec<_> = lease_state
+                    .armed
+                    .iter()
+                    .filter(|entry| current_tags.contains(entry.allow_tag.as_str()))
+                    .cloned()
+                    .collect();
+                self.persist_dns_lease_obligations(sandbox_id, &survivors)?;
+                lease_state.armed = survivors;
+                lease_owner.wake.notify_all();
+                drop(lease_state);
+                let installed = after
+                    .ingress
+                    .iter()
+                    .map(|rule| rule.as_acl_rule(super::network::AclDirection::Ingress))
+                    .chain(
+                        after
                             .egress
                             .iter()
-                            .zip(&desired)
-                            .all(|(actual, wanted)| actual.matches_plan(wanted))
-                    {
-                        return Err(internal_error(
-                            "atomic ACL update differs from the refreshed plan",
-                        ));
-                    }
-                    if expiries.values().any(|(_, expiry, _)| {
-                        *expiry <= self.dns_clock.unix_now().unwrap_or(u64::MAX)
-                    }) {
-                        return Err(internal_error("DNS grant expired during atomic ACL update"));
-                    }
-                    self.retire_dns_pending(sandbox_id, hash, &intents)?;
-                    // No unresolved legacy write entered this path. The
-                    // successful conditional PUT and exact readback prove all
-                    // omitted identities absent; the revision fences late PUTs.
-                    // Keeping their leases would trigger redundant per-rule
-                    // expiry work on every subsequent rotation and restart.
-                    let current_tags: BTreeSet<&str> =
-                        expiries.keys().map(String::as_str).collect();
-                    let retired: BTreeSet<(String, String)> = lease_state
-                        .armed
-                        .iter()
-                        .filter(|entry| !current_tags.contains(entry.allow_tag.as_str()))
-                        .flat_map(|entry| {
-                            entry
-                                .destinations
-                                .iter()
-                                .map(|dest| (entry.allow_tag.clone(), dest.clone()))
-                        })
-                        .collect();
-                    self.persist_dns_lease_withdrawals(sandbox_id, &retired)?;
-                    let survivors: Vec<_> = lease_state
-                        .armed
-                        .iter()
-                        .filter(|entry| current_tags.contains(entry.allow_tag.as_str()))
-                        .cloned()
-                        .collect();
-                    self.persist_dns_lease_obligations(sandbox_id, &survivors)?;
-                    lease_state.armed = survivors;
-                    lease_owner.wake.notify_all();
-                    drop(lease_state);
-                    let installed = after
-                        .ingress
-                        .iter()
-                        .map(|rule| rule.as_acl_rule(super::network::AclDirection::Ingress))
-                        .chain(
-                            after
-                                .egress
-                                .iter()
-                                .map(|rule| rule.as_acl_rule(super::network::AclDirection::Egress)),
-                        )
-                        .collect::<Result<Vec<_>, _>>()?;
-                    return Ok(ReplacementOutcome {
-                        installed,
-                        revoked: Vec::new(),
-                        uncertain: Vec::new(),
-                        reissue: Vec::new(),
-                    });
-                }
+                            .map(|rule| rule.as_acl_rule(super::network::AclDirection::Egress)),
+                    )
+                    .collect::<Result<Vec<_>, _>>()?;
+                return Ok(ReplacementOutcome {
+                    installed,
+                    revoked: Vec::new(),
+                    uncertain: Vec::new(),
+                    reissue: Vec::new(),
+                });
             }
         }
         // Fencing commands run through an INDEPENDENTLY bounded, permit-free

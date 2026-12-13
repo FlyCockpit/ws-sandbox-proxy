@@ -227,15 +227,10 @@ A host that misses one of these connects but cannot run a sandbox. Full steps,
 including Ubuntu 24.04, are in the [hosts guide](../../docs/guide/hosts.md#requirements).
 
 - **Linux with KVM.** Sandboxes are Incus virtual machines only.
-- **Incus 6.14 or newer** (tested through Incus 7.7) with the `network_acl` API
-  extension. Releases before 6.14 cannot reliably enforce the per-sandbox
-  network ACLs (CVE-2025-52890), so the daemon advertises no egress
-  enforcement, logs `egress enforcement unavailable; this host cannot create
-  sandboxes: incus <version> is older than 6.14 …`, and the server refuses
-  every create with `UNSUPPORTED_CAPABILITY`. Ubuntu 24.04's archive package is
-  6.0.0; use the [Zabbly](https://github.com/zabbly/incus) stable packages.
-  (`br_netfilter` is no longer required because `wssp-guard` owns per-sandbox
-  anti-spoofing directly in `netdev wssp_guard`.)
+- **Incus 7.4 or newer** (tested through Incus 7.7) with the `network_acl`
+  API extension. The CLI streams network policy updates and sends
+  conditional ACL edits. The daemon logs the detected version and reports
+  no egress enforcement when Incus is too old.
 - **One `wssp` daemon per Incus server.** `wssp host run --runtime incus`
   keeps a marker in Incus (profile `wssp-daemon-lease-<n>-<id>` in the `default`
   project, renewed every 15 s, live for 60 s) and refuses to start while

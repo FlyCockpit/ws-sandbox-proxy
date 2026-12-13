@@ -16,7 +16,7 @@
     },
     "action": "Add host",
     "steps": {
-      "install": "On a Linux machine with KVM, Incus 6.14 or newer and the br_netfilter module, install wssp from this server as the user that will run the daemon (not root). The installer checks the download's checksum and prints the next steps.",
+      "install": "On a Linux machine with KVM, Incus 7.4 or newer and the br_netfilter module, install wssp from this server as the user that will run the daemon (not root). The installer checks the download's checksum and prints the next steps.",
       "enroll": "The command prints a link and a code. Open the link while signed in here and approve it.",
       "guard": "Install the egress guard once, as root. Without it the host connects but can't start any sandbox.",
       "run": "Start the daemon. To keep it running across logouts and reboots, run it as a systemd user service."
@@ -143,7 +143,7 @@
   },
   "egress": {
     "badge": "No egress enforcement",
-    "incusHint": "This host can't create sandboxes: its daemon reported that it can't enforce outbound network rules. The daemon's log names the reason, for example an Incus release older than 6.14, a missing network ACL extension, or an Incus daemon it couldn't query. Fix that, then restart the daemon.",
+    "incusHint": "This host can't create sandboxes: its daemon reported that it can't enforce outbound network rules. The daemon's log names the reason, for example an Incus release older than 7.4, a missing network ACL extension, or an Incus daemon it couldn't query. Fix that, then restart the daemon.",
     "fakeHint": "This host can't create sandboxes: the fake runtime never enforces outbound network rules. Run <code>wssp host run --runtime incus</code> to run sandboxes.",
     "title": "Network",
     "guard": {

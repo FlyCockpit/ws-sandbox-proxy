@@ -27,6 +27,7 @@ export const tunnelCapabilityV11Schema = z.object({
   clientSha256: z.string().regex(/^[0-9a-f]{64}$/),
   maxTunnels: z.number().int().min(1).max(256),
   allowForOthers: z.boolean(),
+  // The 1.7.1 daemon includes this field when its Incus CLI supports streamed writes.
   livePorts: z.literal(true).optional(),
 });
 export type TunnelCapabilityV11 = z.infer<typeof tunnelCapabilityV11Schema>;

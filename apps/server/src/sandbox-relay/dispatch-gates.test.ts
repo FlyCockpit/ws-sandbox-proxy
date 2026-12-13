@@ -26,8 +26,6 @@ const {
   diskOffloadHostUnsupported,
   launchStartup,
   retainedStorageAdmits,
-  templateStartupHostUnsupported,
-  tunnelPortsHostUnsupported,
 } = await import("./dispatch-gates");
 const { requireRetainedStorage } = await import("@wssp/api/sandbox/host-admission");
 
@@ -136,28 +134,7 @@ describe("buildDispatchFieldsMatch", () => {
 
 // B9: a launch whose revision has a start command is refused on an admitted
 // daemon without `templateStartup` (never booted without its start command).
-describe("template startup capability", () => {
-  const host = (daemonFeatures: unknown, over: Record<string, unknown> = {}) => ({
-    status: "CONNECTED",
-    connectionEpoch: 4,
-    admissionEpoch: 4,
-    daemonFeatures: daemonFeatures as never,
-    ...over,
-  });
-
-  it("refuses only on positive current-epoch evidence", () => {
-    expect(templateStartupHostUnsupported(host({ egressPolicy: true }))).toBe(true);
-    expect(templateStartupHostUnsupported(host({ templateStartup: false }))).toBe(true);
-    expect(templateStartupHostUnsupported(host({ templateStartup: true }))).toBe(false);
-    // The hello-time flag alone is not admitted yet.
-    expect(templateStartupHostUnsupported(host({ helloTemplateStartup: true }))).toBe(true);
-    // A host that is not admitted on this epoch, or offline, proves nothing.
-    expect(templateStartupHostUnsupported(host({}, { admissionEpoch: 3 }))).toBe(false);
-    expect(templateStartupHostUnsupported(host({}, { admissionEpoch: null }))).toBe(false);
-    expect(templateStartupHostUnsupported(host({}, { status: "DISCONNECTED" }))).toBe(false);
-    expect(templateStartupHostUnsupported(null)).toBe(false);
-  });
-
+describe("template startup", () => {
   it("carries the revision's start/ready on launches of ordinary sandboxes only", async () => {
     const findFirst = vi.fn().mockResolvedValue({
       startCmd: "npm start",
@@ -400,20 +377,5 @@ describe("diskOffloadHostUnsupported (U9.2)", () => {
       diskOffloadHostUnsupported({ ...host, status: "DISCONNECTED", daemonDiskOffload: false }),
     ).toBe(false);
     expect(diskOffloadHostUnsupported(null)).toBe(false);
-  });
-});
-
-describe("tunnelPortsHostUnsupported", () => {
-  it("refuses declared tunnel ports only on positive current-epoch evidence", () => {
-    const host = { status: "CONNECTED", connectionEpoch: 3, admissionEpoch: 3 };
-    expect(tunnelPortsHostUnsupported({ ...host, daemonTunnelPorts: false })).toBe(true);
-    expect(tunnelPortsHostUnsupported({ ...host, daemonTunnelPorts: true })).toBe(false);
-    expect(
-      tunnelPortsHostUnsupported({ ...host, admissionEpoch: 2, daemonTunnelPorts: false }),
-    ).toBe(false);
-    expect(
-      tunnelPortsHostUnsupported({ ...host, status: "DISCONNECTED", daemonTunnelPorts: false }),
-    ).toBe(false);
-    expect(tunnelPortsHostUnsupported(null)).toBe(false);
   });
 });

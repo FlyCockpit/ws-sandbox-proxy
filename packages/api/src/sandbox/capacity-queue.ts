@@ -64,7 +64,6 @@ import {
 } from "./placement-materialize";
 import { lockPoolGraph, MAX_ACTIVE_POOL_MEMBERSHIPS } from "./pool-locks";
 import {
-  buildTargetCapabilities,
   type CapacityBlocker,
   eligibleHostIds,
   isEgressGuardRefusal,
@@ -76,7 +75,6 @@ import {
   placementSql,
   poolReserved,
   resolvePlacement,
-  revisionNeedsStartup,
   type WaitablePlacement,
   waitableBlocker,
 } from "./pool-placement";
@@ -450,7 +448,6 @@ async function headEligibleHosts(
     plan: await imageFetchPlan(tx, head.userId, revision),
     build,
     nestedVirt: head.Sandbox.nestedVirt,
-    startup: await revisionNeedsStartup(tx, head.userId, revision.id, buildId),
     credential: await sandboxCredentialPlacementContext(tx, head.sandboxId),
     // Preview tunnels: a head with declared ports can use tunnel hosts only.
     tunnel: head.Sandbox.tunnelEnabled,
@@ -504,8 +501,6 @@ async function headEligibleHosts(
       "compatible",
       "builder",
       "tunnel",
-      // imgcap: never reserve a host the head can never be created on.
-      "hostCapability",
       "templateKnown",
       "online",
       "guard",
@@ -782,7 +777,6 @@ async function followRebuild(
   const rebuild = await rebuildOnMissLocked(tx, principal, sandbox.originalSelector, revision, {
     retryFailed: false,
     now,
-    capabilities: buildTargetCapabilities,
   });
   if (rebuild.kind === "none") return { revisionId: wait.templateRevisionId };
   if (rebuild.kind === "rebuilding") {
@@ -794,17 +788,7 @@ async function followRebuild(
     return "waiting";
   }
   if (rebuild.kind === "refused")
-    return (await endWaitLocked(
-      tx,
-      wait,
-      "FAILED",
-      rebuild.reason === "host_capability_missing"
-        ? "host_capability_missing"
-        : "image_unavailable",
-      now,
-    ))
-      ? "ended"
-      : "gone";
+    return (await endWaitLocked(tx, wait, "FAILED", "image_unavailable", now)) ? "ended" : "gone";
   // Rebuilt: re-resolve the creator's selector (its own allowlists) and
   // follow it. A refusal here ends the wait through `endCodeFor`.
   const next = await resolveTemplateRevision(tx, principal, sandbox.originalSelector, "stored");

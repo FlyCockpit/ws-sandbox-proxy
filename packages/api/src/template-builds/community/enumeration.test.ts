@@ -47,9 +47,9 @@ const REVIEWED_LOADERS: Record<string, { count: number; reason: string }> = {
     reason: "the dedicated UPSTREAM writer: revive/number its pins, read latest, supersede",
   },
   "packages/api/src/sandbox/pool-placement.ts": {
-    count: 2,
+    count: 1,
     reason:
-      "startup read of an already-resolved revision; build acceptance reads the build's own base (an UPSTREAM pin for community builds) only as a placement-SQL parameter, never to launch",
+      "build acceptance reads the build's own base (an UPSTREAM pin for community builds) only as a placement-SQL parameter",
   },
   "packages/api/src/sandbox/capacity-queue.ts": {
     count: 3,
@@ -122,9 +122,8 @@ const REVIEWED_LOADERS: Record<string, { count: number; reason: string }> = {
     reason: "I12 dispatch gate input (sourceKind)",
   },
   "apps/server/src/sandbox-relay/dispatch-gates.ts": {
-    count: 2,
-    reason:
-      "dispatch reads of an already-resolved revision (image host capabilities of the launch's own revision)",
+    count: 1,
+    reason: "start and readiness commands from the revision already selected for the launch",
   },
   "apps/server/src/sandbox-relay/image-handlers.ts": {
     count: 2,

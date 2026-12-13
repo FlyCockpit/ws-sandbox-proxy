@@ -11,6 +11,7 @@
     "streamWindowChunks": 4,
     "pendingReceipts": true,
     "expiryStatusResults": true,
+    "expiryObservationStatus": true,
     "observationFence": true,
     "outputChunkBytes": 65536,
     "censusEntryResults": true,

@@ -353,7 +353,6 @@ function setup() {
               epoch,
               reconciledAt: now - 60_000,
               capable,
-              plan: true,
               send: (frame) => {
                 sent.push(frame as (typeof sent)[number]);
                 return true;
@@ -1761,7 +1760,6 @@ describe("client-stop obligations", () => {
           epoch: 1,
           reconciledAt: 0,
           capable: true,
-          plan: true,
           send: (frame) => {
             t.sent.push(frame as (typeof t.sent)[number]);
             return true;

@@ -29,7 +29,6 @@ import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
 import { pgTestDatabase } from "@wssp/db/testing/pg";
 import { vmLiveMemoryChargeMiB } from "@wssp/sandbox-contracts";
 import { afterAll, expect, it, vi } from "vitest";
-import { getPoolCapacity } from "./capacity-view";
 import {
   hostCapacityConflict,
   hostDrainingConflict,
@@ -250,64 +249,21 @@ it("template only on full hosts while another visible host is empty: pool_full w
   ).rejects.toMatchObject({ data: { code: "sandbox.template_unavailable" } });
   expect(await db.inspect.sandbox.count({ where: { userId: f.id } })).toBe(0);
 });
-it("a revision with a start command places only on templateStartup hosts: no such host is pool_no_compatible_host; full ones carry skipped template_startup; a direct host without it is UNSUPPORTED_CAPABILITY", async () => {
-  const f = await poolFixture(db);
-  await db.inspect.sandboxTemplateRevision.update({
-    where: { id: f.revision.id },
-    data: { startCmd: "python3 -m http.server 8080" },
-  });
-  // No member admitted `templateStartup`: static, never a waitable refusal.
-  await expect(createSandbox(f.owner, f.input)).rejects.toMatchObject({
-    data: { code: "sandbox.pool_no_compatible_host", retryable: false },
-  });
-  expect(await db.inspect.sandbox.count({ where: { userId: f.id } })).toBe(0);
-  await db.inspect.sandboxHost.update({
-    where: { id: f.other.id },
-    data: { daemonFeatures: { egressPolicy: true, terminal: true, templateStartup: true } },
-  });
-  // Even the less loaded host without the capability is never chosen.
-  await db.inspect.sandboxHost.update({
-    where: { id: f.other.id },
-    data: { memoryReservedMiB: 40960 },
-  });
-  expect(
-    (await createSandbox(f.owner, { ...f.input, idempotencyKey: randomUUID() })).sandboxHostId,
-  ).toBe(f.other.id);
-  await releaseFixtureHolds(f);
-  await db.inspect.sandboxHost.update({
-    where: { id: f.other.id },
-    data: { memoryReservedMiB: 65536 },
-  });
-  await expect(
-    createSandbox(f.owner, { ...f.input, idempotencyKey: randomUUID() }),
-  ).rejects.toMatchObject({
-    data: { code: "sandbox.pool_full", reason: "ram", skipped: ["template_startup"] },
-  });
-  // The capacity view composes the same stage: the host fits nothing.
-  const view = await getPoolCapacity(f.owner, { id: f.pool.id, template: "base" });
-  expect(view.fits).toBe(0);
-  expect(view.hosts.find((h) => h.id === f.host.id)).toMatchObject({
-    fits: 0,
-    excludedBy: "template_startup",
-    schedulable: false,
-  });
-  // A direct target is checked under H on the admitted features.
-  await expect(
-    createSandbox(f.owner, {
-      template: "base",
-      sandboxHostId: f.host.id,
-      idempotencyKey: randomUUID(),
-    }),
-  ).rejects.toMatchObject({ code: "BAD_REQUEST", data: { code: "UNSUPPORTED_CAPABILITY" } });
-  // Without a start command the stage admits every host again.
-  await db.inspect.sandboxTemplateRevision.update({
-    where: { id: f.revision.id },
-    data: { startCmd: null },
-  });
-  expect(
-    (await createSandbox(f.owner, { ...f.input, idempotencyKey: randomUUID() })).sandboxHostId,
-  ).toBe(f.host.id);
-});
+it.each(["direct", "pool"] as const)(
+  "places startup templates on the admitted %s target",
+  async (kind) => {
+    const f = await poolFixture(db);
+    await db.inspect.sandboxTemplateRevision.update({
+      where: { id: f.revision.id },
+      data: { startCmd: "python3 -m http.server 8080" },
+    });
+    const input =
+      kind === "direct"
+        ? { template: "base", sandboxHostId: f.host.id, idempotencyKey: randomUUID() }
+        : f.input;
+    expect((await createSandbox(f.owner, input)).sandboxHostId).toBeTruthy();
+  },
+);
 it("template known but not verified on any online host's current connection is template_image_missing", async () => {
   const f = await poolFixture(db);
   await db.inspect.sandboxTemplateAvailability.updateMany({

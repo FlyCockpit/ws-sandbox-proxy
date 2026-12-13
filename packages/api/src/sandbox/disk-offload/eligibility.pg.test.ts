@@ -319,19 +319,8 @@ describe("restoreHostEligibility (§5 matrix)", () => {
     expect(reason(await w.verdict({ purpose: "TEMPLATE_BUILD" }))).toBe("purpose_managed");
   });
 
-  it("guestSudo needs the host capability", async () => {
+  it("restores a sandbox with guestSudo on its owner's admitted host", async () => {
     const w = await eligibleWorld();
-    expect(reason(await w.verdict({ guestSudo: true }))).toBe("guest_sudo_unsupported");
-    await db.inspect.sandboxHost.update({
-      where: { id: w.host.id },
-      data: {
-        daemonFeatures: {
-          egressPolicy: true,
-          guestSudo: true,
-          image: { fetch: true, acceptForeign: true },
-        },
-      },
-    });
     expect(reason(await w.verdict({ guestSudo: true }))).toBe("ok");
   });
 

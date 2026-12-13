@@ -367,6 +367,7 @@ export const daemonCapabilitiesV11Schema = z
     /** B12 blocked-name hints (`egress.refused`); absent means false. */
     egressRefusedHints: z.boolean().optional(),
     /** Optional runtime support for template start and ready commands. */
+    // Workload-capable 1.7.1 daemons send this along with the fields below.
     templateStartup: z.boolean().optional(),
     /** CLI-login credential features; omitted by daemons without them. */
     credentials: credentialCapabilitiesV11Schema.optional(),

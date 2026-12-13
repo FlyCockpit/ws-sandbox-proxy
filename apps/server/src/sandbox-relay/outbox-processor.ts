@@ -98,8 +98,6 @@ import {
   buildDispatchFieldsMatch,
   createEgressAdmissible,
   diskOffloadHostUnsupported,
-  guestSudoHostUnsupported,
-  launchCapabilityVerdict,
   launchEgressAdvertised,
   launchNestedVirtVerdict,
   launchStartup,
@@ -107,8 +105,6 @@ import {
   reclaimAuthorityVerdict,
   retainedStorageAdmits,
   sdkHostBindingHolds,
-  templateStartupHostUnsupported,
-  tunnelPortsHostUnsupported,
 } from "./dispatch-gates.js";
 import {
   classifyRelayDispatchKind,
@@ -716,10 +712,6 @@ async function dispatchClaimedEvent(
               })
             )?.sourceKind ?? null,
         }));
-    // B9: a launch of a revision with a start command carries `startup`. The
-    // session sends it only to a `templateStartup` daemon; any other daemon's
-    // refusal settles the launch as unsupported (settleRefusedDispatch), so a
-    // sandbox never boots without its start command.
     const startup = control ? undefined : await launchStartup(tx, kind, sandbox);
     if (
       !control &&
@@ -1051,14 +1043,6 @@ async function dispatchClaimedEvent(
         : "admitted";
       if (nestedVirtVerdict === "pending") return null;
       const nestedVirtRefused = nestedVirtVerdict === "refused";
-      // imgcap I3: a create boots the revision's image here (a restore boots
-      // the sandbox's stored disk: I3a).
-      const capabilityVerdict =
-        kind === "sandbox.create"
-          ? await launchCapabilityVerdict(tx, hostId, host!.userId, sandbox)
-          : "admitted";
-      if (capabilityVerdict === "pending") return null;
-      const capabilityRefused = capabilityVerdict !== "admitted";
       const egressRefusal =
         advertised && (kind === "sandbox.create" || restore)
           ? await createEgressAdmissible(tx, {
@@ -1069,19 +1053,14 @@ async function dispatchClaimedEvent(
               now,
             })
           : null;
-      if (!advertised || egressRefusal || nestedVirtRefused || capabilityRefused) {
+      if (!advertised || egressRefusal || nestedVirtRefused) {
         const refusalCode = nestedVirtRefused
           ? "unsupported_capability"
-          : capabilityRefused
-            ? "host_capability_missing"
-            : (egressRefusal ?? "unsupported_capability");
-        const refusalDetail = nestedVirtRefused
-          ? safeOperationError("unsupported_capability").message
-          : capabilityRefused
-            ? safeOperationError("host_capability_missing").message
-            : egressRefusal
-              ? safeOperationError(egressRefusal).message
-              : "Host no longer advertises egress-policy enforcement.";
+          : (egressRefusal ?? "unsupported_capability");
+        const refusalDetail =
+          nestedVirtRefused || egressRefusal
+            ? safeOperationError(refusalCode).message
+            : "Host no longer advertises egress-policy enforcement.";
         // The durable event payload keeps dispatchAttempt 0 forever; the
         // operation row alone carries the incremented attempt, so the
         // FAILED/UNKNOWN_OUTCOME split reads the operation, not the payload.
@@ -2197,7 +2176,6 @@ async function settleRefusedDispatch(input: {
               admissionEpoch: true,
               daemonFeatures: true,
               daemonDiskOffload: true,
-              daemonTunnelPorts: true,
             },
           })
         : null;
@@ -2207,30 +2185,13 @@ async function settleRefusedDispatch(input: {
       support?.status === "CONNECTED" &&
       support.admissionEpoch === support.connectionEpoch &&
       !nestedVirtHostAdmits(support, host.userId !== input.event.userId);
-    // imgcap I3: a create refused because the admitted daemon lacks a host
-    // capability the revision requires (the session's own hello gate).
-    const capabilityUnsupported =
-      operation.kind === "CREATE_SANDBOX" &&
-      support?.status === "CONNECTED" &&
-      support.admissionEpoch === support.connectionEpoch &&
-      (await launchCapabilityVerdict(tx, input.hostId, host.userId, sandbox)) !== "admitted";
     const unsupported =
       nestedVirtUnsupported ||
-      capabilityUnsupported ||
       // U9.2: the capability re-check at the current epoch. A restore (or a
       // cached cold reconnect's `expectDisk`) on an admitted daemon without
       // `diskOffload` is refused unsupported, never sent.
       ((diskFields || restore) && diskOffloadHostUnsupported(support)) ||
       (input.prepared.requiresFsProcess === true && fsProcessHostUnsupported(support)) ||
-      // B9: a launch with start/ready commands on an admitted daemon without
-      // `templateStartup` (typed refusal, never a silent start-less boot).
-      (launch && input.prepared.startup !== undefined && templateStartupHostUnsupported(support)) ||
-      // DG-8: a guest-privileged launch on an admitted daemon without
-      // `guestSudo` (a taint-only `guestRoot` cannot degrade either).
-      (launch && input.prepared.guestRoot === true && guestSudoHostUnsupported(support)) ||
-      // Preview tunnels: a launch with declared ports on an admitted daemon
-      // without the tunnel plan (typed refusal, never a frame it would reject).
-      (launch && input.prepared.tunnelPorts !== undefined && tunnelPortsHostUnsupported(support)) ||
       (launch &&
         support != null &&
         support.status === "CONNECTED" &&
@@ -2351,19 +2312,15 @@ async function settleRefusedDispatch(input: {
       attempt: input.prepared.attempt,
       hostId: input.hostId,
     };
-    const unsupportedCode =
-      capabilityUnsupported && !nestedVirtUnsupported
-        ? "host_capability_missing"
-        : "unsupported_capability";
     const failureCode = cancelled
       ? "cancelled"
       : unsupported
-        ? unsupportedCode
+        ? "unsupported_capability"
         : "credential_inactive";
     const failureDetail = cancelled
       ? "Operation cancelled."
       : unsupported
-        ? safeOperationError(unsupportedCode).message
+        ? safeOperationError("unsupported_capability").message
         : "Accepted dispatch authority is inactive.";
     const data: Prisma.SandboxOperationUpdateManyMutationInput =
       state === "QUEUED"

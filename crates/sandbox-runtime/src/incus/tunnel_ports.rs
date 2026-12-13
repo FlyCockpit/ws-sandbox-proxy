@@ -86,14 +86,11 @@ impl IncusClient {
             if revision <= settings.tunnel_revision {
                 return Ok(answer(Outcome::Applied, settings.tunnel_revision));
             }
-            let first = !plan.tunnel_enabled();
-            if first {
-                if !self.supports_live_tunnel_ports() {
-                    return Ok(answer(Outcome::Refused, revision));
-                }
-                self.verify_instance_devices(&instance, &plan)?;
-            } else if !self.probe_atomic_acl_updates() {
+            if !self.probe_atomic_acl_updates() {
                 return Ok(answer(Outcome::Refused, revision));
+            }
+            if !plan.tunnel_enabled() {
+                self.verify_instance_devices(&instance, &plan)?;
             }
             let forwardable: Vec<u16> = plan
                 .tunnel_ports()
@@ -116,7 +113,6 @@ impl IncusClient {
                     before_acl(&forwardable);
                     Ok(())
                 }),
-                first,
             ) {
                 // Ambiguous sends keep the marker until a confirmed rollback.
                 let _ = self.roll_back_tunnel_pending_held(sandbox_id);
@@ -185,7 +181,6 @@ impl IncusClient {
             &[&committed, &pending.ports],
             &committed,
             None::<fn() -> Result<(), RuntimeError>>,
-            plan.tunnel_first_activation,
         )?;
         self.rewrite_tunnel_record(sandbox_id, |settings, _| {
             settings.tunnel_pending = None;
@@ -203,21 +198,7 @@ impl IncusClient {
         allowed: &[&[u16]],
         ports: &[u16],
         write_ahead: Option<impl FnOnce() -> Result<(), RuntimeError>>,
-        require_stream: bool,
     ) -> Result<(), RuntimeError> {
-        // Recovery can run before hello and with preview clients disabled.
-        // Qualify a cold transport here as well as on first enablement.
-        let supported = if require_stream {
-            self.supports_live_tunnel_ports()
-        } else {
-            self.probe_atomic_acl_updates()
-        };
-        if !supported {
-            return Err(RuntimeError::new(
-                SandboxErrorCode::HostRuntimeUnsupported,
-                "incus CLI cannot perform the conditional tunnel ACL write",
-            ));
-        }
         let (_, acl_name) = sandbox_network_names(&plan.sandbox_id);
         let gateway = plan.gateway;
         self.update_acl_with_intent(
@@ -261,7 +242,6 @@ impl IncusClient {
                 Ok(())
             },
             write_ahead,
-            require_stream,
         )
     }
 

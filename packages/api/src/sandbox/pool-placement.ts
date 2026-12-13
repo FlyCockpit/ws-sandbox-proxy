@@ -35,7 +35,6 @@ import {
   buildNoBuilder,
   type CapacityBlocker,
   egressRefused,
-  hostCapabilityMissing,
   hostNotFound,
   leaseExceedsPolicy,
   memberQuota,
@@ -52,11 +51,6 @@ import {
   withRetryable,
 } from "./errors";
 import { STORAGE_HEALTH_STALE_MS } from "./host-admission";
-import {
-  hostCapabilitiesSql,
-  missingHostCapability,
-  targetHasCapabilities,
-} from "./host-capabilities";
 import { requestDigestMetadata } from "./idempotency";
 import {
   fetchableCurrentSql,
@@ -140,19 +134,11 @@ export const PLACEMENT_STAGES = [
   "builder",
   // Nesting capability and owner consent. Actual placement also needs `online`.
   "nestedVirt",
-  // Revisions with a start command only (TRUE otherwise): `templateStartup`.
-  "startup",
   // Creates with declared tunnel ports only (TRUE otherwise): a verified
   // tunnel client the host owner lets this owner use.
   "tunnel",
   // CLI logins (§8, TRUE without logins): hosts the logins' owner policy admits.
   "credentialOwner",
-  // Host capabilities the revision's image needs to be created from
-  // (`host-capabilities.ts`, TRUE when none). A hello that carries them while
-  // admission is pending passes, so an upgraded host that is reconnecting
-  // keeps a request waitable. After builder/credential stages, so those keep
-  // their own refusals.
-  "hostCapability",
   "templateKnown",
   "online",
   "guard",
@@ -181,10 +167,8 @@ export const STATIC_STAGES: readonly PlacementStage[] = [
   "compatible",
   "builder",
   "nestedVirt",
-  "startup",
   "tunnel",
   "credentialOwner",
-  "hostCapability",
   "templateKnown",
   "lease",
   "perVm",
@@ -207,9 +191,6 @@ export type PlacementQuery = {
   plan?: ImageFetchPlan | null;
   /** Template build create: activates the `builder` stage (null/absent: not a build). */
   build?: BuildPlacement | null;
-  /** The launch carries start/ready commands (`revisionNeedsStartup`):
-   * activates the `startup` stage. */
-  startup?: boolean;
   nestedVirt?: boolean;
   /** CLI logins (§8): what the attached logins need from a host (null: none). */
   credential?: CredentialPlacementContext | null;
@@ -218,38 +199,6 @@ export type PlacementQuery = {
   /** Preview tunnels: activates the `tunnel` stage. */
   tunnel?: boolean;
 };
-
-/**
- * B9: a launch of this revision carries start/ready commands, so it may be
- * placed only on hosts whose daemon admitted `templateStartup` on the current
- * connection (the `startup` stage). A build VM never runs them: it boots its
- * base revision only to run recipe steps. The outbox keeps refusing such a
- * launch on an unsupported daemon as a backstop (`templateStartupHostUnsupported`).
- */
-export async function revisionNeedsStartup(
-  tx: Prisma.TransactionClient,
-  ownerId: string,
-  revisionId: string,
-  buildId: string | null | undefined,
-): Promise<boolean> {
-  if (buildId) return false;
-  const row = await tx.sandboxTemplateRevision.findFirst({
-    where: { id: revisionId, userId: ownerId },
-    select: { startCmd: true },
-  });
-  return row?.startCmd != null;
-}
-
-/** The daemon admitted `templateStartup` on its current connection (host
- * admission writes it per epoch; the `startup` stage's SQL in TS). */
-function hostAdmitsTemplateStartup(features: Prisma.JsonValue | null): boolean {
-  return (
-    features != null &&
-    typeof features === "object" &&
-    !Array.isArray(features) &&
-    features.templateStartup === true
-  );
-}
 
 const AND = (parts: Prisma.Sql[]) =>
   parts.length === 0 ? PrismaValue.sql`TRUE` : PrismaValue.join(parts, " AND ");
@@ -310,21 +259,19 @@ export function placementSql(q: PlacementQuery) {
         AND (h."userId" = ${owner.ownerId}
           OR (h."daemonFeatures"->'helloNestedVirtForOthers') = 'true'::jsonb))`
     : PrismaValue.sql`FALSE`;
-  const requiredCapabilities = revision.requiredCapabilities;
-  // Mirrors `pendingNestedVirt` for `compatible`: an upgraded host's first
-  // hello (admission pending) carries every required capability.
-  const pendingCapabilities =
-    requiredCapabilities.length > 0
-      ? PrismaValue.sql`(h.status = 'CONNECTED'
+  // A guest-capable host admitting its current connection can keep a
+  // published-image request waitable. Placement still needs current admission.
+  const pendingImageHost =
+    revision.requiredCapabilities.length > 0
+      ? PrismaValue.sql`(h.status = 'CONNECTED' AND h."relayUpdateOnly" = false
         AND h."admissionEpoch" IS DISTINCT FROM h."connectionEpoch"
-        AND h."daemonRuntime" IN ('FAKE', 'INCUS_KVM') AND h."egressEnforcement" = true
-        AND ${hostCapabilitiesSql(requiredCapabilities, { pending: true })})`
+        AND h."daemonRuntime" IN ('FAKE', 'INCUS_KVM') AND h."egressEnforcement" = true)`
       : PrismaValue.sql`FALSE`;
   const stages: Record<PlacementStage, Prisma.Sql> = {
     enabled: PrismaValue.sql`m.enabled = true`,
     compatible: PrismaValue.sql`((h."admissionRuntime" IN ('FAKE', 'INCUS_KVM')
         AND h."egressEnforcement" = true AND (h."daemonFeatures"->'egressPolicy') = 'true'::jsonb)
-        OR ${pendingNestedVirt} OR ${pendingCapabilities})`,
+        OR ${pendingNestedVirt} OR ${pendingImageHost})`,
     builder: builder ? builder.admits : PrismaValue.sql`TRUE`,
     nestedVirt: q.nestedVirt
       ? PrismaValue.sql`COALESCE(((h."daemonFeatures"->'nestedVirt') = 'true'::jsonb
@@ -332,12 +279,8 @@ export function placementSql(q: PlacementQuery) {
             OR (h."daemonFeatures"->'nestedVirtForOthers') = 'true'::jsonb))
           OR ${pendingNestedVirt}, false)`
       : PrismaValue.sql`TRUE`,
-    hostCapability: hostCapabilitiesSql(requiredCapabilities, { pending: true }),
-    startup: q.startup
-      ? PrismaValue.sql`COALESCE((h."daemonFeatures"->'templateStartup') = 'true'::jsonb, false)`
-      : PrismaValue.sql`TRUE`,
     tunnel: q.tunnel
-      ? PrismaValue.sql`(h."daemonTunnelPorts" AND h."daemonTunnel" IS NOT NULL AND (h."userId" = ${owner.ownerId}
+      ? PrismaValue.sql`(h."daemonTunnel" IS NOT NULL AND (h."userId" = ${owner.ownerId}
           OR COALESCE((h."daemonTunnel"->'allowForOthers') = 'true'::jsonb, false)))`
       : PrismaValue.sql`TRUE`,
     credentialOwner: credentialOwnerSql(q.credential, owner.ownerId),
@@ -437,8 +380,6 @@ export async function explainBuildPlacement(
     compatible: "incompatible",
     builder: "not_builder",
     nestedVirt: "incompatible",
-    hostCapability: "host_capability_missing",
-    startup: "startup_unsupported",
     tunnel: "incompatible",
     credentialOwner: "credential",
     templateKnown: "image_unknown",
@@ -591,7 +532,6 @@ async function maxPathLimit(
 }
 
 const SKIPPED_REASONS = [
-  "template_startup",
   "template_unavailable",
   "lease_policy",
   "vm_size",
@@ -607,27 +547,24 @@ async function skippedReasons(
   q: PlacementQuery,
 ): Promise<SkippedReason[]> {
   const sql = placementSql({ ...q, selectedId: null, excludedHostIds: [] });
-  const startup = PrismaValue.sql`COALESCE((${sql.stages.startup}), false)`;
   const known = PrismaValue.sql`COALESCE((${sql.stages.templateKnown}), false)`;
   const lease = PrismaValue.sql`COALESCE((${sql.stages.lease}), false)`;
   const perVm = PrismaValue.sql`COALESCE((${sql.stages.perVm}), false)`;
   const credential = PrismaValue.sql`COALESCE((${sql.stages.credentialOwner}), false)`;
   const rows = await tx.$queryRaw<
     {
-      startup: boolean | null;
       template: boolean | null;
       lease: boolean | null;
       vm: boolean | null;
       credential: boolean | null;
     }[]
-  >`SELECT bool_or(NOT ${startup}) AS startup, bool_or(${startup} AND NOT ${known}) AS template,
-      bool_or(${startup} AND ${known} AND NOT ${lease}) AS lease,
-      bool_or(${startup} AND ${known} AND ${lease} AND NOT ${perVm}) AS vm,
+  >`SELECT bool_or(NOT ${known}) AS template,
+      bool_or(${known} AND NOT ${lease}) AS lease,
+      bool_or(${known} AND ${lease} AND NOT ${perVm}) AS vm,
       bool_or(NOT ${credential}) AS credential
     ${sql.from} WHERE ${sql.where(["enabled", "compatible", "builder"])}`;
   const row = rows[0];
   return [
-    ...(row?.startup ? (["template_startup"] as const) : []),
     ...(row?.template ? (["template_unavailable"] as const) : []),
     ...(row?.lease ? (["lease_policy"] as const) : []),
     ...(row?.vm ? (["vm_size"] as const) : []),
@@ -852,25 +789,13 @@ export async function resolvePlacement(
       if (hostImageFeatures(host?.daemonFeatures ?? null)?.build !== true)
         throw buildNoBuilder({ builder: true, capture_policy: false, lease: false });
     }
-    // The `startup` stage on a direct target. H is held and the host's
-    // admission is current (resolveDirectPlacement), so its features are
-    // positive current-epoch evidence and cannot change before commit.
-    if (await revisionNeedsStartup(tx, owner.ownerId, resolved.revision.id, options.buildId)) {
-      const host = await tx.sandboxHost.findFirst({
-        where: { id: input.sandboxHostId, userId: owner.ownerId },
-        select: { daemonFeatures: true },
-      });
-      if (!hostAdmitsTemplateStartup(host?.daemonFeatures ?? null))
-        throw unsupportedCapability("template_startup");
-    }
     // Preview tunnels on a direct (own) target: a verified client.
     if (input.tunnel === true) {
       const host = await tx.sandboxHost.findFirst({
         where: { id: input.sandboxHostId, userId: owner.ownerId },
-        select: { daemonTunnel: true, daemonTunnelPorts: true },
+        select: { daemonTunnel: true },
       });
-      if (!host?.daemonTunnel || !host.daemonTunnelPorts)
-        throw tunnelRefused("tunnel_host_unsupported");
+      if (!host?.daemonTunnel) throw tunnelRefused("tunnel_host_unsupported");
     }
     // H is held (resolveDirectPlacement → lockAdmissionHost): the host
     // ceiling cannot change before commit. No pool path on a direct target.
@@ -974,7 +899,6 @@ export async function resolvePlacement(
     const rebuild = await rebuildOnMissLocked(tx, owner, input.template, revision, {
       retryFailed: true,
       now: sampledAt,
-      capabilities: buildTargetCapabilities,
     });
     // The tag moved past a finished rebuild: resolve it again.
     if (rebuild.kind === "rebuilt") throw new PlacementChanged();
@@ -1092,7 +1016,6 @@ export async function poolPlacementQuery(
     plan: await imageFetchPlan(tx, owner.ownerId, revision),
     build: buildId ? await requireBuildPlacement(tx, owner.ownerId, buildId) : null,
     nestedVirt: resolveNestedVirt(input.nestedVirt, revision.nestedVirt),
-    startup: await revisionNeedsStartup(tx, owner.ownerId, revision.id, buildId),
     credential: input.credential ?? null,
     egressMode: input.egressMode,
     tunnel: input.tunnel === true,
@@ -1107,16 +1030,12 @@ const BUILD_TARGET_STAGES: readonly PlacementStage[] = [
   "lease",
 ];
 
-/** The inputs of build acceptance (`requireBuildTarget`, `buildTargetCapabilities`). */
-export type BuildTargetInput = {
+/** Inputs for build acceptance. */
+type BuildTargetInput = {
   templateId: string;
   baseRevisionId: string;
   size: VmSize;
   timeoutMs: number;
-  /** Capabilities a VM of the build's OUTPUT needs on the same target
-   * (a community build's verify VM, or the creates a rebuild serves:
-   * `publishedImageCapabilities()`). */
-  outputRequires?: readonly string[];
 };
 
 /** The base revision acceptance reads (placement's revision shape). */
@@ -1159,67 +1078,6 @@ async function buildTargetSql(
 }
 
 /**
- * The capability verdict of build acceptance (imgcap I3), computed on its
- * own so no other refusal can stand in for it: the capability the target
- * lacks, or null when both obligations hold.
- * - Base: some candidate that passes the canonical build-target stages
- *   (builder for this owner, compatible, lease) can create from the base.
- *   Unknown never refuses: a member (or the direct host) with no hello on
- *   this connection counts; a connected one between hello and admission
- *   counts by its hello. With no eligible builder at all a requirement is
- *   not met.
- * - Output: some enabled member of the target can create from the output
- *   (`targetHasCapabilities`; no builder needed, e.g. a verify VM).
- * Every new build insertion uses it: `requireBuildTarget` (user and community
- * builds) after its ordinary checks, and system rebuild-on-miss directly
- * (rebuild.ts), which refuses on any non-null verdict.
- */
-export async function buildTargetCapabilities(
-  tx: Prisma.TransactionClient,
-  owner: Principal,
-  target: { poolId: string | null; requestedHostId: string | null },
-  build: BuildTargetInput,
-): Promise<string | null> {
-  const base = await buildBase(tx, owner.ownerId, build.baseRevisionId);
-  const required = base?.requiredCapabilities ?? [];
-  if (required.length > 0) {
-    if (target.poolId === null) {
-      const host = await tx.sandboxHost.findFirst({
-        where: {
-          id: target.requestedHostId ?? "",
-          userId: owner.ownerId,
-          deletionRequestedAt: null,
-        },
-        select: { daemonFeatures: true, admissionRuntime: true },
-      });
-      if (host && host.admissionRuntime !== null) {
-        if (hostImageFeatures(host.daemonFeatures)?.build !== true) return required[0] ?? null;
-        const missing = missingHostCapability(host.daemonFeatures, required);
-        if (missing) return missing;
-      }
-    } else if (base) {
-      const { sql, pending, builders } = await buildTargetSql(
-        tx,
-        owner,
-        target.poolId,
-        base,
-        build,
-      );
-      const capable = await tx.$queryRaw<{ ok: number }[]>`
-        SELECT 1 AS ok ${sql.from} WHERE ${sql.where([])}
-          AND (((${builders}) AND (${sql.stages.hostCapability}))
-            OR ((${pending}) AND (h.status <> 'CONNECTED' OR (${sql.stages.hostCapability}))))
-        LIMIT 1`;
-      if (capable.length === 0) return required[0] ?? null;
-    }
-  }
-  const output = build.outputRequires ?? [];
-  if (output.length > 0 && !(await targetHasCapabilities(tx, owner.ownerId, target, output)))
-    return output[0] ?? null;
-  return null;
-}
-
-/**
  * Build acceptance (plan template-builds §4): refuse up front, with the same
  * `template.build_no_builder` and hints, a build whose VM no host could ever
  * take, instead of accepting it and failing it at placement
@@ -1240,12 +1098,6 @@ export async function requireBuildTarget(
   build: BuildTargetInput,
 ): Promise<void> {
   const lease = leaseRequestOf(build.timeoutMs);
-  // imgcap I3: after the ordinary builder/lease checks, the same capability
-  // verdict a system rebuild uses (`buildTargetCapabilities`).
-  const capabilities = async () => {
-    const missing = await buildTargetCapabilities(tx, owner, target, build);
-    if (missing) throw hostCapabilityMissing(missing);
-  };
   if (target.poolId === null) {
     const host = await tx.sandboxHost.findFirst({
       where: { id: target.requestedHostId ?? "", userId: owner.ownerId, deletionRequestedAt: null },
@@ -1257,7 +1109,6 @@ export async function requireBuildTarget(
     if (host.admissionRuntime === null) return;
     if (hostImageFeatures(host.daemonFeatures)?.build !== true)
       throw buildNoBuilder({ builder: true, capture_policy: false, lease: false });
-    await capabilities();
     // The direct path's limit, as resolvePlacement applies it to a build.
     const limit = effectiveLeaseLimit({
       deployment: deploymentLeaseMaxMs(),
@@ -1289,7 +1140,6 @@ export async function requireBuildTarget(
       AND ((${builders}) OR (${pending}))
     LIMIT 1`;
   if (rows.length === 0) throw buildNoBuilder(await buildSkipped(tx, query));
-  await capabilities();
 }
 
 /** Diagnose why no host passes every stage; always throws. Capacity refusals
@@ -1307,15 +1157,9 @@ async function placementCascade(
   if (!(await passes("compatible"))) throw poolNoCompatibleHost();
   if (!(await passes("builder"))) throw buildNoBuilder(await buildSkipped(tx, query));
   if (!(await passes("nestedVirt"))) throw unsupportedCapability("nested_virt");
-  // No visible host runs start/ready commands: static, like `compatible`.
-  if (!(await passes("startup"))) throw poolNoCompatibleHost();
   // No visible host runs tunnels for this owner: typed, never a wait.
   if (!(await passes("tunnel"))) throw tunnelRefused("tunnel_no_host");
   if (!(await passes("credentialOwner"))) throw credentialError("credential.host_forbidden");
-  // No visible host can create from this image with its own identity:
-  // static (a host update lifts it), never a wait.
-  if (!(await passes("hostCapability")))
-    throw hostCapabilityMissing(query.revision.requiredCapabilities[0] ?? "unknown");
   if (!(await passes("templateKnown"))) throw templateUnavailable();
   if (!(await passes("online"))) throw poolUnavailable(await feasible(), await skipped());
   // Online members exist but none holds an active egress guard lease. A

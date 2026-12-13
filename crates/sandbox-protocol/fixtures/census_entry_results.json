@@ -12,6 +12,7 @@
     "outputChunkBytes": 65536,
     "pendingReceipts": true,
     "expiryStatusResults": true,
+    "expiryObservationStatus": true,
     "observationFence": true,
     "commandRetire": true
   },

@@ -4,6 +4,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+### Upgrade notes
+
+- **Breaking (Incus hosts):** upgrade the Incus daemon and CLI to 7.4 or later before updating the wssp daemon. Network policy updates now require streamed request bodies and conditional ACL writes.
+
 ### Security
 
 - An MCP tool result is withheld when part of the calling credential's grant is removed while the call runs, also when another account removes it. This covers a shared pool deleted by its owner (directly, or with the owner's account), a share removed, a selected host deleted, and a selected CLI login deleted. Retry the call.

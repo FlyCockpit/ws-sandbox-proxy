@@ -61,23 +61,19 @@ it.each([new ORPCError("FORBIDDEN"), new Error("database fault"), unsupportedCap
   },
 );
 
-it("orders the build and startup stages right after compatible, in the static set too", async () => {
+it("orders the builder and nesting stages after compatible", async () => {
   const { PLACEMENT_STAGES, STATIC_STAGES } = await import("./pool-placement");
-  // The tunnel stage and CLI logins' static owner stage follow them, then the
-  // image's host capabilities (imgcap), before templateKnown.
   const head = [
     "enabled",
     "compatible",
     "builder",
     "nestedVirt",
-    "startup",
     "tunnel",
     "credentialOwner",
-    "hostCapability",
     "templateKnown",
   ];
-  expect(PLACEMENT_STAGES.slice(0, 9)).toEqual(head);
-  expect(STATIC_STAGES.slice(0, 9)).toEqual(head);
+  expect(PLACEMENT_STAGES.slice(0, head.length)).toEqual(head);
+  expect(STATIC_STAGES.slice(0, head.length)).toEqual(head);
 });
 
 it("the tunnel stage is inert unless the create declares tunnel ports", async () => {
@@ -103,29 +99,6 @@ it("the tunnel stage is inert unless the create declares tunnel ports", async ()
   expect(on.sql).toContain('"daemonTunnel" IS NOT NULL');
   expect(on.sql).toContain("allowForOthers");
   expect(on.values).toContain("owner");
-});
-
-it("the startup stage is inert unless the revision has a start command", async () => {
-  const { placementSql } = await import("./pool-placement");
-  const { requestDigestMetadata } = await import("./idempotency");
-  vi.mocked(requestDigestMetadata).mockReturnValue({ requestDigestKeyId: "k" } as never);
-  const query = {
-    viewer: viewerOf(sessionPrincipal("owner-1")),
-    poolId: "pool-1",
-    revision: {
-      id: "r",
-      incusFingerprint: "f",
-      architecture: "x86_64",
-      manifestDigest: "d",
-      requiredCapabilities: [],
-    },
-    size: { cpuCount: 1, memoryMiB: 512, diskGiB: 1 },
-    now: new Date(0),
-  };
-  expect(placementSql(query).stages.startup.sql).toBe("TRUE");
-  expect(placementSql({ ...query, startup: true }).stages.startup.sql).toContain(
-    "'templateStartup'",
-  );
 });
 
 it("the builder stage is inert unless the query is a build", async () => {

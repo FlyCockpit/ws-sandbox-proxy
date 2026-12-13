@@ -410,6 +410,50 @@ describe("community latest retirement and legacy repair (R4, tagretire)", () => 
     expect(await row(buildId)).toMatchObject({ state: "SUCCEEDED" });
   });
 
+  it("keeps the old upstream pin when the original pool has no enabled member", async () => {
+    const f = await latestFixture();
+    const templateId = f.created.template.id;
+    const pool = await db.inspect.sandboxPool.create({
+      data: { userId: f.id, slug: "disabled", label: "Disabled" },
+    });
+    await db.inspect.sandboxPoolMember.create({
+      data: {
+        userId: f.id,
+        hostOwnerId: f.id,
+        poolId: pool.id,
+        sandboxHostId: f.host.id,
+        enabled: false,
+      },
+    });
+    await db.inspect.sandboxTemplateBuild.updateMany({
+      where: { userId: f.id, templateId },
+      data: { poolId: pool.id, requestedHostId: null, targetKey: pool.id },
+    });
+    const pin = await db.inspect.sandboxTemplateRevision.findFirstOrThrow({
+      where: { userId: f.id, templateId, sourceKind: "UPSTREAM", retiredAt: null },
+    });
+    const newDigest = "f".repeat(64);
+    const updatedIndex = new CommunityIndexClient(
+      async () => new Response(fixture.replaceAll(PIN.slice(7), newDigest)),
+    );
+    await expect(
+      refreshCommunityTemplate(
+        f.session,
+        { templateId, idempotencyKey: randomUUID() },
+        new Date(),
+        updatedIndex,
+      ),
+    ).resolves.toEqual({ kind: "skipped", reason: "no_target" });
+    expect(
+      await db.inspect.sandboxTemplateRevision.findUniqueOrThrow({ where: { id: pin.id } }),
+    ).toMatchObject({ retiredAt: null });
+    expect(
+      await db.inspect.sandboxTemplateBuild.count({
+        where: { userId: f.id, templateId, state: "QUEUED" },
+      }),
+    ).toBe(0);
+  });
+
   it("verification refuses an output whose history is not a COMMUNITY_PREP build and rolls back publication", async () => {
     const f = await owner();
     const { created, buildId, revisionId } = await toVerify(f);

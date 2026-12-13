@@ -282,33 +282,6 @@ fn first_declaration_does_not_ratify_an_existing_unrecorded_rule() {
     assert!(!client.live_acl_matches_record("sbx-1"));
 }
 
-#[test]
-fn older_inline_cli_keeps_compact_updates_and_refuses_an_unrecoverable_write() {
-    let (client, log) = client_for_with_log("running");
-    applied(&client, &tunnel_plan(&[]));
-    let inline_cli = log.parent().unwrap().join("cli-without-data-file");
-    std::fs::write(&inline_cli, "").unwrap();
-    let mut restarted = IncusClient::new(client.binary.clone(), client.project.clone());
-    restarted.state_dir = client.state_dir.clone();
-    assert!(!restarted.supports_live_tunnel_ports());
-    // A sandbox enabled at create can still change ports on the inline CLI.
-    assert_eq!(update(&restarted, 1, &[3000]).0.outcome, Outcome::Applied);
-
-    // Standalone DNS fences can grow an ACL past the inline argv limit.
-    std::fs::remove_file(&inline_cli).unwrap();
-    seed_large_dns_acl(&client);
-    std::fs::write(&inline_cli, "").unwrap();
-    let error = restarted
-        .update_tunnel_ports("sbx-1", 2, &[5173], &|_| {
-            panic!("must not prepare an oversized PUT")
-        })
-        .expect_err("too large for the inline CLI");
-    assert_eq!(error.code, SandboxErrorCode::HostRuntimeUnsupported);
-    assert_eq!(recorded(&restarted).tunnel_pending, None);
-    assert_eq!(recorded(&restarted).tunnel_revision, 1);
-    assert_eq!(live_tunnel_ports(&restarted).as_deref(), Some("3000"));
-}
-
 fn seed_large_dns_acl(client: &IncusClient) {
     let (_, acl) = sandbox_network_names("sbx-1");
     client
@@ -360,10 +333,10 @@ fn a_query_that_dies_before_parsing_never_qualifies_the_cli() {
     let (client, log) = client_for_with_log("running");
     let fail_probe = log.parent().unwrap().join("cli-query-exits-before-parsing");
     std::fs::write(&fail_probe, "").unwrap();
-    assert!(!client.supports_live_tunnel_ports());
-    assert!(!client.supports_live_tunnel_ports());
+    assert!(!client.probe_atomic_acl_updates());
+    assert!(!client.probe_atomic_acl_updates());
     std::fs::remove_file(fail_probe).unwrap();
-    assert!(client.supports_live_tunnel_ports());
+    assert!(client.probe_atomic_acl_updates());
 }
 
 #[test]
@@ -375,7 +348,7 @@ fn first_declaration_rollback_waits_for_streaming_and_restores_the_plain_plan() 
         .update_tunnel_ports("sbx-1", 1, &[3000], &|_| {
             std::fs::write(&inline_cli, "").unwrap();
         })
-        .expect_err("first declaration cannot fall back to an inline request");
+        .expect_err("the required transport disappeared after preparing the first declaration");
     assert_eq!(error.code, SandboxErrorCode::HostRuntimeUnsupported);
     assert_eq!(recorded(&client).tunnel_pending.unwrap().revision, 1);
     assert_eq!(recorded(&client).tunnel_ports, Some(vec![]));
@@ -389,10 +362,6 @@ fn first_declaration_rollback_waits_for_streaming_and_restores_the_plain_plan() 
     restarted.state_dir = client.state_dir.clone();
     let lock = restarted.sandbox_lock("sbx-1");
     let _guard = lock.lock().unwrap();
-    assert!(
-        restarted.probe_atomic_acl_updates(),
-        "the inline path works"
-    );
     assert_eq!(
         restarted
             .resolve_tunnel_pending_locked("sbx-1")

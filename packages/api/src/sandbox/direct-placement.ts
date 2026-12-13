@@ -15,7 +15,6 @@ import { egressGuardLeased } from "./egress-guard";
 import type { EgressHostFacts } from "./egress-policy";
 import {
   egressRefused,
-  hostCapabilityMissing,
   hostCapacityConflict,
   hostNotFound,
   hostUnavailable,
@@ -31,7 +30,6 @@ import {
   requireHostVmCapacity,
   selectStoragePool,
 } from "./host-admission";
-import { missingHostCapability } from "./host-capabilities";
 import { requireHostJournalKeyAck } from "./idempotency";
 import { directFetchDecision, type ImageFetchPlan } from "./image-placement";
 import { foreignCopyUsableSql } from "./image-store/access";
@@ -110,7 +108,6 @@ export async function resolveDirectPlacement(
     observedAt,
     credential,
     nestedVirt: resolveNestedVirt(nestedVirt, revision.nestedVirt),
-    requiredCapabilities: revision.requiredCapabilities,
     image: async (host, now) => {
       await tx.$queryRaw`SELECT id FROM sandbox_logical_template WHERE id = ${revision.templateId} AND "userId" = ${owner.ownerId} FOR SHARE`;
       await tx.$queryRaw`SELECT id FROM sandbox_template_revision WHERE id = ${revision.id} AND "userId" = ${owner.ownerId} FOR SHARE`;
@@ -181,7 +178,6 @@ export type DirectTargetInput = {
   /** The image's host capabilities (`host-capabilities.ts`): a create's
    * revision's; a restore passes none (it boots its stored disk, imgcap
    * I3a). Required, so no caller can forget it. */
-  requiredCapabilities: readonly string[];
   credential?: CredentialPlacementContext | null;
   /** Create only: the image half of the admission (availability or a fetch
    * plan), run under H after the journal-key ack and before the fit checks.
@@ -258,9 +254,6 @@ export async function selectDirectTarget(tx: Prisma.TransactionClient, input: Di
     throw hostUnavailable("Host has no current launch admission evidence.");
   if (input.nestedVirt && !hostAdmitsNestedVirt(host.daemonFeatures, hostOwnerId !== input.ownerId))
     throw unsupportedCapability("nested_virt");
-  // imgcap I3: this admitted epoch must boot the image with its identity.
-  const missingCapability = missingHostCapability(host.daemonFeatures, input.requiredCapabilities);
-  if (missingCapability) throw hostCapabilityMissing(missingCapability);
   // CLI logins (§8): a foreign host (including a pool member, which drops
   // the owner filter above) needs every attached login opted in, and every
   // target needs the credential capability.
@@ -328,7 +321,6 @@ export async function selectDirectTarget(tx: Prisma.TransactionClient, input: Di
     // Read under H: the guestSudo resolver's facts (current admission only).
     guestSudoHost: {
       ownerId: hostOwnerId,
-      guestSudo: host.daemonFeatures.guestSudo === true,
       guestSudoForOthers: host.daemonGuestSudoForOthers,
     } satisfies GuestSudoHostFacts,
   };

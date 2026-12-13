@@ -32,7 +32,6 @@ import {
   requireStaticCapacityMatch,
   STORAGE_HEALTH_STALE_MS,
 } from "@wssp/api/sandbox/host-admission";
-import { admittedHostCapabilityEvidence } from "@wssp/api/sandbox/host-capabilities";
 import { hashOperationRequestBody, requestDigestMetadata } from "@wssp/api/sandbox/idempotency";
 import { defaultIncusInstanceName } from "@wssp/api/sandbox/incus-name";
 import { restoreOffloadOf } from "@wssp/api/sandbox/launch-mode";
@@ -2273,20 +2272,11 @@ export async function recordHostAdmission(
     const helloFeatures = host?.daemonFeatures ?? null;
     const helloImage = admittedImageFeatures(helloFeatures, message.image);
     const helloCredentials = admittedCredentialFeatures(helloFeatures);
-    const templateStartup =
-      helloFeatures != null &&
-      typeof helloFeatures === "object" &&
-      !Array.isArray(helloFeatures) &&
-      helloFeatures.helloTemplateStartup === true;
     const hello =
       helloFeatures != null && typeof helloFeatures === "object" && !Array.isArray(helloFeatures)
         ? helloFeatures
         : {};
-    const guestSudo = hello.helloGuestSudo === true;
     const nestedVirt = message.runtimeKind === "incus_kvm" && hello.helloNestedVirt === true;
-    // Host capabilities (host-capabilities.ts): only this epoch's hello says
-    // so, and only a runtime that boots guests.
-    const hostCapabilities = admittedHostCapabilityEvidence(helloFeatures, message.runtimeKind);
     const written = await tx.sandboxHost.updateMany({
       where: {
         id: sender.hostId,
@@ -2310,10 +2300,6 @@ export async function recordHostAdmission(
           terminal: message.terminal,
           ...(message.journalId ? { journalId: message.journalId } : {}),
           ...(helloImage ? { image: helloImage } : {}),
-          // B9: the hello's start/ready capability, admitted for this epoch.
-          ...(templateStartup ? { templateStartup: true } : {}),
-          // guestSudo (grant and host-proof retirement), admitted for this epoch.
-          ...(guestSudo ? { guestSudo: true } : {}),
           ...(nestedVirt
             ? { nestedVirt: true, nestedVirtForOthers: hello.helloNestedVirtForOthers === true }
             : {}),
@@ -2321,7 +2307,6 @@ export async function recordHostAdmission(
             ? { nestedVirtReason: hello.helloNestedVirtReason }
             : {}),
           ...(helloCredentials ? { credentials: helloCredentials } : {}),
-          ...hostCapabilities,
         },
         ...(helloImage && message.image
           ? {

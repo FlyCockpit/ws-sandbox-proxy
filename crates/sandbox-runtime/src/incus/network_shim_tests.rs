@@ -264,14 +264,11 @@ fn apply_is_idempotent_across_create_retries() {
 }
 
 #[test]
-fn partial_rule_apply_rolls_back_the_acl() {
-    let (runtime, log) = runtime_for("egress_rule_partial");
-    // Older supported CLIs retain the identity writer and can leave a partial
-    // install. Current CLIs install the complete rule set atomically.
-    fs::write(log.parent().unwrap().join("cli-without-query-headers"), "").unwrap();
+fn rejected_conditional_acl_install_rolls_back_the_acl() {
+    let (runtime, log) = runtime_for("egress_rule_add_fail");
     let err = runtime
         .create_bound(&create_with_policy())
-        .expect_err("rule add fails mid-apply");
+        .expect_err("conditional ACL install refused");
     assert_ne!(err.code, SandboxErrorCode::ProtocolError);
     let (_, acl) = sandbox_network_names("sbx-1");
     let lines = log_lines(&log);
@@ -279,7 +276,7 @@ fn partial_rule_apply_rolls_back_the_acl() {
         lines
             .iter()
             .any(|line| line.contains(&format!("network acl delete {acl}"))),
-        "rollback must delete the partially applied ACL: {}",
+        "rollback must delete the unprovisioned ACL: {}",
         lines.join("\n")
     );
     assert!(!log_invoked(&log, "init"), "VM must never launch");
@@ -450,7 +447,7 @@ fn capability_reflects_daemon_evidence() {
             .expect("capability query")
     );
     // R22-F1: CVE-2025-52890 — 6.12/6.13 advertise network_acl but cannot
-    // reliably enforce anti-spoofing; only the fixed 6.14+ is accepted.
+    // reliably enforce anti-spoofing; the 7.4 floor excludes vulnerable releases.
     for mode in ["egress_vulnerable_6_12", "egress_vulnerable_6_13"] {
         let (runtime, _) = runtime_for(mode);
         assert!(
@@ -466,7 +463,7 @@ fn capability_reflects_daemon_evidence() {
 /// body: reading it makes no further Incus call, so it cannot delay the hello.
 #[test]
 fn incus_version_is_recorded_by_the_capability_query_without_another_call() {
-    for (mode, version) in [("running", "6.14"), ("egress_vulnerable_6_13", "6.13.1")] {
+    for (mode, version) in [("running", "7.4"), ("egress_vulnerable_6_13", "6.13.1")] {
         let (runtime, log) = runtime_for(mode);
         assert_eq!(runtime.incus_version(), None, "{mode}: nothing read yet");
         let _ = runtime
@@ -495,6 +492,30 @@ fn unsupported_daemon_fails_create_closed() {
                 .iter()
                 .any(|line| line.starts_with("network create")),
             "{mode}: the apply path must never provision on a vulnerable daemon"
+        );
+    }
+}
+
+#[test]
+fn a_current_daemon_with_an_old_cli_cannot_advertise_egress_or_apply() {
+    for missing in ["cli-without-query-headers", "cli-without-data-file"] {
+        let (runtime, log) = runtime_for("running");
+        std::fs::write(log.parent().unwrap().join(missing), "").unwrap();
+        assert!(!runtime.egress_enforcement_capability().unwrap());
+        assert_eq!(runtime.incus_version().as_deref(), Some("7.4"));
+        assert!(
+            runtime
+                .egress_enforcement_unavailable_reason()
+                .unwrap()
+                .contains("incus CLI")
+        );
+        let err = runtime.create_bound(&create_with_policy()).unwrap_err();
+        assert_eq!(err.code, SandboxErrorCode::UnsupportedCapability);
+        assert!(!log_invoked(&log, "init"));
+        assert!(
+            !log_lines(&log)
+                .iter()
+                .any(|line| line.starts_with("network create") || line.contains("acl rule add"))
         );
     }
 }
@@ -5838,8 +5859,8 @@ fn unavailable_egress_reason_names_the_daemon_version() {
     let (runtime, _) = runtime_for("running");
     assert_eq!(runtime.egress_enforcement_unavailable_reason(), None);
     for (mode, needle) in [
-        ("egress_old_daemon", "incus 5.21.2 is older than 6.14"),
-        ("egress_vulnerable_6_13", "incus 6.13.1 is older than 6.14"),
+        ("egress_old_daemon", "incus 5.21.2 is older than 7.4"),
+        ("egress_vulnerable_6_13", "incus 6.13.1 is older than 7.4"),
         ("egress_daemon_unsupported", "`network_acl`"),
     ] {
         let (runtime, _) = runtime_for(mode);

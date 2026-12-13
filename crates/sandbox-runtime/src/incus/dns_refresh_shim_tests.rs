@@ -17,7 +17,7 @@ use super::dns::unix_now;
 use super::dns_refresh::{REFRESH_BATCH, REFRESH_PARALLELISM, refresh_pass_at};
 use super::kvm::IncusKvmRuntime;
 use super::network::{policy_hash_hex, sandbox_network_names};
-use super::shim_tests::{DnsTestClock, create_req, runtime_for};
+use super::shim_tests::{DnsTestClock, create_req, runtime_for, seed_unconfirmed_fence_release};
 use crate::r#trait::SandboxRuntime;
 
 const DOMAIN: &str = "grants.example.com";
@@ -36,9 +36,6 @@ struct Fixture {
 impl Fixture {
     fn new(initial: &[Ipv4Addr]) -> Self {
         let (mut runtime, log) = runtime_for("fix6_new_ready");
-        // Preserve coverage of in-flight identity-specific requests written by
-        // older daemons; new atomic-policy cases use the production default.
-        runtime.client_mut().force_legacy_dns_recovery = true;
         let answer: Arc<Mutex<Answer>> = Arc::new(Mutex::new(Ok(initial.to_vec())));
         let lookups = Arc::new(AtomicUsize::new(0));
         let (seen, count) = (answer.clone(), lookups.clone());
@@ -58,6 +55,12 @@ impl Fixture {
             answer,
             lookups,
         }
+    }
+
+    fn recovering(initial: &[Ipv4Addr]) -> Self {
+        let fx = Self::new(initial);
+        seed_unconfirmed_fence_release(fx.runtime.client(), "sbx-1");
+        fx
     }
 
     fn create(&self, domains: &[&str], cidrs: &[&str]) {
@@ -372,7 +375,8 @@ fn a_protected_answer_on_refresh_denies_immediately() {
     fx.create(&[DOMAIN], &[]);
     *fx.answer.lock().unwrap() = Ok(vec![A, Ipv4Addr::new(10, 0, 0, 5)]);
     let expiry = fx.state_expiry().unwrap();
-    fx.pass(expiry - 100);
+    let pass = fx.pass(expiry - 100);
+    assert!(pass.failed.is_empty(), "{pass:?}");
     assert_eq!(fx.state_expiry(), None, "rebinding denies the whole name");
     assert!(
         !fx.allows("128.66.0.7") && !fx.allows("10.0.0.5"),
@@ -1328,7 +1332,7 @@ fn a_logged_allow_convicts_with_or_without_an_owed_refresh() {
 /// work": this still convicts and halts.
 #[test]
 fn owed_refresh_convicts_a_denied_grant_that_cannot_be_fenced() {
-    let fx = Fixture::new(&[A]);
+    let fx = Fixture::recovering(&[A]);
     fx.create(&[DOMAIN], &[]);
     let dir = fx.statedir();
     *fx.answer.lock().unwrap() = Ok(vec![Ipv4Addr::new(10, 0, 0, 5)]);
@@ -1498,7 +1502,7 @@ fn owed_refresh_bypasses_only_a_refusal_caused_by_the_owed_refresh() {
 #[test]
 fn a_denied_identity_on_a_destination_still_granted_elsewhere_is_owed() {
     const OTHER: &str = "mirror.example.com";
-    let mut fx = Fixture::new(&[A]);
+    let mut fx = Fixture::recovering(&[A]);
     let deny = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = deny.clone();
     fx.runtime.override_resolver(Arc::new(move |domain, _wait| {
@@ -1730,7 +1734,7 @@ fn sweep_mode(scenario: &str, answer: Vec<Ipv4Addr>, keep_fault: bool, uncertain
 
 #[test]
 fn an_uncertain_add_at_the_fourth_mutation_recovers() {
-    let mut fx = Fixture::new(&[A]);
+    let mut fx = Fixture::recovering(&[A]);
     fx.runtime.client_mut().policy_observation_budget_override =
         Some(std::time::Duration::from_secs(30));
     fx.create(&[DOMAIN], &[]);
@@ -2111,7 +2115,7 @@ fn an_uncertain_allow_never_strands_the_sandbox() {
         ("add", vec![A, B], 8),
         ("add", vec![A, B], 13),
     ] {
-        let fx = Fixture::new(&[A]);
+        let fx = Fixture::recovering(&[A]);
         fx.create(&[DOMAIN], &[]);
         *fx.answer.lock().unwrap() = Ok(answer.clone());
         let dir = fx.statedir();
@@ -2153,7 +2157,7 @@ fn a_crash_interrupted_allow_never_strands_the_sandbox() {
         ("add", vec![A, B], 8),
         ("add", vec![A, B], 13),
     ] {
-        let mut fx = Fixture::new(&[A]);
+        let mut fx = Fixture::recovering(&[A]);
         fx.create(&[DOMAIN], &[]);
         *fx.answer.lock().unwrap() = Ok(answer.clone());
         let dir = fx.statedir();
@@ -2199,7 +2203,7 @@ fn a_crash_interrupted_allow_never_strands_the_sandbox() {
 #[test]
 fn a_late_landing_uncertain_allow_is_withdrawn_by_the_next_refresh() {
     for ledger in ["armed", "settled"] {
-        let fx = Fixture::new(&[A]);
+        let fx = Fixture::recovering(&[A]);
         fx.create(&[DOMAIN], &[]);
         *fx.answer.lock().unwrap() = Ok(vec![B]);
         let dir = fx.statedir();
@@ -2381,7 +2385,7 @@ fn network_teardown_lines(fx: &Fixture) -> Vec<String> {
 #[test]
 fn a_create_retry_over_an_existing_vm_never_tears_down_its_network() {
     for variant in ["committed", "pending-never-landed", "pending-landed-late"] {
-        let fx = Fixture::new(&[A]);
+        let fx = Fixture::recovering(&[A]);
         fx.create(&[DOMAIN], &[]);
         *fx.answer.lock().unwrap() = Ok(vec![B]);
         let dir = fx.statedir();
@@ -2459,7 +2463,7 @@ fn a_create_retry_over_an_existing_vm_never_tears_down_its_network() {
 #[test]
 fn a_late_landing_to_an_ungranted_destination_is_never_open() {
     const C: Ipv4Addr = Ipv4Addr::new(128, 66, 0, 9);
-    let fx = Fixture::new(&[A]);
+    let fx = Fixture::recovering(&[A]);
     fx.create(&[DOMAIN], &[]);
     *fx.answer.lock().unwrap() = Ok(vec![B]);
     let dir = fx.statedir();
@@ -2533,8 +2537,8 @@ fn a_refresh_over_the_byte_budget_keeps_the_last_good_rules() {
         fs::read_to_string(&state_path).unwrap(),
         fs::read_to_string(&plan_path).unwrap(),
     );
-    // 120 addresses x ~660 B of rules each: ~79 KiB, over the budget and
-    // inside the 96 KiB inline-fallback window growth must never use.
+    // 120 addresses produce about 79 KiB of rules, beyond the policy budget.
+    let calls = fs::read_to_string(&fx.log).unwrap().lines().count();
     let grown: Vec<Ipv4Addr> = (1..=120).map(|i| Ipv4Addr::new(128, 66, 1, i)).collect();
     *fx.answer.lock().unwrap() = Ok(grown);
     let reports = Mutex::new(Vec::new());
@@ -2564,8 +2568,9 @@ fn a_refresh_over_the_byte_budget_keeps_the_last_good_rules() {
         !fs::read_to_string(&fx.log)
             .unwrap_or_default()
             .lines()
-            .any(|line| line.contains("-X PUT") && line.contains("-d ")),
-        "growth never takes the inline fallback"
+            .skip(calls)
+            .any(|line| line.contains("-X PUT") || line.contains("-X PATCH")),
+        "an over-budget refresh sends no policy write"
     );
     // Back within budget: the next due refresh (past the attempt backoff)
     // publishes.

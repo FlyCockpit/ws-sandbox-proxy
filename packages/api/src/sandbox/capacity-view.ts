@@ -17,7 +17,7 @@ import { STORAGE_HEALTH_STALE_MS } from "./host-admission";
 import { imageFetchPlan, STATEMENT_NOW } from "./image-placement";
 import { poolLeaseViews } from "./lease-policy";
 import { MAX_ACTIVE_POOL_MEMBERSHIPS } from "./pool-locks";
-import { placementSql, revisionNeedsStartup } from "./pool-placement";
+import { placementSql } from "./pool-placement";
 import { poolSelect } from "./pool-visibility";
 import { grantOf, viewerOf } from "./principal-kinds";
 import { hostDatabaseNow } from "./relay-fence";
@@ -89,9 +89,7 @@ type HostRow = {
   usageVcpu: bigint;
   enabled: boolean;
   compatible: boolean;
-  startup: boolean;
   nestedVirt: boolean;
-  hostCapability: boolean;
   online: boolean;
   guard: boolean;
   known: boolean;
@@ -239,9 +237,6 @@ export async function poolCapacityView(
     now,
     plan: revision ? await imageFetchPlan(prisma, owner.ownerId, revision) : null,
     nestedVirt: input.nestedVirt ?? revision?.nestedVirt ?? false,
-    startup: revision
-      ? await revisionNeedsStartup(prisma, owner.ownerId, revision.id, null)
-      : false,
   });
   const flag = (part: Prisma.Sql) => PrismaValue.sql`COALESCE((${part}), false)`;
   const hosts = await prisma.$queryRaw<HostRow[]>`
@@ -253,8 +248,7 @@ export async function poolCapacityView(
       m."maxLeaseMs" AS "memberMaxLeaseMs", usage.memory AS "usageMemory", usage.vcpu AS "usageVcpu",
       ${flag(sql.stages.enabled)} AS enabled, ${flag(sql.stages.compatible)} AS compatible,
       ${flag(sql.stages.nestedVirt)} AS "nestedVirt",
-      ${flag(sql.stages.hostCapability)} AS "hostCapability",
-      ${flag(sql.stages.startup)} AS startup, ${flag(sql.stages.guard)} AS guard,
+      ${flag(sql.stages.guard)} AS guard,
       ${flag(sql.stages.online)} AS online, ${flag(sql.stages.templateKnown)} AS known,
       ${flag(sql.stages.templateCurrent)} AS current, ${flag(sql.stages.lease)} AS "leaseFits",
       ${flag(sql.stages.perVm)} AS "perVm"
@@ -314,8 +308,6 @@ export async function poolCapacityView(
       host.enabled &&
       host.compatible &&
       host.nestedVirt &&
-      host.hostCapability &&
-      host.startup &&
       host.online &&
       host.guard &&
       (revision ? host.current : true);
@@ -401,23 +393,19 @@ export async function poolCapacityView(
           : null,
         excludedBy: !host.nestedVirt
           ? "nested_virt"
-          : !host.hostCapability
-            ? "host_capability"
-            : revision && !host.startup
-              ? "template_startup"
-              : revision && !host.known
-                ? "template_unavailable"
-                : !host.leaseFits
-                  ? "lease_policy"
-                  : size && !host.perVm
-                    ? "vm_size"
-                    : host.draining
-                      ? "draining"
-                      : !host.online
-                        ? "offline"
-                        : reserved.has(host.id)
-                          ? "reserved"
-                          : null,
+          : revision && !host.known
+            ? "template_unavailable"
+            : !host.leaseFits
+              ? "lease_policy"
+              : size && !host.perVm
+                ? "vm_size"
+                : host.draining
+                  ? "draining"
+                  : !host.online
+                    ? "offline"
+                    : reserved.has(host.id)
+                      ? "reserved"
+                      : null,
       });
     }
   }

@@ -416,9 +416,8 @@ export const updateSandboxTunnelPorts = serviceProcedure(
                 userId: string;
                 connectionEpoch: number;
                 daemonTunnel: TunnelCapabilityV11 | null;
-                daemonTunnelPorts: boolean;
               }[]
-            >`SELECT "userId", "connectionEpoch", "daemonTunnel", "daemonTunnelPorts" FROM sandbox_host
+            >`SELECT "userId", "connectionEpoch", "daemonTunnel" FROM sandbox_host
               WHERE id = ${sandbox.sandboxHostId} AND "deletionRequestedAt" IS NULL
                 AND status = 'CONNECTED'
                 AND "relayProtocolEpoch" = "connectionEpoch" AND NOT "relayUpdateOnly"
@@ -458,14 +457,14 @@ export const updateSandboxTunnelPorts = serviceProcedure(
         )
           throw sandboxStateConflict("Preview tunnels can first be enabled on a running sandbox.");
         if (!host?.daemonTunnel) throw tunnelRefused("tunnel_host_unsupported");
-        if (!host.daemonTunnelPorts || host.daemonTunnel.livePorts !== true)
+        if (host.daemonTunnel.livePorts !== true)
           throw tunnelRefused("tunnel_live_ports_unsupported");
         if (host.userId !== userId && host.daemonTunnel.allowForOthers !== true)
           throw tunnelRefused("tunnel_not_shared");
         // The relay can lose a socket before its disconnect write commits.
         // Confirm the admitted database offer belongs to a live session.
         const link = tunnelBridge()?.link(current.sandboxHostId);
-        if (!link || link.epoch !== host.connectionEpoch || !link.capable || !link.plan)
+        if (!link || link.epoch !== host.connectionEpoch || !link.capable)
           throw sandboxStateConflict("The sandbox's host is reconnecting. Retry once it is ready.");
       }
       const revision = current.tunnelPortsRevision + 1;

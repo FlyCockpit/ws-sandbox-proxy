@@ -1269,16 +1269,13 @@ complete allow/reject groups, drift refusal, bounded failed publication,
 durable recovery and stale-write rejection. The ETag fixture checks Incus's
 Go JSON field order, omitted strings, null slices, HTML escaping and newline.
 
-Unresolved identity-specific mutations and fence obligations in the journal
-keep the identity-specific recovery boundary. The DNS mutation fault suites
-explicitly select that recovery path through the test-only
-`force_legacy_dns_recovery` seam; the atomic-policy tests use the production
-default. A proven pre-request `query --header` parser refusal selects the
-identity-specific writer on older supported Incus CLIs; this decision is
-cached rather than repeatedly probing. Atomic PUTs are exercised on the current
-CLI. Neither test family uses a daemon or launches a VM. The allocation-lock
-regression holds the real fixture lock for 61 seconds to prove admission exceeds
-the former minute-long bound; its new ceiling is 600 seconds, matching image init.
+Durable denials, unresolved mutations and fence obligations exercise
+identity-specific recovery. The fault fixtures seed an unresolved fence
+release where they need to model a daemon recovering an interrupted write.
+The atomic-policy tests start with clean ACLs. Both use executable Incus shims
+without a daemon or VM. The allocation-lock regression holds the actual
+fixture lock for 61 seconds to cover admission past one minute. The allocation
+ceiling is 600 seconds, matching image init.
 
 `revision-availability.pg.test.ts` covers refused create timeouts and uncertain
 creates, including already-expired stop leases: durable kill enqueue and result

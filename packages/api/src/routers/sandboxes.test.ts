@@ -744,13 +744,12 @@ describe("sandboxesRouter", () => {
     expect(result.state).toBe("REQUESTED");
     expect(db.sandboxOperation.create).toHaveBeenCalled();
     expect(db.outboxEvent.create).toHaveBeenCalled();
-    // Omitted guestSudo is requested for a WORKLOAD create; this host fixture
-    // does not advertise the capability, so it degrades with a reason.
+    // A workload on its owner's admitted host gets guestSudo by default.
     expect(db.sandbox.create.mock.calls[0]?.[0]?.data).toMatchObject({
       guestSudoRequested: true,
-      guestSudo: false,
-      guestSudoReason: "HOST_UNSUPPORTED",
-      guestRoot: false,
+      guestSudo: true,
+      guestSudoReason: null,
+      guestRoot: true,
     });
     expect(db.sandboxTemplateRevision.findFirstOrThrow).toHaveBeenCalledWith({
       where: { id: "template-1", userId: "test-user-id" },

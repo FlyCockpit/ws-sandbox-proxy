@@ -1046,10 +1046,7 @@ interrupted repair also fails closed. Refresh validates BOTH ACL directions:
 dynamically tagged ingress rules are refused outright (grants are
 egress-only), and direction is part of every static rule's persisted
 identity, so an ingress/egress move reads as drift. Publication itself is a
-stdin-bodied config PATCH (`incus query -X PATCH --data-file -`; `-d @-`
-was never a stdin form in any Incus release, and an incus CLI older than
-7.4 lacks `--data-file`, so there the body falls back to an inline `-d`
-argument bounded at 96 KiB and a larger policy fails closed): an in-bound policy
+stdin-bodied config PATCH (`incus query -X PATCH --data-file -`). A policy
 at the record limit renders ~280 KiB of `raw.dnsmasq`, past Linux's
 per-argument limit (MAX_ARG_STRLEN, 128 KiB on 4 KiB-page hosts), so the
 payload never travels on argv — and the body is streamed by a concurrent
@@ -1160,14 +1157,6 @@ computed at actual completion, never from planning-time expiries — capped
 by the REMAINING grant lifetime (a floor-clamped TTL-30 grant that spent
 seconds on resolution and enforcement schedules the next refresh before
 its expiry, never at the 30s churn floor).
-On a pre-7.4 CLI, the inline `-d` argument exposes the allowlisted domain names
-and resolved addresses in `/proc/<pid>/cmdline` to host users permitted to read
-that process's arguments; this publication contains no credentials. Incus 7.4+
-uses stdin instead. Inline-only detection is cached per client (shared by its
-clones), so later publishes do not repeat the rejected `--data-file` attempt.
-Restart the node daemon after upgrading the Incus CLI to 7.4+; until restart,
-that cached mode keeps the inline fallback, its size limit and argument
-disclosure even though the upgraded CLI supports stdin bodies.
 
 **Uncertain-mutation fencing: whole-class closure.** Every
 DNS ACL withdrawal flows through ONE enforced boundary:
@@ -2350,11 +2339,8 @@ foreign-owned state path is rejected rather than adopted, and the host
 journal's predictable temp file is created O_EXCL|O_NOFOLLOW (the daemon
 lock pattern), so a planted symlink is refused instead of truncating its
 target while a stale regular temp file from a crashed write is still
-reclaimed. Egress enforcement requires a CVE-2025-52890-fixed
-daemon — Incus 6.12/6.13 advertise `network_acl` but carry the nftables
-anti-spoofing bypass (GHSA-p7fw-vjjm-2rwp), so the capability check and the
-apply path fail closed below 6.14 (the daemon exposes no patched-backport
-marker, making the release boundary the only evidence); fresh creates
+reclaimed. Egress enforcement requires Incus 7.4 or newer with
+`network_acl` and uses streamed conditional writes. Fresh creates
 install the pinned NIC as a COMPLETE local device after init (`init
 --device` merges onto the profile device and would retain inherited
 properties like parent=br0), initialized stopped and verified before first

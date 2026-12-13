@@ -736,9 +736,9 @@ it("host policy aggregates the usable switched-on hosts' consent for other accou
     ownHosts: 0,
     images: "all",
     builds: "all",
-    // Consent without the capability counts for nothing: this host stopped advertising either.
+    // Open egress still needs a capability report. Guest privilege reads consent.
     openEgress: "none",
-    guestSudo: "none",
+    guestSudo: "all",
     allowForeignBuilds: null,
   });
   // A switched-off member is not described; contribute-only grantees read nothing.

@@ -91,7 +91,6 @@ export type RestoreSandboxFacts = {
   credentialFilesEver: boolean;
   /** Preview tunnels: a tunnel sandbox (its declared ports ride the
    * restore dispatch). */
-  tunnelEnabled?: boolean;
 };
 
 /**
@@ -119,7 +118,6 @@ export type RestoreHostIneligibleReason =
   | "disk_offload_unsupported"
   | "guest_sudo_unsupported"
   | "nested_virt_unsupported"
-  | "tunnel_plan_unsupported"
   | "open_egress_not_permitted"
   | "image_fetch_unsupported"
   | "no_room"
@@ -146,7 +144,6 @@ const HOST_FACTS_SELECT = {
   egressEnforcement: true,
   daemonFeatures: true,
   daemonDiskOffload: true,
-  daemonTunnelPorts: true,
   daemonOpenEgressForOthers: true,
   daemonGuestSudoForOthers: true,
   daemonEgressGuardOk: true,
@@ -175,8 +172,7 @@ function featureFlag(features: Prisma.JsonValue | null, key: string): boolean {
  * - a connected, admitted, schedulable host with a fresh heartbeat, neither
  *   draining nor quarantined, with a fresh egress guard lease, egress
  *   enforcement and the `diskOffload` capability;
- * - the guestSudo hard filter: when `sandbox.guestSudo`, the host advertises
- *   `guestSudo` and, if foreign, its owner allows guestSudo for others;
+ * - a foreign host must allow `guestSudo` for others if the sandbox uses it;
  * - open egress (hard filter): when the recorded effective mode is open and
  *   the host is foreign, `daemonOpenEgressForOthers` at the current epoch
  *   (the recorded policy is never re-derived or narrowed at restore);
@@ -237,10 +233,7 @@ export async function restoreHostEligibility(
     return no("egress_unsupported");
   if (!row.daemonDiskOffload) return no("disk_offload_unsupported");
   const foreign = row.userId !== sandbox.userId;
-  if (
-    sandbox.guestSudo &&
-    (!featureFlag(row.daemonFeatures, "guestSudo") || (foreign && !row.daemonGuestSudoForOthers))
-  )
+  if (sandbox.guestSudo && foreign && !row.daemonGuestSudoForOthers)
     return no("guest_sudo_unsupported");
   if (
     sandbox.nestedVirt &&
@@ -248,9 +241,6 @@ export async function restoreHostEligibility(
       (foreign && !featureFlag(row.daemonFeatures, "nestedVirtForOthers")))
   )
     return no("nested_virt_unsupported");
-  // Declared tunnel ports go only to a daemon that compiles them into its
-  // network plan (an older one would refuse the whole dispatch).
-  if (sandbox.tunnelEnabled && !row.daemonTunnelPorts) return no("tunnel_plan_unsupported");
   // A non-canonical stored policy is never treated as open here; launch
   // validation refuses it later.
   if (egressPolicyFromWire(sandbox.egressPolicy)?.mode === "open") {
@@ -296,5 +286,4 @@ export const RESTORE_SANDBOX_FACTS_SELECT = {
   egressPolicy: true,
   offloadPin: true,
   credentialFilesEver: true,
-  tunnelEnabled: true,
 } satisfies Prisma.SandboxSelect;
