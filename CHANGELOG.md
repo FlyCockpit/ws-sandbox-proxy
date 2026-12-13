@@ -4,6 +4,10 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+### Security
+
+- An MCP tool result is withheld when part of the calling credential's grant is removed while the call runs, also when another account removes it. This covers a shared pool deleted by its owner (directly, or with the owner's account), a share removed, a selected host deleted, and a selected CLI login deleted. Retry the call.
+
 ## 1.7.1 - 2026-12-12
 
 ### Upgrade notes

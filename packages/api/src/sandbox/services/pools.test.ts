@@ -164,6 +164,7 @@ describe("unit (mocked Prisma; real-DB matrix: pools.pg.test.ts) — pool setup 
   beforeEach(() => {
     vi.clearAllMocks();
     deep.appSetting!.findMany!.mockResolvedValue([]);
+    deep.sdkKeyPoolAllowlist!.findMany!.mockResolvedValue([]);
     deep.user!.findUnique!.mockResolvedValue({ deletionRequestedAt: null });
     deep.$transaction.mockImplementation(async (work: (tx: unknown) => unknown) => work(prisma));
     db.$queryRaw.mockResolvedValue([]);

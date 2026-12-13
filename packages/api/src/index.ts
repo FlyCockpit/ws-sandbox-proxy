@@ -7,7 +7,11 @@ import {
 import prisma, { type Prisma } from "@wssp/db";
 import { accountDeletionConflictAfterForeignKeyRace } from "@wssp/db/account-deletion";
 import { LastAdminError, lockAdminGovernance } from "@wssp/db/admin-governance";
-import { withAuthorityChange, withGlobalAuthorityChange } from "@wssp/db/authority";
+import {
+  type AuthorityChangeHold,
+  withAuthorityChange,
+  withGlobalAuthorityChange,
+} from "@wssp/db/authority";
 import type { Context } from "./context";
 import { ADMIN_ERROR_CODES } from "./lib/admin-error-codes";
 import { assertOwnerDeviceSession } from "./lib/owner-device-session-gate";
@@ -155,6 +159,10 @@ function adminWriteMiddleware(authority: AdminWriteAuthority) {
     const afterCommit = (effect: () => Promise<void>) => {
       committedEffects.push(effect);
     };
+    // Other owners' authority a handler changes inside the transaction (account
+    // deletion's pool grantees); settled once the transaction settles.
+    const authorityHolds: AuthorityChangeHold[] = [];
+    let committed = false;
     const ownerId =
       typeof input === "object" &&
       input !== null &&
@@ -165,7 +173,7 @@ function adminWriteMiddleware(authority: AdminWriteAuthority) {
     if (ownerScoped && !ownerId) throw new ORPCError("BAD_REQUEST");
     const change = async () => {
       try {
-        return await prisma.$transaction(async (tx) => {
+        const result = await prisma.$transaction(async (tx) => {
           await lockAdminGovernance(tx);
           const session = context.session;
           if (!session?.user) throw new ORPCError("NOT_FOUND");
@@ -173,8 +181,10 @@ function adminWriteMiddleware(authority: AdminWriteAuthority) {
           await tx.$queryRaw`SELECT id FROM "session" WHERE id = ${session.session.id} FOR SHARE`;
           if (!(await isAdminSessionAuthorized(session, { db: tx })))
             throw new ORPCError("NOT_FOUND", { message: "Not found" });
-          return next({ context: { session, adminTx: tx, afterCommit } });
+          return next({ context: { session, adminTx: tx, afterCommit, authorityHolds } });
         });
+        committed = true;
+        return result;
       } catch (error) {
         if (
           ownerId &&
@@ -196,6 +206,7 @@ function adminWriteMiddleware(authority: AdminWriteAuthority) {
           });
         throw error;
       } finally {
+        for (const hold of authorityHolds) hold.settle(committed);
         if (authority === "global") invalidateForceTwoFactorSettingsCache();
       }
     };

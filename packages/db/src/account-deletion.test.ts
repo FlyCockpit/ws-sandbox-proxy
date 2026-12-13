@@ -17,6 +17,7 @@ const db = vi.hoisted(() => ({
   sandboxPlacement: { deleteMany: vi.fn() },
   sandboxPool: { deleteMany: vi.fn() },
   sandboxPoolMember: { deleteMany: vi.fn() },
+  sdkKeyPoolAllowlist: { findMany: vi.fn() },
   sandboxCapacityWait: { deleteMany: vi.fn() },
   sandboxDiskCopy: { count: vi.fn(), deleteMany: vi.fn() },
   sandboxTransfer: { count: vi.fn(), deleteMany: vi.fn() },
@@ -62,6 +63,7 @@ beforeEach(() => {
   db.sandboxPlacement.deleteMany.mockResolvedValue({ count: 0 });
   db.sandboxPool.deleteMany.mockResolvedValue({ count: 0 });
   db.sandboxPoolMember.deleteMany.mockResolvedValue({ count: 0 });
+  db.sdkKeyPoolAllowlist.findMany.mockResolvedValue([]);
   db.sandboxImageTransfer.deleteMany.mockResolvedValue({ count: 0 });
   db.sandboxTemplateBuild.deleteMany.mockResolvedValue({ count: 0 });
   db.webhookEndpoint.deleteMany.mockResolvedValue({ count: 0 });

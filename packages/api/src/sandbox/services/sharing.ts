@@ -2,7 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { ORPCError } from "@orpc/server";
 import { USER_LOGIN_REQUEST_POOLS_MAX } from "@wssp/config/user-device-login";
 import prisma, { type Prisma } from "@wssp/db";
-import { authorityTicket } from "@wssp/db/authority";
+import { poolGrantHolderIds } from "@wssp/db/account-deletion";
+import { type AuthorityChangeHold, authorityTicket, holdAuthorityChange } from "@wssp/db/authority";
 import { env } from "@wssp/env/server";
 import type { z } from "zod";
 import { cursorPage, pageTake, withCursor } from "../../lib/pagination";
@@ -673,17 +674,33 @@ async function graphWrite<T>(
 ) {
   await consumeSharingWrite(owner.ownerId);
   // Fence SDK reads while the graph changes. Durable rows remain authoritative.
-  const result = await withSharingAuthorityChange([owner.ownerId, poolOwnerId], () =>
-    prisma.$transaction(async (tx) => {
-      await lockSharingPrincipals(
-        tx,
-        [owner.ownerId, ...ids],
-        removingAuthority ? [owner.ownerId] : [owner.ownerId, ...ids],
-      );
-      await lockPoolGraph(tx, [poolId]);
-      return work(tx);
-    }),
-  );
+  // A share removed (or `canUse` off) cascades its grantee's selected pool
+  // grants: once the write has done its own checks, hold each grantee whose
+  // grant it removed, until the transaction settles.
+  const granteeHolds: AuthorityChangeHold[] = [];
+  let committed = false;
+  const result = await withSharingAuthorityChange([owner.ownerId, poolOwnerId], async () => {
+    try {
+      const written = await prisma.$transaction(async (tx) => {
+        await lockSharingPrincipals(
+          tx,
+          [owner.ownerId, ...ids],
+          removingAuthority ? [owner.ownerId] : [owner.ownerId, ...ids],
+        );
+        await lockPoolGraph(tx, [poolId]);
+        const before = await poolGrantHolderIds(tx, { poolId });
+        const done = await work(tx);
+        const after = new Set(await poolGrantHolderIds(tx, { poolId }));
+        for (const id of before)
+          if (!after.has(id)) granteeHolds.push(holdAuthorityChange({ ownerId: id }));
+        return done;
+      });
+      committed = true;
+      return written;
+    } finally {
+      for (const hold of granteeHolds) hold.settle(committed);
+    }
+  });
   notifySharingAccessChanged(poolId);
   return result;
 }

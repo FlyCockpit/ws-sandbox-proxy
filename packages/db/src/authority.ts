@@ -44,6 +44,10 @@ let globalChanging = 0;
 let globalSettles = 0;
 const committedListeners = new Set<(scope: CommittedAuthorityScope) => void>();
 const versions = new Map<string, VersionState>();
+/** Owner settles counted by settle marks only, never by tickets (see `holdAuthorityChange`). */
+const ownerOnlySettles = new Map<string, number>();
+const settlesOf = (key: string) =>
+  (versions.get(key)?.settles ?? 0) + (ownerOnlySettles.get(key) ?? 0);
 
 function version(key: string): VersionState {
   let state = versions.get(key);
@@ -165,10 +169,10 @@ export function authoritySettleMark(scope: AuthorityScope): () => boolean {
   if (keys.length === 0)
     throw new Error("Authority settle mark requires an owner, host, or credential scope.");
   const globalSampled = globalSettles;
-  const snapshots = keys.map((key) => ({ key, settles: versions.get(key)?.settles ?? 0 }));
+  const snapshots = keys.map((key) => ({ key, settles: settlesOf(key) }));
   return () =>
     globalSettles === globalSampled &&
-    snapshots.every(({ key, settles }) => (versions.get(key)?.settles ?? 0) === settles);
+    snapshots.every(({ key, settles }) => settlesOf(key) === settles);
 }
 
 /** Number of tracked authority keys; exposed so tests can prove reads do not allocate. */
@@ -233,6 +237,14 @@ export function holdAuthorityChange(scope: AuthorityScope): AuthorityChangeHold 
     state.revision += 1;
     state.changing += 1;
   }
+  // A settle mark covers what the MCP listener re-reads for: an owner's
+  // change that names no credential. A host change (host deletion cascades
+  // selected-host grants) therefore also settles its owner, in a separate
+  // counter: owner tickets are neither fenced nor allocated by it.
+  const ownerSettled =
+    scope.ownerId !== undefined && scope.hostId !== undefined && scope.credentialId === undefined
+      ? `owner:${scope.ownerId}`
+      : undefined;
   const own = { states, settled: false };
   const hold: AuthorityChangeHold = {
     settle(committed = true) {
@@ -243,6 +255,8 @@ export function holdAuthorityChange(scope: AuthorityScope): AuthorityChangeHold 
         state.revision += 1;
         state.settles += 1;
       }
+      if (ownerSettled)
+        ownerOnlySettles.set(ownerSettled, (ownerOnlySettles.get(ownerSettled) ?? 0) + 1);
       if (committed) notifyCommitted(withOrigin({ kind: "scoped", ...scope }, origin));
     },
   };

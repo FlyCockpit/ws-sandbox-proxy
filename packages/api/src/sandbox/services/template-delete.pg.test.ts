@@ -580,6 +580,52 @@ describe("template delete lifecycle, references, S3 grace bypass and lock races"
     });
   });
 
+  it("permanent delete invalidates every other MCP credential selecting its revisions, not the deleting one", async () => {
+    const { authoritySettleMark, onAuthorityCommitted } = await import("@wssp/db/authority");
+    const f = await fixture();
+    // Mint refuses archived revisions: select while active, then archive.
+    const t = await seedArchived(f, { archived: false });
+    const selected = async (name: string) =>
+      (await authenticateAgentTokenSecret(
+        (
+          await createAgentToken(f.principal, {
+            name,
+            scopes: ["templates:write", "setup:write"],
+            resourceMode: "ALLOWLIST",
+            hostIds: [f.host.id],
+            templateRevisionIds: [t.revision.id],
+            expiresAt: new Date(Date.now() + 86_400_000),
+          })
+        ).secret,
+      ))!;
+    const other = await selected("other-selecting");
+    const deleter = await selected("deleting");
+    await retireTemplate(f.principal, { id: t.templateId });
+    // The MCP delivery gate's settle marks, sampled after its durable read.
+    const otherMark = authoritySettleMark({ ownerId: f.userId, credentialId: other.keyId });
+    const deleterMark = authoritySettleMark({ ownerId: f.userId, credentialId: deleter.keyId });
+    const committed: unknown[] = [];
+    const off = onAuthorityCommitted((scope) => committed.push(scope));
+    try {
+      await expect(deleteTemplateFromAgent(deleter, { id: t.templateId })).resolves.toEqual({
+        id: t.templateId,
+        deleted: true,
+      });
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    } finally {
+      off();
+    }
+    expect(otherMark()).toBe(false);
+    expect(committed).toContainEqual(
+      expect.objectContaining({ ownerId: f.userId, credentialId: other.keyId }),
+    );
+    // The deleting credential acknowledges its own subtraction.
+    expect(deleterMark()).toBe(true);
+    expect(
+      await db.inspect.sdkKeyRevisionAllowlist.count({ where: { sdkKeyId: other.keyId } }),
+    ).toBe(0);
+  });
+
   it("permanent delete needs each plane's archive authority: templates:retire for API keys, never templates:write alone", async () => {
     const f = await fixture();
     const t = await seedArchived(f);

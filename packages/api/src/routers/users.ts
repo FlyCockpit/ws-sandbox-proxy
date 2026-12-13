@@ -496,7 +496,11 @@ export const usersRouter = {
     if (!target) throw userNotFound();
 
     try {
-      const deleted = await deleteAccountInTransaction(context.adminTx, input.userId);
+      const deleted = await deleteAccountInTransaction(
+        context.adminTx,
+        input.userId,
+        context.authorityHolds,
+      );
       return { success: deleted };
     } catch (error) {
       if (error instanceof AccountDeletionConflictError) {

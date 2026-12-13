@@ -1,6 +1,7 @@
 import { ORPCError } from "@orpc/server";
 import { displayTextMessage } from "@wssp/config/display-text";
 import prisma, { type Prisma } from "@wssp/db";
+import { type AuthorityChangeHold, holdAuthorityChange } from "@wssp/db/authority";
 import {
   canonicalDigestHex,
   type LoginDefinition,
@@ -876,36 +877,61 @@ export const deleteLogin = serviceProcedure(
     requireCredentials("settle");
     const { id } = parse(credentialIdInput, input);
     await consumeCredentialWrite(principal.ownerId);
-    await prisma.$transaction(async (tx) => {
-      await authorizeServiceAction(principal, "credentials.delete", {}, tx);
-      const login = await lockLogin(tx, principal, id, "update");
-      if (await liveBlockers(tx, { credentialId: login.id }, { recoverableResidueOnly: false }))
-        throw credentialError("credential.busy");
-      // E1-B-04: destroying a sandbox does not detach its logins. Once the
-      // sandbox is DELETED with no live resources and every lease, residue
-      // and capture has settled (liveBlockers above), its attachment no
-      // longer holds the login: detach it here instead of refusing forever.
-      await tx.sandboxCredential.updateMany({
-        where: {
-          credentialId: login.id,
-          detachedAt: null,
-          Sandbox: { state: "DELETED", liveResourcesHeld: false },
-        },
-        data: { detachedAt: new Date() },
+    const holds: AuthorityChangeHold[] = [];
+    let committed = false;
+    try {
+      await prisma.$transaction(async (tx) => {
+        await authorizeServiceAction(principal, "credentials.delete", {}, tx);
+        const login = await lockLogin(tx, principal, id, "update");
+        if (await liveBlockers(tx, { credentialId: login.id }, { recoverableResidueOnly: false }))
+          throw credentialError("credential.busy");
+        // E1-B-04: destroying a sandbox does not detach its logins. Once the
+        // sandbox is DELETED with no live resources and every lease, residue
+        // and capture has settled (liveBlockers above), its attachment no
+        // longer holds the login: detach it here instead of refusing forever.
+        await tx.sandboxCredential.updateMany({
+          where: {
+            credentialId: login.id,
+            detachedAt: null,
+            Sandbox: { state: "DELETED", liveResourcesHeld: false },
+          },
+          data: { detachedAt: new Date() },
+        });
+        const attached = await tx.sandboxCredential.findFirst({
+          where: { credentialId: login.id, detachedAt: null },
+          select: { id: true },
+        });
+        const sessions = await tx.credentialLoginSession.findFirst({
+          where: { credentialId: login.id, state: { in: ["PROVISIONING", "READY", "SAVING"] } },
+          select: { id: true },
+        });
+        if (attached || sessions) throw credentialError("credential.busy");
+        await deleteSettledLeases(tx, { credentialId: login.id });
+        // The delete cascades this login out of every grant that selected it.
+        // The MCP plane compares those grants (an agent token or OAuth grant is
+        // never the caller here: no MCP tool deletes logins, and /v1 takes only
+        // API keys), so each one is held until this transaction settles. The
+        // login row lock above blocks a new selection meanwhile.
+        // pagination:audited — the live MCP credentials (not kind API) of one owner selecting one login
+        const grants = await tx.sdkKeyCredentialAllowlist.findMany({
+          where: {
+            credentialId: login.id,
+            userId: principal.ownerId,
+            SdkKey: { kind: { not: "API" }, revokedAt: null },
+          },
+          select: { sdkKeyId: true },
+        });
+        for (const grant of grants)
+          holds.push(
+            holdAuthorityChange({ ownerId: principal.ownerId, credentialId: grant.sdkKeyId }),
+          );
+        await tx.credential.delete({ where: { id: login.id }, select: { id: true } });
+        await recordEvent(tx, principal, { credentialId: login.id, type: "deleted" });
       });
-      const attached = await tx.sandboxCredential.findFirst({
-        where: { credentialId: login.id, detachedAt: null },
-        select: { id: true },
-      });
-      const sessions = await tx.credentialLoginSession.findFirst({
-        where: { credentialId: login.id, state: { in: ["PROVISIONING", "READY", "SAVING"] } },
-        select: { id: true },
-      });
-      if (attached || sessions) throw credentialError("credential.busy");
-      await deleteSettledLeases(tx, { credentialId: login.id });
-      await tx.credential.delete({ where: { id: login.id }, select: { id: true } });
-      await recordEvent(tx, principal, { credentialId: login.id, type: "deleted" });
-    });
+      committed = true;
+    } finally {
+      for (const hold of holds) hold.settle(committed);
+    }
     return { deleted: true as const };
   },
 );

@@ -1,6 +1,6 @@
 import type { Prisma } from "../prisma/generated/client";
 import { assertAdminRemains, lockAdminGovernance } from "./admin-governance";
-import { withAuthorityChange } from "./authority";
+import { type AuthorityChangeHold, holdAuthorityChange, withAuthorityChange } from "./authority";
 import prisma from "./index";
 
 export const ADMIN_INVITE_PREFIX = "admin-invite:";
@@ -569,7 +569,11 @@ async function lockAccountPoolGraph(tx: Tx, ownerId: string) {
     ORDER BY p.id FOR UPDATE`;
 }
 
-async function finalizeDeletableAccount(tx: Tx, ownerId: string): Promise<void> {
+async function finalizeDeletableAccount(
+  tx: Tx,
+  ownerId: string,
+  holds?: AuthorityChangeHold[],
+): Promise<void> {
   await lockAccountPoolGraph(tx, ownerId);
   await failCapacityWaitsForAccountDeletion(tx, ownerId);
   const blockers = await liveDeletionBlockers(tx, ownerId);
@@ -587,6 +591,11 @@ async function finalizeDeletableAccount(tx: Tx, ownerId: string): Promise<void> 
     });
   }
 
+  // Under the owned pools' graph locks (taken first): the grantees whose
+  // selected grants the pool delete below cascades.
+  if (holds)
+    for (const id of await poolGrantHolderIds(tx, { poolOwnerId: ownerId }))
+      holds.push(holdAuthorityChange({ ownerId: id }));
   for (const entry of ACCOUNT_DELETION_CLASSIFICATION)
     if ("finalize" in entry) await entry.finalize(tx, ownerId);
   // An ordinary signup may have used an invited address. Deleting that
@@ -616,29 +625,65 @@ export async function accountDeletionConflictAfterForeignKeyRace(
       );
 }
 
+/**
+ * Owners holding a selected grant (a share-witnessed `sdk_key_pool_allowlist`
+ * row) to one pool, or to any pool of one owner. Removing the pool or the
+ * share cascades those rows, so the remover holds these owners' authority
+ * until its transaction settles: their MCP delivery gates compare the grant
+ * they admitted. Exact only under the pool graph lock, which every mint and
+ * consent naming the pool takes before inserting a row.
+ */
+export async function poolGrantHolderIds(
+  client: Tx | typeof prisma,
+  where: { poolId: string } | { poolOwnerId: string },
+): Promise<string[]> {
+  // pagination:audited — distinct grantee owners; each needs a share (≤ 250 per pool)
+  const rows = await client.sdkKeyPoolAllowlist.findMany({
+    where: { ...where, shareId: { not: null }, SdkKey: { revokedAt: null } },
+    distinct: ["userId"],
+    select: { userId: true },
+  });
+  return rows.map((row) => row.userId);
+}
+
 /** Refuses while live resources exist; otherwise tombstones and deletes receipts with the user. */
 export async function requestAccountDeletion(ownerId: string): Promise<boolean> {
   return withAuthorityChange({ ownerId }, async () => {
+    const holds: AuthorityChangeHold[] = [];
+    let committed = false;
     try {
-      return await prisma.$transaction(async (tx) => {
+      const deleted = await prisma.$transaction(async (tx) => {
         await lockAdminGovernance(tx);
-        return deleteAccountInTransaction(tx, ownerId);
+        return deleteAccountInTransaction(tx, ownerId, holds);
       });
+      committed = true;
+      return deleted;
     } catch (error) {
       if (error instanceof AccountDeletionConflictError) throw error;
       if (isPrismaForeignKeyViolation(error))
         throw await accountDeletionConflictAfterForeignKeyRace(ownerId);
       throw error;
+    } finally {
+      for (const hold of holds) hold.settle(committed);
     }
   });
 }
 
-/** C49 admin mutations already own the governance transaction and authority fence. */
-export async function deleteAccountInTransaction(tx: Tx, ownerId: string): Promise<boolean> {
+/**
+ * C49 admin mutations already own the governance transaction and authority
+ * fence. `holds` collects the pool grantees this deletion removes grants from
+ * (see {@link poolGrantHolderIds}); the transaction's owner settles them after
+ * commit or rollback. Production callers always pass it.
+ */
+export async function deleteAccountInTransaction(
+  tx: Tx,
+  ownerId: string,
+  holds?: AuthorityChangeHold[],
+): Promise<boolean> {
   await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${ownerId} FOR UPDATE`;
   const existing = await tx.user.findUnique({ where: { id: ownerId }, select: { id: true } });
   if (!existing) return false;
   await assertAdminRemains(tx, ownerId);
-  await finalizeDeletableAccount(tx, ownerId);
+  await finalizeDeletableAccount(tx, ownerId, holds);
   return true;
 }

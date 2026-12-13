@@ -1,7 +1,7 @@
 import { ORPCError } from "@orpc/server";
 import prisma, { type Prisma } from "@wssp/db";
-import { lockOwnerForAdmission } from "@wssp/db/account-deletion";
-import type { AuthorityChangeHold } from "@wssp/db/authority";
+import { lockOwnerForAdmission, poolGrantHolderIds } from "@wssp/db/account-deletion";
+import { type AuthorityChangeHold, holdAuthorityChange } from "@wssp/db/authority";
 import type { z } from "zod";
 import { cursorPage, pageTake, withCursor } from "../../lib/pagination";
 import { isPrismaUniqueViolation } from "../../lib/prisma-errors";
@@ -274,17 +274,35 @@ async function poolWrite<T>(
     return await ownSharingAuthorityChange(
       [owner.ownerId],
       async (holds) => {
-        const result = await prisma.$transaction(async (tx) => {
-          // Lock order: policy(shared) → owner → credential key → placement(31) → pool graph.
-          await lockServiceWritePolicy(owner, tx);
-          await lockOwnerForAdmission(tx, owner.ownerId);
-          const stillAuthorized = await lockServiceCredential(owner, action, tx, holds);
-          await lockOwnerPlacement(tx, owner.ownerId);
-          // The target's graph lock is the body's last wait: take it before the
-          // final credential check (the body re-takes it, a no-op in this tx).
-          if (poolId) await lockPoolGraph(tx, [poolId]);
-          return receipted(tx, owner, receipt, stillAuthorized, work);
-        });
+        // A delete cascades the selected grants other owners hold to this
+        // pool (read under the graph lock): hold those owners too, until this
+        // transaction settles.
+        const granteeHolds: AuthorityChangeHold[] = [];
+        let committed = false;
+        let result: T;
+        try {
+          result = await prisma.$transaction(async (tx) => {
+            // Lock order: policy(shared) → owner → credential key → placement(31) → pool graph.
+            await lockServiceWritePolicy(owner, tx);
+            await lockOwnerForAdmission(tx, owner.ownerId);
+            const stillAuthorized = await lockServiceCredential(owner, action, tx, holds);
+            await lockOwnerPlacement(tx, owner.ownerId);
+            // The target's graph lock is the body's last wait: take it before the
+            // final credential check (the body re-takes it, a no-op in this tx).
+            if (poolId) await lockPoolGraph(tx, [poolId]);
+            const deleting =
+              poolId !== undefined &&
+              (action === "pools.delete" || action === "pools.deleteFromApi");
+            const holders = deleting ? await poolGrantHolderIds(tx, { poolId }) : [];
+            const written = await receipted(tx, owner, receipt, stillAuthorized, work);
+            // The delete passed its own checks; its trigger removed these grants.
+            for (const id of holders) granteeHolds.push(holdAuthorityChange({ ownerId: id }));
+            return written;
+          });
+          committed = true;
+        } finally {
+          for (const hold of granteeHolds) hold.settle(committed);
+        }
         if (poolId) {
           // The SQL transaction and setup receipt committed. Report the exact
           // subtraction before settling the request's authority hold.

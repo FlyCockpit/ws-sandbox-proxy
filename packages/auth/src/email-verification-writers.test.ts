@@ -19,8 +19,9 @@ const reviewed: Record<string, string> = {
   // Reviewed 12-08 (login-wssp-1208): adds resolveUsablePoolRefs (fenced pool read for `wssp login --pools`); the emailVerified reads are unchanged, read only.
   // Reviewed 12-08 (build-wssp-1208): only `readableMembers` became an export (reused by the
   // template-build placement view); the emailVerified reads are unchanged, read only.
+  // Reviewed 12-13 (b5mcp-wssp-1212): graph writes hold the grantees whose selected pool grants they remove; the emailVerified reads are unchanged, read only.
   "packages/api/src/sandbox/services/sharing.ts":
-    "c262797d8f34f4a38c2ed4c56613c7f4a65efc915af2b8e7ee07f3fb57b94dab",
+    "d18ac0b39250ee92637489545a275cd1b22d99c6bd0ba4a7b2bce66748b634cb",
   "apps/web/src/hooks/use-admin-navigation.ts":
     "edda6b0dc1e47f7ce522201510c3d5a4e16c14de20fc3d5652b2ee94eb39235e",
   // Reviewed 11-26 (home-nav): decideRootLanding removed; the emailVerified reads are unchanged, read only.
@@ -86,8 +87,9 @@ const reviewed: Record<string, string> = {
     "b0f9738a039840e2abe1b026b768df4cc4d1d54dbaa3df7dd4d55875e9402c25",
   // Admin issuance, rotation and revocation write only Verification records.
   // The user list's emailVerified reference is a metadata projection.
+  // Reviewed 12-13 (b5mcp-wssp-1212): account removal passes the admin authority-hold collector; mailbox proof unchanged.
   "packages/api/src/routers/users.ts":
-    "28db2a4989498e80d6e0fa3544892641f54de79ccd335d8dec5ed53639dcf558",
+    "76b3fdc34a39536dc0f9261793e4ee1ba9a9d0ddb2a254fb3b8ce00545911fbf",
   // Invite acceptance verifies a new account only by spending the current,
   // unexpired invite bearer in the same transaction as credential creation.
   "packages/auth/src/admin-invite-verification.ts":

@@ -1124,3 +1124,52 @@ it.each(["same", "changed"] as const)(
     expect(selected.allowedPoolIds).toEqual(new Set(["deleted", "remaining"]));
   },
 );
+
+it("(b) a selected host's deletion settling before its commit report withholds a paused result", async () => {
+  const { holdAuthorityChange } = await import("@wssp/db/authority");
+  const selected: ServicePrincipal = {
+    ...p,
+    resourceMode: "ALLOWLIST",
+    allowedHostIds: new Set(["h1"]),
+    allowedRevisionIds: new Set(),
+  };
+  agent.mockResolvedValue(selected);
+  // The durable re-read after the deletion: the cascade removed the host grant.
+  recheck.mockResolvedValue({
+    verdict: "changed",
+    principal: { ...selected, allowedHostIds: new Set() },
+  });
+  let produce!: ReadableStreamDefaultController<Uint8Array>;
+  let pulled!: () => void;
+  const upstreamRead = new Promise<void>((resolve) => {
+    pulled = resolve;
+  });
+  fetch.mockResolvedValueOnce(
+    new Response(
+      new ReadableStream<Uint8Array>(
+        {
+          start(controller) {
+            produce = controller;
+          },
+          pull() {
+            pulled();
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+    ),
+  );
+  // Admission read the grant; the tool result is still pending.
+  const response = await authenticate(request("Bearer wssp_agent_token"));
+  const first = response.body!.getReader().read();
+  first.catch(() => undefined);
+  // The delivery side is waiting on the upstream read.
+  await upstreamRead;
+  expect(recheck).not.toHaveBeenCalled();
+  // The result is ready before the host finalization's commit report (a
+  // microtask) reaches the listener: only the settle mark can hold it.
+  produce.enqueue(new TextEncoder().encode("result-under-the-old-host-grant"));
+  holdAuthorityChange({ ownerId: p.ownerId, hostId: "h1" }).settle();
+  await expect(first).rejects.toThrow();
+  expect(recheck).toHaveBeenCalledWith(selected);
+});

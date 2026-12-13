@@ -239,5 +239,28 @@ describe("authoritySettleMark", () => {
     expect(scoped()).toBe(true);
     await withAuthorityChange({ ownerId: "mark-owner" }, async () => {});
     expect(scoped()).toBe(false);
+
+    // A host change of the owner (host deletion cascades selected-host
+    // grants) settles the owner too, as the MCP listener re-reads for it;
+    // another owner's host change does not.
+    const hosted = authoritySettleMark({ ownerId: "mark-owner", credentialId: "mark-key" });
+    const hostTicket = authorityTicket({ ownerId: "mark-owner", credentialId: "mark-key" });
+    await withAuthorityChange({ ownerId: "other-owner", hostId: "mark-host" }, async () => {});
+    expect(hosted()).toBe(true);
+    await withAuthorityChange({ ownerId: "mark-owner", hostId: "mark-host" }, async () => {});
+    expect(hosted()).toBe(false);
+    // Settles only: a ticket of the owner's credential is not fenced by it.
+    expect(hostTicket()).toBe(true);
+    // Nor is a ticket of an owner no change has named yet, held or settled.
+    const fresh = authorityTicket({ ownerId: "fresh-owner", credentialId: "fresh-key" });
+    const freshMark = authoritySettleMark({ ownerId: "fresh-owner", credentialId: "fresh-key" });
+    const hostHold = holdAuthorityChange({ ownerId: "fresh-owner", hostId: "fresh-host" });
+    expect(fresh()).toBe(true);
+    hostHold.settle(false);
+    expect(fresh()).toBe(true);
+    expect(freshMark()).toBe(false);
+    // A real owner change still fences it.
+    await withAuthorityChange({ ownerId: "fresh-owner" }, async () => {});
+    expect(fresh()).toBe(false);
   });
 });

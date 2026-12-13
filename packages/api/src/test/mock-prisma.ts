@@ -43,6 +43,10 @@ export async function createMockPrisma() {
   db.sandboxTemplateRevision.findMany.mockResolvedValue([]);
   db.sandboxTemplateCapture.findFirst.mockResolvedValue(null);
   db.sandboxPoolMember.findMany.mockResolvedValue([]);
+  // Grants a pool, share, account, template or login removal cascades (holders are held).
+  db.sdkKeyPoolAllowlist.findMany.mockResolvedValue([]);
+  db.sdkKeyCredentialAllowlist.findMany.mockResolvedValue([]);
+  db.sdkKeyRevisionAllowlist.findMany.mockResolvedValue([]);
   db.session.findUnique.mockResolvedValue({ id: "test-session-id" } as never);
   db.$queryRaw.mockImplementation((query) => {
     const sql = Array.isArray(query) ? query.join("?") : "";

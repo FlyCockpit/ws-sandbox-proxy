@@ -100,6 +100,13 @@ export type ServicePrincipal = {
   allowedRevisionIds: ReadonlySet<string> | "allOwned";
   allowedPoolIds: ReadonlySet<string> | "allUsable";
   /**
+   * Logins a SELECTED credential grant names (`SdkKeyCredentialAllowlist`),
+   * read with the credential. Login access itself is read live per call
+   * (`credentialAccessFilter`); this copy lets the MCP delivery gate compare
+   * the grant it admitted with the committed one.
+   */
+  allowedCredentialIds?: ReadonlySet<string>;
+  /**
    * OAuth access tokens: the grant generation (grant row id) the token was
    * issued for. Every consent rotates the generation on the same backing
    * key, so each authorization re-checks this exact row: a token from an
@@ -165,6 +172,7 @@ const sdkKeyCredentialSelect = {
   HostAllowlist: { select: { sandboxHostId: true, SandboxHost: { select: { userId: true } } } },
   RevisionAllowlist: { select: { templateRevisionId: true } },
   PoolAllowlist: { select: { poolId: true } },
+  CredentialAllowlist: { select: { credentialId: true } },
   User: {
     select: ownerCredentialPolicyUserSelect,
   },
@@ -221,7 +229,10 @@ function principalFromRow(
     | "HostAllowlist"
     | "RevisionAllowlist"
     | "PoolAllowlist"
-  > & { requestsPerMinute?: number | null },
+  > & {
+    requestsPerMinute?: number | null;
+    CredentialAllowlist?: readonly { credentialId: string }[];
+  },
   scopes: ReadonlySet<ServiceScope>,
   twoFactorGraceEndsAt?: Date | null,
 ): ServicePrincipal {
@@ -256,6 +267,9 @@ function principalFromRow(
       row.poolMode === "ALL_USABLE"
         ? "allUsable"
         : new Set((row.PoolAllowlist ?? []).map((entry) => entry.poolId)),
+    ...(row.CredentialAllowlist
+      ? { allowedCredentialIds: new Set(row.CredentialAllowlist.map((e) => e.credentialId)) }
+      : {}),
     ...(twoFactorGraceEndsAt ? { twoFactorGraceEndsAt } : {}),
   };
 }
@@ -3007,8 +3021,10 @@ export async function recheckServicePrincipal(
   }
   const refreshed: ServicePrincipal =
     principal.mcpGrantId === undefined ? outcome : { ...outcome, mcpGrantId: principal.mcpGrantId };
-  return {
-    verdict: grantSignature(outcome) === grantSignature(principal) ? "same" : "changed",
-    principal: refreshed,
-  };
+  // Selected logins count here, not in `grantSignature`: service tickets read
+  // logins live, and a selected key deleting its own login is not a move.
+  const logins = (p: ServicePrincipal) => [...(p.allowedCredentialIds ?? [])].sort().join(",");
+  const same =
+    grantSignature(outcome) === grantSignature(principal) && logins(outcome) === logins(principal);
+  return { verdict: same ? "same" : "changed", principal: refreshed };
 }
