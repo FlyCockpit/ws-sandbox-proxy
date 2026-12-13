@@ -10,6 +10,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Changed
 
+- Sandbox details, host details, and pools use keyboard-accessible tabs. Detail tabs support direct links, and live terminals stay connected when you switch tabs.
 - `@wssp/sdk` drops fields it does not know from server responses, error responses and webhook payloads, so a field a newer server adds no longer breaks an older SDK. Known fields are still checked: a wrong type or a missing required field still fails, and unknown enum values are handled as before. Where a response can take several shapes without a tag field (pool members, operation status), a field that another of those shapes declares is never dropped, so such a response still fails.
 
 ## 1.7.1 - 2026-12-12

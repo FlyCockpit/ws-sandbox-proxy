@@ -3,14 +3,18 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import enCommon from "@wssp/locales/src/en-US/common.json";
+import enHosts from "@wssp/locales/src/en-US/hosts.json";
 import en from "@wssp/locales/src/en-US/terminal.json";
 import esCommon from "@wssp/locales/src/es-MX/common.json";
 import es from "@wssp/locales/src/es-MX/terminal.json";
+import { TabsContent } from "@wssp/ui/components/tabs";
 import { createInstance } from "i18next";
+import { useState } from "react";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { FakeTerminalView, FakeWebSocket, flush } from "@/test/terminal-fakes";
 
+const deletingHost = vi.hoisted(() => ({ current: false }));
 const mint = vi.hoisted(() => vi.fn());
 const raise = vi.hoisted(() => vi.fn());
 const factor = vi.hoisted(() => ({ enabled: true }));
@@ -24,16 +28,56 @@ vi.mock("@wssp/env/web", () => ({ env: { VITE_SERVER_URL: "https://app.example.t
 vi.mock("@/hooks/use-sensitive-access-unavailable", () => ({
   useSensitiveAccessUnavailable: () => sensitive.unavailable,
 }));
-vi.mock("@/hooks/use-two-factor-redirect", () => ({ useTwoFactorRedirect: () => () => false }));
+vi.mock("@/hooks/use-two-factor-redirect", () => ({
+  useTwoFactorRedirect: () => () => false,
+  useTwoFactorRedirectOnError: () => {},
+}));
+vi.mock("@/hooks/use-host-update-overview", () => ({ useHostUpdateOverview: () => ({}) }));
 vi.mock("@tanstack/react-router", () => ({
   Link: ({ children }: { children: React.ReactNode }) => (
     <a href="/en-US/settings/security">{children}</a>
   ),
 }));
-vi.mock("./hosts-page", () => ({ HostCard: () => null }));
+vi.mock("./hosts-page", () => ({
+  HostCard: () => <TabsContent value="overview">Host overview</TabsContent>,
+}));
+vi.mock("./host-agent-access", () => ({
+  HostAgentAccess: () => null,
+  QueuedHostCommands: () => null,
+}));
+vi.mock("./host-audit-list", () => ({ HostAuditList: () => null }));
 vi.mock("@/utils/orpc", () => ({
   orpc: {
-    sandboxHosts: { getHost: { key: () => ["host"] } },
+    sandboxHosts: {
+      getHost: {
+        key: () => ["host"],
+        queryOptions: () => ({
+          queryKey: ["host"],
+          queryFn: async () => ({
+            id: "host-1",
+            label: "Desk",
+            slug: "desk",
+            deletionRequestedAt: deletingHost.current ? new Date() : null,
+            terminalPolicy: {
+              hostTerminal: true,
+              requireHostTerminalTotp: false,
+              policyRevision: 3,
+            },
+            status: "DISCONNECTED",
+            storagePools: [],
+            recentAudit: [],
+          }),
+        }),
+      },
+      listHostGuests: {
+        infiniteOptions: () => ({
+          queryKey: ["guests"],
+          initialPageParam: undefined,
+          getNextPageParam: () => undefined,
+          queryFn: async () => ({ items: [], nextCursor: null }),
+        }),
+      },
+    },
     hostTerminals: {
       createSession: { call: mint },
       raiseHostTerminalTotp: { mutationOptions: () => ({ mutationFn: raise }) },
@@ -45,10 +89,11 @@ vi.mock("@/lib/xterm-view", async () => {
   return { createTerminalView: () => new View() };
 });
 
-import { HostTerminal } from "./host-detail-page";
+import { HostDetailPage, type HostSection, HostTerminal } from "./host-detail-page";
 
 beforeEach(() => {
   factor.enabled = true;
+  deletingHost.current = false;
   sensitive.unavailable = false;
   mint.mockReset();
   raise.mockReset();
@@ -114,6 +159,69 @@ async function mount(
   );
   return { ...view, client };
 }
+function Detail({ initialTab }: { initialTab: HostSection }) {
+  const [tab, setTab] = useState(initialTab);
+  return <HostDetailPage hostId="host-1" lang="en-US" tab={tab} onTabChange={setTab} />;
+}
+
+async function mountDetail(initialTab: HostSection) {
+  const i18n = createInstance();
+  await i18n.init({
+    lng: "en-US",
+    resources: { "en-US": { terminal: en, hosts: enHosts, common: enCommon } },
+  });
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <I18nextProvider i18n={i18n}>
+        <Detail initialTab={initialTab} />
+      </I18nextProvider>
+    </QueryClientProvider>,
+  );
+}
+
+it("keeps the live host terminal attached on returning to Access", async () => {
+  mint.mockResolvedValue({
+    path: "/api/dashboard/hosts/host-1/terminal/ws",
+    protocols: ["wssp.terminal.v1", "wssp.host-terminal.ticket.transient"],
+  });
+  const user = userEvent.setup();
+  await mountDetail("access");
+  const panel = await screen.findByRole("tabpanel", { name: enHosts.sections.access });
+  expect(mint).not.toHaveBeenCalled();
+  await user.click(within(panel).getByRole("button", { name: en.actions.attach }));
+  await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+  const socket = FakeWebSocket.last();
+  await act(async () => {
+    socket.serverOpen();
+    socket.serverText({ type: "ready", rows: 30, cols: 100 });
+  });
+
+  await user.click(screen.getByRole("tab", { name: enHosts.sections.overview }));
+  expect(panel.hasAttribute("hidden")).toBe(true);
+  expect(socket.closedByClient).toBeNull();
+  await user.click(screen.getByRole("tab", { name: enHosts.sections.access }));
+  expect(screen.getByRole("tabpanel", { name: enHosts.sections.access })).toBe(panel);
+  expect(panel.querySelector("[data-terminal-status]")?.getAttribute("data-terminal-status")).toBe(
+    "attached",
+  );
+  expect(mint).toHaveBeenCalledTimes(1);
+});
+
+it("selects Overview when a deleting host is opened at ?tab=network", async () => {
+  deletingHost.current = true;
+  await mountDetail("network");
+  expect(
+    (await screen.findByRole("tab", { name: enHosts.sections.overview })).getAttribute(
+      "aria-selected",
+    ),
+  ).toBe("true");
+  expect(screen.queryByRole("tab", { name: enHosts.sections.network })).toBeNull();
+  expect(screen.getByRole("tabpanel", { name: enHosts.sections.overview })).toBeTruthy();
+});
+
 it.each(["en-US", "es-MX"])(
   "%s requires explicit attach, clears proof on refusal, explains enrollment/cooldown and leaves no secret in caches",
   async (lang) => {

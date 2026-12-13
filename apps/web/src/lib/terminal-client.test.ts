@@ -52,6 +52,8 @@ const SANDBOX = "sbx_1";
 function setup(
   options: {
     createSession?: Mock<CreateSession>;
+    container?: HTMLElement;
+    loadView?: TerminalClientOptions["loadView"];
     serverUrl?: string;
     onCreateError?: (error: unknown) => void;
     host?: boolean;
@@ -84,9 +86,9 @@ function setup(
       ? { terminalPath: "/api/dashboard/hosts/host-1/terminal/ws", retryRefusedUpgrade: false }
       : {}),
     serverUrl: options.serverUrl ?? "https://app.example.test",
-    container: document.createElement("div"),
+    container: options.container ?? document.createElement("div"),
     createSession,
-    loadView: async () => () => new FakeTerminalView(),
+    loadView: options.loadView ?? (async () => () => new FakeTerminalView()),
     onChange: (snapshot) => snapshots.push(snapshot),
     onCreateError: options.onCreateError,
     WebSocket: FakeWebSocketCtor,
@@ -143,6 +145,39 @@ afterEach(() => {
 });
 
 describe("attach", () => {
+  it("waits to open and mint if xterm finishes loading in a hidden tab", async () => {
+    const panel = document.createElement("div");
+    const container = panel.appendChild(document.createElement("div"));
+    const loaded = Promise.withResolvers<() => FakeTerminalView>();
+    const { client, createSession, resize, status } = setup({
+      container,
+      loadView: () => loaded.promise,
+    });
+    const attach = client.start();
+    expect(status()).toBe("loading");
+
+    panel.hidden = true;
+    loaded.resolve(() => new FakeTerminalView());
+    await attach;
+    resize.fire();
+    expect(FakeTerminalView.instances).toHaveLength(0);
+    expect(createSession).not.toHaveBeenCalled();
+
+    panel.hidden = false;
+    resize.fire();
+    resize.fire();
+    await flush();
+    expect(FakeTerminalView.last().opened).toBe(container);
+    expect(createSession).toHaveBeenCalledExactlyOnceWith({
+      sandboxId: SANDBOX,
+      rows: 30,
+      cols: 100,
+    });
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    client.dispose();
+    expect(resize.callbacks.size).toBe(0);
+  });
+
   it("does nothing until start, then mints one ticket and offers it only as a subprotocol", async () => {
     const { client, createSession, status } = setup();
     expect(FakeWebSocket.instances).toHaveLength(0);

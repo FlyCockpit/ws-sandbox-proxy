@@ -199,7 +199,7 @@ it("HostDetailPage shares one update.overview query with HostUpdateCard and mark
   render(
     <QueryClientProvider client={client}>
       <I18nextProvider i18n={i18n}>
-        <HostDetailPage hostId="host-1" lang="en-US" />
+        <HostDetailPage hostId="host-1" lang="en-US" tab="capacity" onTabChange={() => {}} />
       </I18nextProvider>
     </QueryClientProvider>,
   );

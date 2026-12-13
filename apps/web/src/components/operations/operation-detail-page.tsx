@@ -325,7 +325,7 @@ function OperationDetail({
               <Link
                 to="/$lang/dashboard/sandboxes/$sandboxId"
                 params={{ lang, sandboxId: operation.sandbox.id }}
-                hash="terminal"
+                search={{ tab: "terminal" }}
                 className={buttonVariants({ variant: "outline", size: "touch" })}
               >
                 {t("operations:detail.recovery.openTerminal")}

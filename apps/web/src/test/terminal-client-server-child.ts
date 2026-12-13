@@ -134,7 +134,7 @@ const view: TerminalView = {
 const client = new TerminalClient({
   sandboxId: args.sandboxId,
   serverUrl: args.serverUrl,
-  container: {} as HTMLElement,
+  container: { closest: () => null } as unknown as HTMLElement,
   createSession: async (input) => {
     creates += 1;
     out({ event: "create", n: creates, input });

@@ -459,7 +459,24 @@ export class TerminalClient {
       return;
     }
     if (!this.live()) return;
-    const view = createView();
+
+    const container = this.options.container;
+    const openIfVisible = async () => {
+      if (!this.live() || this.view || container.closest("[hidden]")) return;
+      await this.openView(createView());
+    };
+    // The import can finish after switching away from a kept-mounted panel.
+    // Wait for its next visible resize before opening and measuring xterm.
+    const stopObserving = (this.options.observeResize ?? defaultObserveResize)(container, () => {
+      if (this.view) this.scheduleResize();
+      else void openIfVisible();
+    });
+    this.cleanups.push(stopObserving);
+    this.watchPageLoss();
+    await openIfVisible();
+  }
+
+  private async openView(view: TerminalView): Promise<void> {
     this.view = view;
     if (this.fontSize !== null) view.setFontSize(this.fontSize);
     view.open(this.options.container);
@@ -489,12 +506,6 @@ export class TerminalClient {
       () => nativePaste.dispose(),
       () => bracketed.dispose(),
     );
-    const stopObserving = (this.options.observeResize ?? defaultObserveResize)(
-      this.options.container,
-      () => this.scheduleResize(),
-    );
-    this.cleanups.push(stopObserving);
-    this.watchPageLoss();
     const size = clampTerminalSize(view.fit()) ?? DEFAULT_TERMINAL_SIZE;
     await this.createAndConnect(size, true);
   }

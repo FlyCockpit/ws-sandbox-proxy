@@ -22,16 +22,7 @@ vi.mock("@wssp/api/sandbox/budgets", () => ({
 // @vitest-environment jsdom
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import {
-  act,
-  cleanup,
-  configure,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from "@testing-library/react";
+import { act, cleanup, configure, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import enCommon from "@wssp/locales/src/en-US/common.json";
 import enDashboard from "@wssp/locales/src/en-US/dashboard.json";
@@ -40,7 +31,7 @@ import enSandboxes from "@wssp/locales/src/en-US/sandboxes.json";
 import enTerminal from "@wssp/locales/src/en-US/terminal.json";
 import esSandboxes from "@wssp/locales/src/es-MX/sandboxes.json";
 import { createInstance, type i18n as I18n } from "i18next";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import { I18nextProvider } from "react-i18next";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -64,6 +55,7 @@ import {
  */
 
 const server = vi.hoisted(() => ({ current: null as unknown as FakeSandboxServer }));
+const mintTerminal = vi.hoisted(() => vi.fn());
 const navigate = vi.hoisted(() => vi.fn());
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
 vi.mock("@wssp/ui/components/sileo", () => ({ toast }));
@@ -100,6 +92,10 @@ vi.mock("@tanstack/react-router", () => ({
     </a>
   ),
 }));
+vi.mock("@/lib/xterm-view", async () => {
+  const { FakeTerminalView: View } = await import("@/test/terminal-fakes");
+  return { createTerminalView: () => new View() };
+});
 vi.mock("@/utils/orpc", async () => {
   const { fakeSandboxOrpc } = await import("@/test/sandbox-fake");
   return {
@@ -107,7 +103,9 @@ vi.mock("@/utils/orpc", async () => {
       {},
       {
         get: (_, key) =>
-          (fakeSandboxOrpc(server.current) as Record<string, unknown>)[key as string],
+          key === "sandboxTerminals"
+            ? { createSession: { call: mintTerminal } }
+            : (fakeSandboxOrpc(server.current) as Record<string, unknown>)[key as string],
       },
     ),
   };
@@ -115,9 +113,16 @@ vi.mock("@/utils/orpc", async () => {
 
 import { resetDocumentIdentityForTests } from "@/lib/document-identity";
 import { formatClock } from "@/lib/sandbox-status";
-import { TerminalClient } from "@/lib/terminal-client";
+import {
+  FakeTerminalView,
+  FakeWebSocket,
+  fakeSession,
+  fakeTerminalId,
+  fakeTicket,
+} from "@/test/terminal-fakes";
 import { SandboxDetailPage } from "./sandbox-detail-page";
 import { OPERATION_POLL_MS } from "./sandbox-files";
+import type { SandboxSection } from "./sandbox-summary";
 
 configure({ asyncUtilTimeout: 4_000 });
 vi.setConfig({ testTimeout: 20_000 });
@@ -145,14 +150,19 @@ beforeAll(async () => {
 });
 
 let client: QueryClient;
-function mount(sandboxId = "sbx-1") {
+function Detail({ sandboxId, initialTab }: { sandboxId: string; initialTab?: SandboxSection }) {
+  const [tab, setTab] = useState(initialTab);
+  return <SandboxDetailPage lang="en-US" sandboxId={sandboxId} tab={tab} onTabChange={setTab} />;
+}
+
+function mount(initialTab: SandboxSection = "overview", sandboxId = "sbx-1") {
   client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return render(
     <QueryClientProvider client={client}>
       <I18nextProvider i18n={i18n}>
-        <SandboxDetailPage lang="en-US" sandboxId={sandboxId} />
+        <Detail sandboxId={sandboxId} initialTab={initialTab} />
       </I18nextProvider>
     </QueryClientProvider>,
   );
@@ -228,6 +238,9 @@ beforeEach(() => {
   server.current.sandboxes = [sandboxRow()];
   navigate.mockReset();
   toast.success.mockReset();
+  mintTerminal.mockReset();
+  FakeWebSocket.reset();
+  FakeTerminalView.reset();
 });
 afterEach(() => {
   cleanup();
@@ -237,41 +250,83 @@ afterEach(() => {
 });
 
 describe("reading a sandbox", () => {
-  it("attaches from the terminal link only on an unmodified left click", async () => {
-    vi.doMock("@/lib/xterm-view", () => new Promise(() => {}));
-    const start = vi.spyOn(TerminalClient.prototype, "start");
-    mount();
-    const link = await screen.findByRole("link", { name: enSandboxes.openTerminal });
-    expect(link.getAttribute("href")).toBe("#sandbox-section-terminal");
-    const panel = document.querySelector<HTMLElement>("[data-terminal-status]")!;
-    expect(panel.dataset.terminalStatus).toBe("idle");
-    for (const modifiers of [
-      { ctrlKey: true },
-      { metaKey: true },
-      { shiftKey: true },
-      { altKey: true },
-      { button: 1 },
-    ]) {
-      fireEvent.click(link, modifiers);
-      expect(panel.dataset.terminalStatus).toBe("idle");
-    }
-    fireEvent.click(link);
-    await waitFor(() => expect(panel.dataset.terminalStatus).toBe("loading"));
-    expect(start).toHaveBeenCalledTimes(1);
+  it("opens the terminal after revealing it, preserves the PTY across tabs and disposes it on deletion", async () => {
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.spyOn(FakeTerminalView.prototype, "fit").mockImplementation(function (
+      this: FakeTerminalView,
+    ) {
+      return this.opened?.closest("[hidden]") ? null : { cols: 100, rows: 30 };
+    });
+    mintTerminal.mockResolvedValue(fakeSession("sbx-1", fakeTicket(1)));
     const user = userEvent.setup();
-    await user.click(within(panel).getByRole("button", { name: enTerminal.header.more }));
-    await user.click(await screen.findByRole("menuitem", { name: enTerminal.header.endSession }));
-    await user.click(
-      within(screen.getByRole("alertdialog")).getByRole("button", {
-        name: enTerminal.endDialog.confirm,
-      }),
+    mount();
+    const open = await screen.findByRole("button", { name: enSandboxes.openTerminal });
+    const terminalTab = screen.getByRole("tab", { name: enSandboxes.sections.terminal });
+    const overviewTab = screen.getByRole("tab", { name: enSandboxes.sections.overview });
+    const panel = document.getElementById(terminalTab.getAttribute("aria-controls")!)!;
+    const reveal = vi.fn();
+    Object.defineProperty(panel, "scrollIntoView", { value: reveal });
+    expect(terminalTab.getAttribute("aria-selected")).toBe("false");
+    expect(mintTerminal).not.toHaveBeenCalled();
+
+    await user.click(open);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    expect(terminalTab.getAttribute("aria-selected")).toBe("true");
+    expect(FakeTerminalView.last().opened?.closest("[hidden]")).toBeNull();
+    expect(mintTerminal).toHaveBeenCalledWith(
+      expect.objectContaining({ sandboxId: "sbx-1", cols: 100, rows: 30 }),
     );
-    await waitFor(() => expect(panel.dataset.terminalStatus).toBe("ended"));
-    fireEvent.click(link);
-    await waitFor(() => expect(panel.dataset.terminalStatus).toBe("loading"));
-    expect(start).toHaveBeenCalledTimes(2);
-    vi.doUnmock("@/lib/xterm-view");
+
+    const socket = FakeWebSocket.last();
+    await act(async () => {
+      socket.serverOpen();
+      socket.serverText({
+        type: "ready",
+        rows: 30,
+        cols: 100,
+        terminalId: fakeTerminalId(1),
+        outputSeq: 0,
+      });
+    });
+    expect(reveal).toHaveBeenCalledTimes(1);
+    const terminal = panel.querySelector("[data-terminal-status]")!;
+    expect(terminal.getAttribute("data-terminal-status")).toBe("attached");
+
+    await user.click(open);
+    await waitFor(() => expect(reveal).toHaveBeenCalledTimes(2));
+    expect(mintTerminal).toHaveBeenCalledTimes(1);
+
+    await user.click(overviewTab);
+    expect(panel.hasAttribute("hidden")).toBe(true);
+    expect(socket.closedByClient).toBeNull();
+    await user.click(terminalTab);
+    expect(screen.getByRole("tabpanel", { name: enSandboxes.sections.terminal })).toBe(panel);
+    expect(terminal.getAttribute("data-terminal-status")).toBe("attached");
+    expect(mintTerminal).toHaveBeenCalledTimes(1);
+
+    sandbox().state = "DELETED";
+    await refetch();
+    expect(overviewTab.getAttribute("aria-selected")).toBe("true");
+    expect(terminalTab.isConnected).toBe(false);
+    expect(panel.isConnected).toBe(false);
+    expect(socket.closedByClient).not.toBeNull();
+    expect(FakeTerminalView.last().disposed).toBe(true);
   });
+
+  it.each(["terminal", "previews", "files"] as const)(
+    "selects Overview when a deleted sandbox is opened at ?tab=%s",
+    async (tab) => {
+      sandbox().state = "DELETED";
+      mount(tab);
+      expect(
+        (await screen.findByRole("tab", { name: enSandboxes.sections.overview })).getAttribute(
+          "aria-selected",
+        ),
+      ).toBe("true");
+      expect(screen.queryByRole("tab", { name: enSandboxes.sections[tab] })).toBeNull();
+      expect(document.querySelector("[data-terminal-status]")).toBeNull();
+    },
+  );
 
   it("has exactly one page heading, the sandbox name, and its full ID copyable under Advanced", async () => {
     mount();
@@ -309,7 +364,7 @@ describe("reading a sandbox", () => {
       },
       { id: "c-other", sandboxId: "sbx-other", keyName: "elsewhere" },
     ];
-    mount();
+    mount("activity");
     const panel = await screen.findByRole("region", { name: enSandboxes.connections.heading });
     expect(await within(panel).findByText("ci key")).toBeTruthy();
     expect(within(panel).queryByText("elsewhere")).toBeNull();
@@ -320,7 +375,7 @@ describe("reading a sandbox", () => {
   });
 
   it("shows the commands that connect to this sandbox", async () => {
-    mount();
+    mount("terminal");
     const panel = await screen.findByRole("region", { name: enSandboxes.connect.heading });
     const commands = within(panel).getByRole("list", { name: enSandboxes.connect.label });
     expect(within(commands).getByText("wssp sandbox shell quiet-otter")).toBeTruthy();
@@ -358,7 +413,7 @@ describe("reading a sandbox", () => {
   it("shows the terminal, but nothing connects until the owner attaches (C54)", async () => {
     const sockets = vi.fn();
     vi.stubGlobal("WebSocket", sockets);
-    mount();
+    mount("terminal");
     await screen.findByRole("heading", { name: enTerminal.title });
     await refetch();
     expect(document.querySelectorAll("[data-terminal-status]")).toHaveLength(1);
@@ -369,7 +424,7 @@ describe("reading a sandbox", () => {
 
   it("a stopped sandbox's terminal cannot be attached", async () => {
     server.current.sandboxes = [sandboxRow({ state: "STOPPED" })];
-    mount();
+    mount("terminal");
     await screen.findByRole("heading", { name: enTerminal.title });
     const attach = screen.getByRole("button", { name: enTerminal.actions.attach });
     expect((attach as HTMLButtonElement).disabled).toBe(true);
@@ -378,7 +433,7 @@ describe("reading a sandbox", () => {
 
   it("another owner's (or a missing) sandbox is a plain not-found, with no actions", async () => {
     server.current.sandboxes = [];
-    mount("sbx-foreign");
+    mount("overview", "sbx-foreign");
     expect(await screen.findByText(enSandboxes.detail.notFoundTitle)).toBeTruthy();
     expect(document.querySelector("[data-sandbox-missing]")).not.toBeNull();
     expect(calls("getSandbox")).toEqual([
@@ -415,7 +470,7 @@ describe("reading a sandbox", () => {
         },
       }),
     ];
-    mount();
+    mount("configuration");
     // Short, under Advanced; the full value goes on the clipboard.
     await screen.findByText("sha256:abababababab…");
     expect(calls("getTemplateRevision")).toEqual([
@@ -437,7 +492,7 @@ describe("reading a sandbox", () => {
         egress: { mode: "allowlist", domains: ["registry.example.com"], cidrs: ["128.66.0.0/24"] },
       }),
     ];
-    mount();
+    mount("configuration");
     await screen.findByText(enSandboxes.egress.title);
     const section = document.querySelector('[data-sandbox-egress="allowlist"]');
     expect(section).not.toBeNull();
@@ -475,7 +530,7 @@ describe("reading a sandbox", () => {
     server.current.sandboxes = [
       sandboxRow({ egress: { mode: "allowlist", domains: [], cidrs: [] } }),
     ];
-    mount();
+    mount("configuration");
     await screen.findByText(enSandboxes.egress.title);
     const section = document.querySelector('[data-sandbox-egress="deny-all"]');
     expect(section).not.toBeNull();
@@ -491,7 +546,7 @@ describe("reading a sandbox", () => {
         egressRequest: { mode: "open", domains: ["registry.example.com"], cidrs: [] },
       }),
     ];
-    mount();
+    mount("configuration");
     await screen.findByText(enSandboxes.egress.title);
     const section = document.querySelector('[data-sandbox-egress="open"]');
     expect(section?.querySelector('[data-egress-mode="open"]')?.textContent).toBe(
@@ -521,7 +576,7 @@ describe("reading a sandbox", () => {
           egressDeniedGrants: ["blocked.example.com"],
         }),
       ];
-      mount();
+      mount("configuration");
       await screen.findByText(enSandboxes.egress.title);
       const section = document.querySelector('[data-sandbox-egress="allowlist"]');
       expect(section?.querySelector('[data-egress-mode="allowlist"]')?.textContent).toBe(
@@ -548,7 +603,7 @@ describe("reading a sandbox", () => {
         egressRequest: { mode: "open", domains: [], cidrs: [] },
       }),
     ];
-    mount();
+    mount("configuration");
     await screen.findByText(enSandboxes.egress.title);
     const section = document.querySelector('[data-sandbox-egress="open"]');
     expect(section?.querySelector("[data-egress-pending]")?.textContent).toBe(
@@ -579,7 +634,7 @@ describe("reading a sandbox", () => {
         guestRoot: false,
       }),
     ];
-    mount();
+    mount("configuration");
     await screen.findByText(enSandboxes.guestRoot.title);
     const card = document.querySelector('[data-sandbox-guest-sudo="off"]');
     expect(card?.querySelector('[data-guest-sudo-reason="node_policy"]')?.textContent).toBe(
@@ -590,7 +645,7 @@ describe("reading a sandbox", () => {
   });
 
   it("a guestRoot sandbox is marked and its results are labelled guest-attested", async () => {
-    mount();
+    mount("configuration");
     await screen.findByText(enSandboxes.guestRoot.title);
     const card = document.querySelector('[data-sandbox-guest-sudo="on"]');
     expect(card?.querySelector("[data-guest-root]")?.textContent).toBe(
@@ -615,7 +670,7 @@ describe("reading a sandbox", () => {
   });
 
   it("links to this sandbox's operations", async () => {
-    mount();
+    mount("activity");
     const link = await screen.findByRole("link", { name: enSandboxes.detail.operations });
     expect(link.getAttribute("href")).toBe("/en-US/dashboard/operations");
     expect(link.getAttribute("data-search")).toBe(JSON.stringify({ sandboxId: "sbx-1" }));
@@ -631,7 +686,7 @@ describe("reading a sandbox", () => {
         lastLifecycleOperation: receipt("STOP_SANDBOX", "UNKNOWN_OUTCOME"),
       }),
     ];
-    mount();
+    mount("activity");
     const banner = await waitFor(() => {
       const found = document.querySelector("[data-host-offline]");
       if (!found) throw new Error("no banner");
@@ -929,11 +984,16 @@ describe("lifecycle", () => {
         lastLifecycleOperation: receipt("CREATE_SANDBOX", "QUEUED"),
       }),
     ];
+    const user = userEvent.setup();
     mount();
     await waitFor(() => expect(stateShown()).toBe("REQUESTED"));
+    await user.click(screen.getByRole("tab", { name: enSandboxes.sections.activity }));
     expect(document.querySelector('[data-receipt-state="QUEUED"]')?.textContent).toContain(
       "Create: Queued",
     );
+    await user.click(screen.getByRole("tab", { name: enSandboxes.sections.files }));
+    expect(screen.getByText(enSandboxes.files.unavailable)).toBeTruthy();
+    await user.click(screen.getByRole("tab", { name: enSandboxes.sections.overview }));
     expect(screen.getByText(enSandboxes.stateHint.starting)).toBeTruthy();
     // Stop and destroy can interrupt boot; guest work still requires readiness.
     expect(await offered(enSandboxes.stop.action)).toBe(true);
@@ -956,6 +1016,7 @@ describe("lifecycle", () => {
     await refetch();
     expect(stateShown()).toBe("READY");
     expect(await offered(enSandboxes.stop.action)).toBe(true);
+    await user.click(screen.getByRole("tab", { name: enSandboxes.sections.files }));
     expect(screen.getByRole("heading", { name: enSandboxes.files.title })).toBeTruthy();
   });
 
@@ -1005,7 +1066,9 @@ describe("lifecycle", () => {
     await waitFor(() => expect(calls("stopSandbox")).toHaveLength(1));
     expect(calls("killSandbox")).toEqual([]);
     await waitFor(() => expect(stateShown()).toBe("STOPPING"));
+    await user.click(screen.getByRole("tab", { name: enSandboxes.sections.activity }));
     expect(document.querySelector('[data-receipt-kind="STOP_SANDBOX"]')).not.toBeNull();
+    await user.click(screen.getByRole("tab", { name: enSandboxes.sections.overview }));
 
     Object.assign(sandbox(), {
       state: "STOPPED",
@@ -1365,11 +1428,11 @@ describe("lifecycle", () => {
   it("an uncertain stop on one sandbox is never replayed on another cached sandbox", async () => {
     server.current.sandboxes = [sandboxRow(), sandboxRow({ id: "sbx-2" })];
     const user = userEvent.setup();
-    const view = mount("sbx-1");
+    const view = mount();
     const page = (id: string) => (
       <QueryClientProvider client={client}>
         <I18nextProvider i18n={i18n}>
-          <SandboxDetailPage lang="en-US" sandboxId={id} />
+          <Detail sandboxId={id} />
         </I18nextProvider>
       </QueryClientProvider>
     );
@@ -1532,6 +1595,7 @@ describe("disk offload (C8)", () => {
     const user = userEvent.setup();
     mount();
     await waitFor(() => expect(stateShown()).toBe("OFFLOADED"));
+    await user.click(screen.getByRole("tab", { name: enSandboxes.sections.configuration }));
     const badge = document.querySelector<HTMLElement>("[data-disk-location]");
     expect(badge?.dataset.diskLocation).toBe("store");
     expect(badge?.textContent).toBe(enSandboxes.disk.location.store);
@@ -1665,7 +1729,7 @@ describe("disk offload (C8)", () => {
         },
       }),
     ];
-    mount();
+    mount("activity");
     await waitFor(() =>
       expect(document.querySelector("[data-receipt-phase]")?.textContent).toBe(
         enSandboxes.capture.phase.fetching_disk,
@@ -1700,7 +1764,7 @@ describe("disk offload (C8)", () => {
   it("the restore pin is edited in a Sheet and saved through setOffloadPin", async () => {
     server.current.sandboxes = [sandboxRow({ state: "STOPPED" })];
     const user = userEvent.setup();
-    mount();
+    mount("configuration");
     await user.click(await screen.findByRole("button", { name: enSandboxes.disk.pin.changeLabel }));
     const sheet = screen.getByRole("dialog");
     await user.click(
@@ -1721,7 +1785,7 @@ describe("disk offload (C8)", () => {
 });
 
 describe("files", () => {
-  it("an upload goes through the cookie-session adapter and its receipt is followed", async () => {
+  it("an upload uses the cookie-session adapter and its receipt survives a tab switch", async () => {
     const log = stubFetch((call) => {
       if (call.method === "POST" && call.url.endsWith("/transfers"))
         return json(201, { id: "5b3a4f5e-0000-4000-8000-000000000001" });
@@ -1730,7 +1794,7 @@ describe("files", () => {
       return json(202, { operationId: "op-put" });
     });
     const user = userEvent.setup();
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     await user.upload(
       screen.getByLabelText(enSandboxes.files.upload.file),
@@ -1753,8 +1817,11 @@ describe("files", () => {
       "POST /api/dashboard/transfers/5b3a4f5e-0000-4000-8000-000000000001/commit",
     ]);
     for (const call of log) expect(call.headers.authorization).toBeUndefined();
+    await user.click(screen.getByRole("tab", { name: enSandboxes.sections.overview }));
+    expect(screen.queryByRole("tabpanel", { name: enSandboxes.sections.files })).toBeNull();
     server.current.operations.find((op) => op.id === "op-put")!.state = "SUCCEEDED";
     await refetch();
+    await user.click(screen.getByRole("tab", { name: enSandboxes.sections.files }));
     expect(document.querySelector('[data-upload="accepted"]')?.textContent).toContain("Done");
   });
 
@@ -1765,7 +1832,7 @@ describe("files", () => {
       return json(200, {});
     });
     const user = userEvent.setup();
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     await user.upload(screen.getByLabelText(enSandboxes.files.upload.file), new File(["x"], "x"));
     await user.type(screen.getAllByLabelText(enSandboxes.files.guestPath)[0]!, "/tmp/x");
@@ -1782,7 +1849,7 @@ describe("files", () => {
   it("a server cap below the file size refuses the upload before any byte is sent", async () => {
     const log = stubFetch(() => json(413, { error: { code: "PAYLOAD_TOO_LARGE" } }));
     const user = userEvent.setup();
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     await user.upload(screen.getByLabelText(enSandboxes.files.upload.file), new File(["xy"], "y"));
     await user.type(screen.getAllByLabelText(enSandboxes.files.guestPath)[0]!, "/tmp/y");
@@ -1798,7 +1865,7 @@ describe("files", () => {
   it("a bad guest path is refused in the browser", async () => {
     const log = stubFetch(() => json(500, {}));
     const user = userEvent.setup();
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     await user.upload(screen.getByLabelText(enSandboxes.files.upload.file), new File(["x"], "x"));
     await user.type(screen.getAllByLabelText(enSandboxes.files.guestPath)[0]!, "relative/x");
@@ -1817,7 +1884,7 @@ describe("files", () => {
   it("an upload without a file says so at the file field and focuses it", async () => {
     stubFetch(() => json(500, {}));
     const user = userEvent.setup();
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     await user.click(screen.getByRole("button", { name: enSandboxes.files.upload.submit }));
     const error = await screen.findByText(enSandboxes.files.upload.noFile);
@@ -1832,7 +1899,7 @@ describe("files", () => {
       () => new Response(null, { status: 200, headers: { "content-length": "2048" } }),
     );
     const user = userEvent.setup();
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     await user.type(screen.getAllByLabelText(enSandboxes.files.guestPath)[1]!, "/etc/hostname");
     await user.click(screen.getByRole("button", { name: enSandboxes.files.download.submit }));
@@ -1876,7 +1943,7 @@ describe("files", () => {
     window.addEventListener("click", stopNavigation);
     try {
       const user = userEvent.setup();
-      mount();
+      mount("files");
       await screen.findByRole("heading", { name: enSandboxes.files.title });
       await user.type(screen.getAllByLabelText(enSandboxes.files.guestPath)[1]!, "/etc/hostname");
       await user.click(screen.getByRole("button", { name: enSandboxes.files.download.submit }));
@@ -1914,7 +1981,7 @@ describe("files", () => {
         : new Response(null, { status: 410 }),
     );
     const user = userEvent.setup();
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     await user.type(screen.getAllByLabelText(enSandboxes.files.guestPath)[1]!, "/etc/hostname");
     await user.click(screen.getByRole("button", { name: enSandboxes.files.download.submit }));
@@ -1934,7 +2001,7 @@ describe("files", () => {
   it("an expired capture is explained instead of offered", async () => {
     stubFetch(() => new Response(null, { status: 410 }));
     const user = userEvent.setup();
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     await user.type(screen.getAllByLabelText(enSandboxes.files.guestPath)[1]!, "/etc/hostname");
     await user.click(screen.getByRole("button", { name: enSandboxes.files.download.submit }));
@@ -1962,7 +2029,7 @@ describe("files", () => {
     // The receipt poll runs on fake time, so "stops polling" needs no real wait.
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     await user.upload(screen.getByLabelText(enSandboxes.files.upload.file), new File(["x"], "x"));
     await user.type(screen.getAllByLabelText(enSandboxes.files.guestPath)[0]!, "/tmp/x");
@@ -1990,7 +2057,7 @@ describe("files", () => {
   it("a download receipt that is gone is explained instead of staying pending", async () => {
     stubFetch(() => json(500, {}));
     const user = userEvent.setup();
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     server.current.errors.getOperation = [
       Object.assign(new Error("not found"), { code: "NOT_FOUND", status: 404 }),
@@ -2005,7 +2072,7 @@ describe("files", () => {
 
   it("files are not offered unless the sandbox is ready", async () => {
     server.current.sandboxes = [sandboxRow({ state: "STOPPED" })];
-    mount();
+    mount("files");
     expect(await screen.findByText(enSandboxes.files.unavailable)).toBeTruthy();
     expect(screen.queryByRole("heading", { name: enSandboxes.files.title })).toBeNull();
   });
@@ -2164,11 +2231,11 @@ describe("Start and Restore keep the remembered lease by default", () => {
       sandboxRow({ id: "sbx-2", state: "STOPPED", rememberedLeaseTimeoutMs: twoHours }),
     ];
     const user = userEvent.setup();
-    const view = mount("sbx-1");
+    const view = mount();
     const page = (id: string) => (
       <QueryClientProvider client={client}>
         <I18nextProvider i18n={i18n}>
-          <SandboxDetailPage lang="en-US" sandboxId={id} />
+          <Detail sandboxId={id} />
         </I18nextProvider>
       </QueryClientProvider>
     );
@@ -2244,11 +2311,11 @@ describe("Start and Restore keep the remembered lease by default", () => {
       sandboxRow({ id: "sbx-2", state: "STOPPED", rememberedLeaseTimeoutMs: twoHours }),
     ];
     const user = userEvent.setup();
-    const view = mount("sbx-1");
+    const view = mount();
     const page = (id: string) => (
       <QueryClientProvider client={client}>
         <I18nextProvider i18n={i18n}>
-          <SandboxDetailPage lang="en-US" sandboxId={id} />
+          <Detail sandboxId={id} />
         </I18nextProvider>
       </QueryClientProvider>
     );
@@ -2397,7 +2464,7 @@ describe("S0 sensitive session unavailable", () => {
     browserAuthority.impersonatedBy = "administrator";
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     expect(screen.getAllByText(enSandboxes.sensitiveAccessUnavailable).length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: enSandboxes.files.upload.submit })).toBeNull();
@@ -2420,7 +2487,7 @@ describe("S0 sensitive session unavailable", () => {
           new Response(JSON.stringify({ error: { code: "UNAUTHORIZED" } }), { status: 401 }),
         ),
     );
-    mount();
+    mount("files");
     await screen.findByRole("heading", { name: enSandboxes.files.title });
     await user.upload(screen.getByLabelText(enSandboxes.files.upload.file), new File(["x"], "x"));
     await user.type(screen.getAllByLabelText(enSandboxes.files.guestPath)[0]!, "/tmp/x");
@@ -2498,11 +2565,10 @@ it("announces restoration only after the durable loss deadline clears, without a
 });
 
 describe("header summary and structure (design review #7)", () => {
-  it("a ready sandbox: one primary Open terminal, Stop visible, the rest in the menu, and an index", async () => {
+  it("a ready sandbox has one primary action, an overflow menu and tabs", async () => {
     mount();
-    const open = await screen.findByRole("link", { name: enSandboxes.openTerminal });
-    expect(open.getAttribute("href")).toBe("#sandbox-section-terminal");
-    expect(document.getElementById("sandbox-section-terminal")).not.toBeNull();
+    const open = await screen.findByRole("button", { name: enSandboxes.openTerminal });
+    expect(open.getAttribute("data-primary-action")).toBe("terminal");
     expect(screen.getByRole("button", { name: enSandboxes.stop.action })).toBeTruthy();
     // Destroy, Rename and Reconnect are not header buttons (Destroy is also surfaced in Danger Zone).
     const header = pageActions()!;
@@ -2512,10 +2578,6 @@ describe("header summary and structure (design review #7)", () => {
       enSandboxes.reconnect.action,
     ])
       expect(within(header).queryByRole("button", { name })).toBeNull();
-    const dangerZone = document.querySelector<HTMLElement>("[data-sandbox-danger-zone]")!;
-    expect(
-      within(dangerZone).getByRole("button", { name: enSandboxes.destroy.action }),
-    ).toBeTruthy();
     const user = userEvent.setup();
     await user.click(moreActions()!);
     const items = await screen.findAllByRole("menuitem");
@@ -2528,19 +2590,22 @@ describe("header summary and structure (design review #7)", () => {
     // The destructive item sits in its own section after a separator.
     expect(screen.getByRole("separator")).toBeTruthy();
     await user.keyboard("{Escape}");
-    const index = screen.getByRole("navigation", { name: enSandboxes.sections.label });
+    const tabs = screen.getByRole("tablist", { name: enSandboxes.title });
     expect(
-      within(index)
-        .getAllByRole("link")
-        .map((link) => link.getAttribute("href")),
+      within(tabs)
+        .getAllByRole("tab")
+        .map((tab) => tab.textContent),
     ).toEqual([
-      "#sandbox-section-overview",
-      "#sandbox-section-terminal",
-      "#sandbox-section-previews",
-      "#sandbox-section-files",
-      "#sandbox-section-configuration",
-      "#sandbox-section-activity",
+      enSandboxes.sections.overview,
+      enSandboxes.sections.terminal,
+      enSandboxes.sections.previews,
+      enSandboxes.sections.files,
+      enSandboxes.sections.configuration,
+      enSandboxes.sections.activity,
     ]);
+    expect(screen.getByRole("tabpanel", { name: enSandboxes.sections.overview })).toBeTruthy();
+    expect(calls("listConnectSessions")).toEqual([]);
+    await user.click(within(tabs).getByRole("tab", { name: enSandboxes.sections.activity }));
     // "Operations for this sandbox" is a real (outlined) link button, not body text.
     expect(screen.getByRole("link", { name: enSandboxes.detail.operations }).className).toContain(
       "border",
@@ -2625,6 +2690,7 @@ describe("header summary and structure (design review #7)", () => {
     expect(document.querySelector('[data-step="creating"]')?.getAttribute("data-step-status")).toBe(
       "current",
     );
+    await userEvent.setup().click(screen.getByRole("tab", { name: enSandboxes.sections.activity }));
     // The receipt names the operation Start, not Reconnect.
     expect(document.querySelector("[data-receipt-kind]")?.textContent).toContain(
       `${enSandboxes.receipt.kind.RECONNECT_SANDBOX}: ${enSandboxes.receipt.state.ACCEPTED}`,
@@ -2814,7 +2880,7 @@ it("destroy shows the name to type as text: no placeholder and no copy button (d
 
 describe("ports & previews, connect and usage (design review #4, #11, #22)", () => {
   it("offers the CLI port forward and says sharing is CLI/API only", async () => {
-    mount();
+    mount("previews");
     const card = await waitFor(() => {
       const found = document.querySelector<HTMLElement>("[data-sandbox-ports]");
       if (!found) throw new Error("no ports card");
@@ -2831,7 +2897,7 @@ describe("ports & previews, connect and usage (design review #4, #11, #22)", () 
 
   it("a sandbox with preview ports gets one link command per declared port", async () => {
     server.current.sandboxes = [sandboxRow({ tunnelEnabled: true, tunnelPorts: [3000, 5173] })];
-    mount();
+    mount("previews");
     const card = await waitFor(() => {
       const found = document.querySelector<HTMLElement>("[data-tunnel-ports]");
       if (!found) throw new Error("no tunnel ports");
@@ -2843,7 +2909,7 @@ describe("ports & previews, connect and usage (design review #4, #11, #22)", () 
   });
 
   it("every connect command is a copy field, with a pointer to get the CLI", async () => {
-    mount();
+    mount("terminal");
     const panel = await screen.findByRole("region", { name: enSandboxes.connect.heading });
     for (const name of [
       enSandboxes.connect.copyShell,
@@ -2895,7 +2961,7 @@ describe("ports & previews, connect and usage (design review #4, #11, #22)", () 
     expect(document.querySelector("[data-sandbox-summary]")?.textContent).not.toContain(
       enSandboxes.stateHint.problem,
     );
-    expect(screen.queryByRole("link", { name: enSandboxes.openTerminal })).toBeNull();
+    expect(screen.queryByRole("button", { name: enSandboxes.openTerminal })).toBeNull();
     const primary = document.querySelector<HTMLButtonElement>('[data-primary-action="destroy"]');
     expect(primary?.textContent).toBe(enSandboxes.destroy.action);
     expect(within(banner).getByRole("link", { name: enSandboxes.create.action })).toBeTruthy();
@@ -2907,13 +2973,13 @@ describe("ports & previews, connect and usage (design review #4, #11, #22)", () 
     server.current.sandboxes = [sandboxRow({ state: "PROVISIONING" })];
     mount();
     await waitFor(() => expect(stateShown()).toBe("PROVISIONING"));
-    expect(screen.queryByRole("link", { name: enSandboxes.openTerminal })).toBeNull();
+    expect(screen.queryByRole("button", { name: enSandboxes.openTerminal })).toBeNull();
     expect(document.querySelector("[data-sandbox-error-banner]")).toBeNull();
   });
 
   it("Layer 1 Danger Zone opens Destroy confirmation and preserves overflow menu action", async () => {
     const user = userEvent.setup();
-    mount();
+    mount("configuration");
     const dangerZone = await waitFor(() => {
       const found = document.querySelector<HTMLElement>("[data-sandbox-danger-zone]");
       if (!found) throw new Error("no danger zone");
@@ -2940,6 +3006,8 @@ describe("ports & previews, connect and usage (design review #4, #11, #22)", () 
     expect(overviewDetails.querySelector("[data-advanced-details-preview]")?.textContent).toBe(
       "sbx-1",
     );
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("tab", { name: enSandboxes.sections.configuration }));
     const templateDetails = await waitFor(() => {
       const found = document.querySelector<HTMLElement>(
         'section[aria-labelledby="sandbox-template"] [data-advanced-details]',
@@ -2950,6 +3018,7 @@ describe("ports & previews, connect and usage (design review #4, #11, #22)", () 
     expect(templateDetails.querySelector("summary")?.textContent).toContain(
       enSandboxes.detail.fingerprint,
     );
+    await user.click(screen.getByRole("tab", { name: enSandboxes.sections.files }));
     const downloadPathInput = screen.getAllByLabelText(enSandboxes.files.guestPath)[1]!;
     const describedBy = downloadPathInput.getAttribute("aria-describedby") ?? "";
     expect(describedBy).toContain("-hint");
@@ -2965,7 +3034,7 @@ describe("ports & previews, connect and usage (design review #4, #11, #22)", () 
         lastLifecycleOperation: receipt("KILL_SANDBOX", "UNKNOWN_OUTCOME"),
       }),
     ];
-    mount();
+    mount("configuration");
     const dangerZone = await waitFor(() => {
       const found = document.querySelector<HTMLElement>("[data-sandbox-danger-zone]");
       if (!found) throw new Error("no danger zone");

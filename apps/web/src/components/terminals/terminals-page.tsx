@@ -221,18 +221,18 @@ export function TerminalsPage({
   );
 }
 
-/** The target's page, scrolled to its terminal (attaching stays an explicit click). */
+/** The target’s terminal tab (attaching stays an explicit click). */
 function targetLink(target: { kind: "sandbox" | "host"; id: string }, lang: string) {
   return target.kind === "sandbox"
     ? ({
         to: "/$lang/dashboard/sandboxes/$sandboxId",
         params: { lang, sandboxId: target.id },
-        hash: "terminal",
+        search: { tab: "terminal" },
       } as const)
     : ({
         to: "/$lang/settings/hosts/$hostId",
         params: { lang, hostId: target.id },
-        hash: "terminal",
+        search: { tab: "access" },
       } as const);
 }
 
@@ -559,7 +559,6 @@ function NewTerminal({
 type HostDetailLink = {
   readonly to: "/$lang/settings/hosts/$hostId";
   readonly params: { readonly lang: string; readonly hostId: string };
-  readonly hash?: "terminal";
 };
 
 type TargetRow = {

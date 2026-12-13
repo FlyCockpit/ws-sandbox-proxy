@@ -357,6 +357,22 @@ it("an empty create asks for a label and shows no slug error the person didn't c
   );
 });
 
+it("moves focus with the arrow keys and selects the focused pool tab with Enter", async () => {
+  const user = userEvent.setup();
+  await mount();
+  const owned = screen.getByRole("tab", { name: en.sharing.owned });
+  const shared = screen.getByRole("tab", { name: en.sharing.shared });
+  expect(screen.getByRole("tabpanel", { name: en.sharing.owned })).toBeTruthy();
+  owned.focus();
+  await user.keyboard("{ArrowRight}");
+  expect(document.activeElement).toBe(shared);
+  expect(owned.getAttribute("aria-selected")).toBe("true");
+  await user.keyboard("{Enter}");
+  expect(shared.getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByRole("tabpanel", { name: en.sharing.shared })).toBeTruthy();
+  expect(screen.queryByRole("tabpanel", { name: en.sharing.owned })).toBeNull();
+});
+
 it("with no tab chosen, a teammate who owns no pool starts on Shared with me", async () => {
   state.shared = [
     {

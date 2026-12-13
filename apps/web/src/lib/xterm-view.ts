@@ -126,6 +126,9 @@ export function createTerminalView(): TerminalView {
       return { dispose: () => pasteListeners.delete(listener) };
     },
     fit() {
+      // A kept-mounted tab can hide a live terminal. Preserve its grid until the
+      // container's ResizeObserver sees it again.
+      if (container?.closest("[hidden]")) return null;
       const size = clampTerminalSize(fit.proposeDimensions());
       if (!size) return null;
       if (size.rows !== terminal.rows || size.cols !== terminal.cols)

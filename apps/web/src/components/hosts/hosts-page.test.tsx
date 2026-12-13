@@ -15,6 +15,7 @@ import enHosts from "@wssp/locales/src/en-US/hosts.json";
 import esCommon from "@wssp/locales/src/es-MX/common.json";
 import esDashboard from "@wssp/locales/src/es-MX/dashboard.json";
 import esHosts from "@wssp/locales/src/es-MX/hosts.json";
+import { Tabs, TabsList, TabsTrigger } from "@wssp/ui/components/tabs";
 import { createInstance, type i18n as I18n } from "i18next";
 import type { ReactNode } from "react";
 import { I18nextProvider, useTranslation } from "react-i18next";
@@ -94,16 +95,22 @@ vi.mock("@tanstack/react-router", () => ({
     className,
     to,
     params,
+    search,
   }: {
     children: ReactNode;
     className?: string;
     to: string;
-    params?: { lang?: string };
-  }) => (
-    <a className={className} href={to.replace("$lang", params?.lang ?? "$lang")}>
-      {children}
-    </a>
-  ),
+    params?: Record<string, string>;
+    search?: Record<string, string>;
+  }) => {
+    let href = to;
+    for (const [key, value] of Object.entries(params ?? {})) href = href.replace(`$${key}`, value);
+    return (
+      <a className={className} href={search ? `${href}?${new URLSearchParams(search)}` : href}>
+        {children}
+      </a>
+    );
+  },
 }));
 
 vi.mock("@/utils/orpc", async () => {
@@ -221,7 +228,7 @@ import { HostCard, HostsPage } from "./hosts-page";
  * list itself renders compact rows (`mountPage`); everything a host card owns
  * (capacity, storage, network, actions) is exercised through this.
  */
-function HostCards({ lang }: { lang: string }) {
+function HostCards({ lang, tab }: { lang: string; tab: "overview" | "capacity" | "network" }) {
   const { t } = useTranslation("hosts");
   const query = useInfiniteQuery({
     ...orpc.sandboxHosts.listHosts.infiniteOptions({
@@ -236,11 +243,20 @@ function HostCards({ lang }: { lang: string }) {
   if (hosts.length === 0) return null;
   return (
     <ul aria-label={t("listRegion")}>
-      {query.data?.pages
-        .flatMap((page) => page.items)
-        .map((host) => (
-          <HostCard key={host.id} host={host} now={now} lang={lang} locale={lang} />
-        ))}
+      {hosts.map((host) => (
+        <li key={host.id}>
+          <Tabs defaultValue={tab}>
+            <TabsList>
+              <TabsTrigger value="overview">{t("sections.overview")}</TabsTrigger>
+              <TabsTrigger value="capacity">{t("sections.capacity")}</TabsTrigger>
+              {host.deletionRequestedAt ? null : (
+                <TabsTrigger value="network">{t("sections.network")}</TabsTrigger>
+              )}
+            </TabsList>
+            <HostCard host={host} now={now} lang={lang} locale={lang} />
+          </Tabs>
+        </li>
+      ))}
     </ul>
   );
 }
@@ -317,8 +333,8 @@ function render_(node: ReactNode) {
   );
 }
 /** Host cards (host detail's view of each host). */
-function mount(lang = "en-US") {
-  return render_(<HostCards lang={lang} />);
+function mount(lang = "en-US", tab: "overview" | "capacity" | "network" = "overview") {
+  return render_(<HostCards lang={lang} tab={tab} />);
 }
 /** The Hosts list page: compact rows, Add host. */
 function mountPage(lang = "en-US") {
@@ -337,7 +353,7 @@ async function chooseAction(user: ReturnType<typeof userEvent.setup>, name: stri
 }
 
 const listCalls = () => server.calls.filter((call) => call.procedure === "listHosts").length;
-const card = (id: string) => document.querySelector<HTMLElement>(`li[data-host-id="${id}"]`)!;
+const card = (id: string) => document.querySelector<HTMLElement>(`[data-host-id="${id}"]`)!;
 const statusOf = (id: string) =>
   card(id).querySelector("[data-host-status]")?.getAttribute("data-host-status");
 
@@ -633,7 +649,7 @@ describe("network guard and open-egress consent (default-open egress)", () => {
       fakeHost({ id: "shared", nestedVirt: true, nestedVirtForOthers: true }),
       fakeHost({ id: "blocked", nestedVirtReason: "kernel_disabled" }),
     ];
-    mount();
+    mount("en-US", "network");
     await screen.findByRole("list", { name: enHosts.listRegion });
     expect(card("owner").querySelector("[data-host-nested-virt]")?.textContent).toBe(
       enHosts.nestedVirt.owner,
@@ -651,7 +667,7 @@ describe("network guard and open-egress consent (default-open egress)", () => {
       fakeHost({ id: "updated", hostCapabilities: ["image.bootIdentity"] }),
       fakeHost({ id: "old", hostCapabilities: [] }),
     ];
-    mount();
+    mount("en-US", "network");
     await screen.findByRole("list", { name: enHosts.listRegion });
     const row = (id: string) => card(id).querySelector<HTMLElement>("[data-host-boot-identity]");
     expect(row("updated")?.dataset.hostBootIdentity).toBe("on");
@@ -662,7 +678,7 @@ describe("network guard and open-egress consent (default-open egress)", () => {
 
   it("guest root consent for other users' sandboxes defaults to allowed and names the command", async () => {
     server.hosts = [fakeHost({ id: "on" }), fakeHost({ id: "off", guestSudoForOthers: false })];
-    mount();
+    mount("en-US", "network");
     await screen.findByRole("list", { name: enHosts.listRegion });
     const on = card("on").querySelector("[data-host-network]") as HTMLElement;
     expect(on.querySelector('[data-host-guest-sudo-for-others="on"]')?.textContent).toBe(
@@ -684,6 +700,14 @@ describe("network guard and open-egress consent (default-open egress)", () => {
     server.hosts = [fakeHost({ id: "ok" })];
     mount();
     await screen.findByRole("list", { name: enHosts.listRegion });
+    expect(card("ok").querySelector("[data-host-guard-badge]")).toBeNull();
+    expect(card("ok").querySelector("[data-host-guard-overview-hint]")).toBeNull();
+    // A connected host keeps its reconnect commands folded.
+    const connect = card("ok").querySelector<HTMLDetailsElement>("[data-host-connect]")!;
+    expect(connect.matches("[data-advanced-details]")).toBe(true);
+    expect(connect.open).toBe(false);
+    expect(connect.querySelector("summary")?.textContent).toContain(enHosts.connect.reconnectTitle);
+    await userEvent.setup().click(screen.getByRole("tab", { name: enHosts.sections.network }));
     const network = card("ok").querySelector("[data-host-network]") as HTMLElement;
     expect(network.querySelector('[data-host-guard="running"]')?.textContent).toBe(
       enHosts.egress.guard.state.running,
@@ -699,17 +723,8 @@ describe("network guard and open-egress consent (default-open egress)", () => {
     );
     expect(network.querySelector("[data-host-guard-hint]")).toBeNull();
     expect(network.querySelector("[data-host-open-warning]")).toBeNull();
-    expect(card("ok").querySelector("[data-host-guard-badge]")).toBeNull();
-    expect(card("ok").querySelector("[data-host-guard-overview-hint]")).toBeNull();
-    // One "Network" region (the section), not a second one nested inside it.
-    expect(within(card("ok")).getAllByRole("region", { name: enHosts.egress.title })).toHaveLength(
-      1,
-    );
-    // A connected host keeps its reconnect commands folded.
-    const connect = card("ok").querySelector<HTMLDetailsElement>("[data-host-connect]")!;
-    expect(connect.matches("[data-advanced-details]")).toBe(true);
-    expect(connect.open).toBe(false);
-    expect(connect.querySelector("summary")?.textContent).toContain(enHosts.connect.reconnectTitle);
+
+    expect(screen.getByRole("tabpanel", { name: enHosts.sections.network })).toBeTruthy();
   });
 
   it.each([
@@ -730,18 +745,18 @@ describe("network guard and open-egress consent (default-open egress)", () => {
       expect(host.querySelector("[data-host-guard-badge]")?.textContent).toBe(
         enHosts.egress.guard.badge,
       );
-      expect(host.querySelector(`[data-host-guard="${state}"]`)?.textContent).toBe(
-        enHosts.egress.guard.state[state],
-      );
       // The overview says why new sandboxes can't start and jumps to the fix.
       const overviewHint = host.querySelector<HTMLElement>(
         `[data-host-guard-overview-hint="${state}"]`,
       )!;
       expect(overviewHint.textContent).toContain(enHosts.egress.guard.reason[state]);
       const fix = within(overviewHint).getByRole("link", { name: enHosts.egress.guard.viewFix });
-      expect(fix.getAttribute("href")).toBe("#host-network");
+      expect(fix.getAttribute("href")).toBe("/en-US/settings/hosts/down?tab=network");
       expect(fix.className).toContain("min-h-11");
-      expect(host.querySelector("#host-network")).not.toBeNull();
+      await userEvent.setup().click(screen.getByRole("tab", { name: enHosts.sections.network }));
+      expect(host.querySelector(`[data-host-guard="${state}"]`)?.textContent).toBe(
+        enHosts.egress.guard.state[state],
+      );
       const hint = host.querySelector(`[data-host-guard-hint="${state}"]`) as HTMLElement;
       expect(hint.textContent).toContain(enHosts.egress.guard.reason[state]);
       expect(hint.textContent).toContain(enHosts.egress.guard.blocked);
@@ -764,7 +779,7 @@ describe("network guard and open-egress consent (default-open egress)", () => {
         egressGuard: { ok: false, reason: "incus_server_shared", leaseActive: false },
       }),
     ];
-    mount();
+    mount("en-US", "network");
     await screen.findByRole("list", { name: enHosts.listRegion });
     const host = card("shared");
     expect(host.querySelector('[data-host-guard="incus_server_shared"]')?.textContent).toBe(
@@ -783,7 +798,7 @@ describe("network guard and open-egress consent (default-open egress)", () => {
         egressGuard: { ok: false, reason: "host_firewall_blocks_sandboxes", leaseActive: false },
       }),
     ];
-    mount();
+    mount("en-US", "network");
     await screen.findByRole("list", { name: enHosts.listRegion });
     const host = card("fw");
     expect(
@@ -810,7 +825,7 @@ describe("network guard and open-egress consent (default-open egress)", () => {
         egressGuard: { ok: false, reason: null, leaseActive: false },
       }),
     ];
-    mount();
+    mount("en-US", "network");
     await screen.findByRole("list", { name: enHosts.listRegion });
     expect(card("off").querySelector('[data-host-guard="offline"]')).not.toBeNull();
     expect(card("off").querySelector("[data-host-guard-hint]")).toBeNull();
@@ -834,7 +849,7 @@ describe("network guard and open-egress consent (default-open egress)", () => {
 
   it("consent on warns about traffic from the node; no open capability says so", async () => {
     server.hosts = [fakeHost({ id: "shared", openEgressForOthers: true, egressOpen: false })];
-    mount();
+    mount("en-US", "network");
     await screen.findByRole("list", { name: enHosts.listRegion });
     const host = card("shared");
     expect(host.querySelector('[data-host-open-for-others="on"]')?.textContent).toBe(
@@ -995,7 +1010,7 @@ describe("mutations", () => {
     await confirmDrain(user);
     await waitFor(() => expect(listCalls()).toBeGreaterThan(before));
     // The refetch removed the host, so its card (and message) is gone.
-    await waitFor(() => expect(document.querySelector('li[data-host-id="host-1"]')).toBeNull());
+    await waitFor(() => expect(document.querySelector('[data-host-id="host-1"]')).toBeNull());
   });
 
   it("a server policy refusal (FORBIDDEN) is explained, never treated as success", async () => {
@@ -1091,9 +1106,9 @@ describe("commands and layout", () => {
     const list = await screen.findByRole("list", { name: enHosts.listRegion });
     const rows = within(list).getAllByRole("listitem");
     expect(rows).toHaveLength(2);
-    for (const row of rows) {
+    for (const [index, row] of rows.entries()) {
       const link = within(row).getByRole("link");
-      expect(link.getAttribute("href")).toBe("/en-US/settings/hosts/$hostId");
+      expect(link.getAttribute("href")).toBe(`/en-US/settings/hosts/host-${index + 1}`);
       expect(link.className).toContain("min-h-11");
       // No full card: no actions, storage or connect commands in the list.
       expect(within(row).queryByRole("button")).toBeNull();
@@ -1237,7 +1252,7 @@ it.each(["en-US", "es-MX"])(
       }),
     ];
     await i18n.changeLanguage(lang);
-    mount(lang);
+    mount(lang, "capacity");
     await waitFor(() => expect(document.querySelector("[data-host-memory]")).not.toBeNull());
     const field = (name: string) =>
       document.querySelector(`[data-capacity-field="${name}"]`)?.textContent;
@@ -1289,7 +1304,7 @@ it("marks a never-reported budget separately from zero available memory", async 
       },
     }),
   ];
-  mount();
+  mount("en-US", "capacity");
   await waitFor(() => expect(document.querySelector("[data-host-memory]")).not.toBeNull());
   expect(document.querySelector("[data-capacity-state]")?.getAttribute("data-capacity-state")).toBe(
     "never",
@@ -1338,7 +1353,7 @@ it.each(["en-US", "es-MX"])(
       }),
     ];
     await i18n.changeLanguage(lang);
-    mount(lang);
+    mount(lang, "capacity");
     const card = await screen.findByText("default");
     expect(card.closest("[data-storage-state]")?.getAttribute("data-storage-state")).toBe(
       "healthy",
@@ -1353,7 +1368,6 @@ it.each(["en-US", "es-MX"])(
       within(problem).getByText(copy.storage.overcommitted.replace("{{value}}", "33")),
     ).toBeTruthy();
     expect(screen.getAllByText(copy.storage.limited)).toHaveLength(1);
-    expect(screen.getByText(copy.drain.drainedHint)).toBeTruthy();
     // The storage internals sit in the closed "All capacity numbers" section.
     const storage = card.closest<HTMLElement>("[data-storage-state]")!;
     const details = storage.closest("details")!;
@@ -1390,6 +1404,8 @@ it.each(["en-US", "es-MX"])(
         ).getByText(copy.storage.stale),
       ).toBeTruthy(),
     );
+    await userEvent.setup().click(screen.getByRole("tab", { name: copy.sections.overview }));
+    expect(screen.getByText(copy.drain.drainedHint)).toBeTruthy();
   },
 );
 
@@ -1424,7 +1440,7 @@ it("a healthy storage pool shows no problem box; only the bars and the retained 
     }),
   ];
   await i18n.changeLanguage("en-US");
-  mount("en-US");
+  mount("en-US", "capacity");
   await screen.findByText("3 stopped sandbox disks");
   expect(document.querySelector("[data-storage-problem]")).toBeNull();
   expect(screen.getByText(enHosts.storage.retainedHint)).toBeTruthy();

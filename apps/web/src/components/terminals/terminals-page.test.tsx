@@ -54,6 +54,7 @@ vi.mock("@tanstack/react-router", () => ({
     className,
     to,
     params,
+    search,
     hash,
     ...rest
   }: {
@@ -61,17 +62,19 @@ vi.mock("@tanstack/react-router", () => ({
     className?: string;
     to: string;
     params?: Record<string, string>;
+    search?: Record<string, string | undefined>;
     hash?: string;
     "aria-label"?: string;
   }) => {
     let href = to;
     for (const [key, value] of Object.entries(params ?? {})) href = href.replace(`$${key}`, value);
+    const query = new URLSearchParams(
+      Object.entries(search ?? {}).filter((entry): entry is [string, string] => entry[1] != null),
+    ).toString();
+    if (query) href += `?${query}`;
+    if (hash) href += `#${hash}`;
     return (
-      <a
-        className={className}
-        href={hash ? `${href}#${hash}` : href}
-        aria-label={rest["aria-label"]}
-      >
+      <a className={className} href={href} aria-label={rest["aria-label"]}>
         {children}
       </a>
     );
@@ -256,7 +259,7 @@ describe("Terminals page", () => {
     expect(newLinks).toEqual(["/en-US/dashboard/terminals#new-terminal"]);
     // The picker offers the running sandbox, opening at its terminal.
     const open = await screen.findByRole("link", { name: "Open a terminal on dev-box" });
-    expect(open.getAttribute("href")).toBe("/en-US/dashboard/sandboxes/sbx-1#terminal");
+    expect(open.getAttribute("href")).toBe("/en-US/dashboard/sandboxes/sbx-1?tab=terminal");
     expect(server.calls).toContainEqual({
       procedure: "sandboxes.list",
       input: { limit: 20, states: ["READY"] },
@@ -269,7 +272,7 @@ describe("Terminals page", () => {
     await waitFor(() => expect(row(`bt_${"a".repeat(32)}`)).toBeTruthy());
     const sandboxRow = within(row(`bt_${"a".repeat(32)}`)!);
     expect(sandboxRow.getByRole("link", { name: "dev-box" }).getAttribute("href")).toBe(
-      "/en-US/dashboard/sandboxes/sbx-1#terminal",
+      "/en-US/dashboard/sandboxes/sbx-1?tab=terminal",
     );
     expect(sandboxRow.getByText("Sandbox · Ready")).toBeTruthy();
     expect(sandboxRow.getByText("Firefox on Linux")).toBeTruthy();
@@ -282,7 +285,7 @@ describe("Terminals page", () => {
     expect(hostRow.getByText("Connecting")).toBeTruthy();
     expect(
       hostRow.getByRole("link", { name: "Open the terminal on halo here" }).getAttribute("href"),
-    ).toBe("/en-US/settings/hosts/host-1#terminal");
+    ).toBe("/en-US/settings/hosts/host-1?tab=access");
   });
 
   it("filters by kind and reports the change for the URL", async () => {
@@ -393,7 +396,7 @@ describe("Terminals page", () => {
       name: "Open a new terminal on halo (ends the one open there)",
     });
     expect(replace.textContent).toBe(page.replaceOn);
-    expect(replace.getAttribute("href")).toBe("/en-US/settings/hosts/host-1#terminal");
+    expect(replace.getAttribute("href")).toBe("/en-US/settings/hosts/host-1?tab=access");
   });
 
   it("a connected host whose live policy is not known yet is never called 'off'", async () => {
@@ -430,7 +433,7 @@ describe("Terminals page", () => {
     expect(within(halo).getByText(/Connected · Host terminal is off at this host/)).toBeTruthy();
     const help = within(halo).getByRole("link");
     expect(help.textContent).toBe(page.howToTurnOn);
-    expect(help.getAttribute("href")).toBe("/en-US/settings/hosts/host-1#terminal");
+    expect(help.getAttribute("href")).toBe("/en-US/settings/hosts/host-1?tab=access");
     expect(within(halo).queryByRole("link", { name: /Open a terminal/ })).toBeNull();
     // Offline wins: the person must start the daemon first, and can view the host.
     const away = document.querySelector<HTMLElement>('[data-new-terminal-target="host-3"]')!;

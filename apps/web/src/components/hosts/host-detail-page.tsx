@@ -13,6 +13,7 @@ import {
 } from "@wssp/ui/components/alert-dialog";
 import { Button } from "@wssp/ui/components/button";
 import { CodeSnippet } from "@wssp/ui/components/code-snippet";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@wssp/ui/components/tabs";
 import { TextField } from "@wssp/ui/components/text-field";
 import { useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
@@ -41,8 +42,16 @@ import { HostUpdateCard } from "./host-update-card";
 import { HostsBackLink } from "./hosts-back-link";
 import { HostCard } from "./hosts-page";
 
-/** The detail page's sections, in page order; "On this page" links to each. */
-const HOST_SECTIONS = ["overview", "capacity", "network", "update", "access", "images"] as const;
+export const HOST_SECTIONS = [
+  "overview",
+  "capacity",
+  "network",
+  "update",
+  "access",
+  "images",
+] as const;
+export type HostSection = (typeof HOST_SECTIONS)[number];
+
 const HOST_DETAIL_BUSY_MS = 5_000;
 /** Connected hosts with storage pools keep reports inside the 15 s freshness window. */
 const HOST_DETAIL_STORAGE_CONNECTED_MAX_MS = 10_000;
@@ -86,7 +95,17 @@ const hostDetailRefetchInterval = createIdleBackoff<HostDetailData>({
       : "",
 });
 
-export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string }) {
+export function HostDetailPage({
+  hostId,
+  lang,
+  tab = "overview",
+  onTabChange,
+}: {
+  hostId: string;
+  lang: string;
+  tab?: HostSection;
+  onTabChange: (tab: HostSection) => void;
+}) {
   const { t } = useTranslation(["hosts", "terminal"]);
   const host = useQuery({
     ...orpc.sandboxHosts.getHost.queryOptions({ input: { id: hostId } }),
@@ -109,6 +128,8 @@ export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string 
       </div>
     );
   const deleting = host.data.deletionRequestedAt != null;
+  const sections = HOST_SECTIONS.filter((section) => !(deleting && section === "network"));
+  const activeTab = sections.includes(tab) ? tab : "overview";
   return (
     <div className="flex min-w-0 flex-col gap-6">
       {host.isError ? (
@@ -119,23 +140,20 @@ export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string 
         title={host.data.label}
         description={host.data.slug !== host.data.label ? host.data.slug : undefined}
       />
-      <nav
-        aria-label={t("hosts:sections.onThisPage")}
-        data-host-toc=""
-        className="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-1 text-sm"
+      <Tabs
+        value={activeTab}
+        onValueChange={(value) => {
+          const next = sections.find((section) => section === value);
+          if (next) onTabChange(next);
+        }}
       >
-        <span className="me-1 text-muted-foreground">{t("hosts:sections.onThisPage")}</span>
-        {HOST_SECTIONS.filter((id) => !(deleting && id === "network")).map((id) => (
-          <a
-            key={id}
-            href={`#host-${id}`}
-            className="inline-flex min-h-11 items-center rounded-md px-2 font-medium underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            {t(`hosts:sections.${id}`)}
-          </a>
-        ))}
-      </nav>
-      <ul aria-label={t("hosts:title")} className="min-w-0">
+        <TabsList aria-label={t("hosts:title")}>
+          {sections.map((section) => (
+            <TabsTrigger key={section} value={section}>
+              {t(`hosts:sections.${section}`)}
+            </TabsTrigger>
+          ))}
+        </TabsList>
         <HostCard
           host={host.data}
           updateView={
@@ -153,39 +171,32 @@ export function HostDetailPage({ hostId, lang }: { hostId: string; lang: string 
             ) : null
           }
         />
-      </ul>
-      <div id="host-update" className="min-w-0 scroll-mt-4">
-        <HostUpdateCard hostId={hostId} overview={updates} />
-      </div>
-      <section
-        id="host-access"
-        aria-labelledby="host-access-title"
-        className="flex min-w-0 scroll-mt-4 flex-col gap-6"
-      >
-        <h2 id="host-access-title" className="text-base font-semibold">
-          {t("hosts:sections.access")}
-        </h2>
-        <HostAgentAccess host={host.data} lang={lang} />
-        <QueuedHostCommands hostId={hostId} lang={lang} policy={host.data.terminalPolicy} />
-        <HostAuditList
-          entries={host.data.recentAudit}
-          lang={lang}
-          onRetry={() => void host.refetch()}
-        />
-        <HostGuests hostId={hostId} lang={lang} />
-        <div className="flex min-w-0 flex-col gap-3">
-          <HostTerminal
-            key={`${hostId}:${host.data.terminalPolicy?.policyRevision ?? "offline"}`}
-            hostId={hostId}
-            name={host.data.label}
+        <TabsContent value="update">
+          <HostUpdateCard hostId={hostId} overview={updates} />
+        </TabsContent>
+        <TabsContent value="access" keepMounted className="space-y-6">
+          <div className="flex min-w-0 flex-col gap-3">
+            <HostTerminal
+              key={`${hostId}:${host.data.terminalPolicy?.policyRevision ?? "offline"}`}
+              hostId={hostId}
+              name={host.data.label}
+              lang={lang}
+              policy={host.data.terminalPolicy}
+            />
+          </div>
+          <HostAgentAccess host={host.data} lang={lang} />
+          <QueuedHostCommands hostId={hostId} lang={lang} policy={host.data.terminalPolicy} />
+          <HostAuditList
+            entries={host.data.recentAudit}
             lang={lang}
-            policy={host.data.terminalPolicy}
+            onRetry={() => void host.refetch()}
           />
-        </div>
-      </section>
-      <div id="host-images" className="min-w-0 scroll-mt-4">
-        <HostImageCacheCard hostId={hostId} lang={lang} />
-      </div>
+          <HostGuests hostId={hostId} lang={lang} />
+        </TabsContent>
+        <TabsContent value="images">
+          <HostImageCacheCard hostId={hostId} lang={lang} />
+        </TabsContent>
+      </Tabs>
     </div>
   );
 }

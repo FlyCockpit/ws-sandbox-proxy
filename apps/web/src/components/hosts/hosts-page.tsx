@@ -28,6 +28,7 @@ import {
 } from "@wssp/ui/components/sheet";
 import { toast } from "@wssp/ui/components/sileo";
 import { Switch } from "@wssp/ui/components/switch";
+import { TabsContent } from "@wssp/ui/components/tabs";
 import { TextField } from "@wssp/ui/components/text-field";
 import { cn } from "@wssp/ui/lib/utils";
 import { Plus } from "lucide-react";
@@ -370,21 +371,11 @@ export function HostCard({
   const sectionTitle = "text-base font-semibold";
 
   return (
-    <li
-      data-host-id={host.id}
-      data-state={state}
-      className="flex min-w-0 flex-col gap-8 text-card-foreground"
-    >
-      <section
-        id="host-overview"
-        aria-labelledby={`host-overview-title-${host.id}`}
-        className="flex min-w-0 scroll-mt-4 flex-col gap-3 rounded-xl border bg-card p-4"
-      >
+    <div data-host-id={host.id} data-state={state} className="min-w-0 text-card-foreground">
+      <TabsContent value="overview" className="space-y-3 rounded-xl border bg-card p-4">
         <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
           <div className="flex min-w-0 flex-col gap-2">
-            <h2 id={`host-overview-title-${host.id}`} className={sectionTitle}>
-              {t("hosts:sections.overview")}
-            </h2>
+            <h2 className={sectionTitle}>{t("hosts:sections.overview")}</h2>
             <div className="flex flex-wrap gap-1.5">
               <Pill tone={STATE_TONE[state]} data-host-status={state}>
                 {t(`hosts:status.${state}`)}
@@ -556,13 +547,17 @@ export function HostCard({
               {t(`hosts:egress.guard.reason.${guard}`)}{" "}
               <span>{t("hosts:egress.guard.blocked")}</span>
             </p>
-            <a
-              href="#host-network"
+            <Link
+              to="/$lang/settings/hosts/$hostId"
+              params={{ lang, hostId: host.id }}
+              search={{ tab: "network" }}
+              replace
+              resetScroll={false}
               data-host-guard-fix-link=""
               className="inline-flex min-h-11 items-center font-medium underline underline-offset-4"
             >
               {t("hosts:egress.guard.viewFix")}
-            </a>
+            </Link>
           </div>
         ) : null}
         {drainBadge ? (
@@ -597,17 +592,61 @@ export function HostCard({
           </p>
         ) : null}
         {overviewExtra}
-      </section>
-      <section
-        id="host-capacity"
-        data-host-memory=""
-        aria-labelledby={`host-capacity-title-${host.id}`}
-        className="flex min-w-0 scroll-mt-4 flex-col gap-3"
-      >
+        {locked ? null : (
+          <AdvancedDetails
+            data-host-connect=""
+            defaultOpen={state === "offline" || state === "never" || state === "revoked"}
+            summary={t(state === "ready" ? "hosts:connect.reconnectTitle" : "hosts:connect.title")}
+            className="rounded-xl border px-4"
+          >
+            <p className="text-muted-foreground">{t("hosts:connect.device")}</p>
+            {/* Each copy button on this card names its own command. */}
+            <CopyField
+              value={commands.deviceLogin}
+              copyLabel={t("hosts:connect.copyCommands.deviceLogin")}
+            />
+            <CopyField
+              value={commands.connect}
+              copyLabel={t("hosts:connect.copyCommands.connect")}
+            />
+            <p className="text-muted-foreground">
+              <Trans
+                t={t}
+                i18nKey="hosts:connect.caHint"
+                shouldUnescape
+                components={{ code: <code className="whitespace-nowrap" /> }}
+              />
+            </p>
+            <p className="text-muted-foreground">
+              <Trans
+                t={t}
+                i18nKey="hosts:connect.vmCapacityHint"
+                components={{ code: <code className="whitespace-nowrap" /> }}
+              />
+            </p>
+            {/* A long-lived token only works for a host that exists, so it is offered here. */}
+            <p className="text-muted-foreground">
+              {t("hosts:connect.token")}{" "}
+              <Link
+                to="/$lang/settings/host-credentials"
+                params={{ lang }}
+                className="inline-flex min-h-11 items-center font-medium underline underline-offset-4"
+              >
+                {t("hosts:enroll.tokenLink")}
+              </Link>
+            </p>
+            {commands.tokenConnect ? (
+              <CopyField
+                value={commands.tokenConnect}
+                copyLabel={t("hosts:connect.copyCommands.tokenConnect")}
+              />
+            ) : null}
+          </AdvancedDetails>
+        )}
+      </TabsContent>
+      <TabsContent value="capacity" data-host-memory="" className="space-y-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <h2 id={`host-capacity-title-${host.id}`} className={sectionTitle}>
-            {t("hosts:sections.capacity")}
-          </h2>
+          <h2 className={sectionTitle}>{t("hosts:sections.capacity")}</h2>
           <Badge
             data-capacity-state={capacityState}
             variant="outline"
@@ -741,66 +780,12 @@ export function HostCard({
           {t("hosts:storage.roots", { count: host.retainedRootCount })}
         </p>
         <p className="text-xs text-muted-foreground">{t("hosts:storage.retainedHint")}</p>
-      </section>
+      </TabsContent>
       {locked ? null : (
-        <section
-          id="host-network"
-          aria-labelledby={`host-network-title-${host.id}`}
-          className="flex min-w-0 scroll-mt-4 flex-col gap-3"
-        >
-          <h2 id={`host-network-title-${host.id}`} className={sectionTitle}>
-            {t("hosts:egress.title")}
-          </h2>
+        <TabsContent value="network" className="space-y-3">
+          <h2 className={sectionTitle}>{t("hosts:egress.title")}</h2>
           <HostNetwork host={host} connected={state === "ready"} />
-        </section>
-      )}
-      {locked ? null : (
-        <AdvancedDetails
-          data-host-connect=""
-          defaultOpen={state === "offline" || state === "never" || state === "revoked"}
-          summary={t(state === "ready" ? "hosts:connect.reconnectTitle" : "hosts:connect.title")}
-          className="rounded-xl border px-4"
-        >
-          <p className="text-muted-foreground">{t("hosts:connect.device")}</p>
-          {/* Each copy button on this card names its own command. */}
-          <CopyField
-            value={commands.deviceLogin}
-            copyLabel={t("hosts:connect.copyCommands.deviceLogin")}
-          />
-          <CopyField value={commands.connect} copyLabel={t("hosts:connect.copyCommands.connect")} />
-          <p className="text-muted-foreground">
-            <Trans
-              t={t}
-              i18nKey="hosts:connect.caHint"
-              shouldUnescape
-              components={{ code: <code className="whitespace-nowrap" /> }}
-            />
-          </p>
-          <p className="text-muted-foreground">
-            <Trans
-              t={t}
-              i18nKey="hosts:connect.vmCapacityHint"
-              components={{ code: <code className="whitespace-nowrap" /> }}
-            />
-          </p>
-          {/* A long-lived token only works for a host that exists, so it is offered here. */}
-          <p className="text-muted-foreground">
-            {t("hosts:connect.token")}{" "}
-            <Link
-              to="/$lang/settings/host-credentials"
-              params={{ lang }}
-              className="inline-flex min-h-11 items-center font-medium underline underline-offset-4"
-            >
-              {t("hosts:enroll.tokenLink")}
-            </Link>
-          </p>
-          {commands.tokenConnect ? (
-            <CopyField
-              value={commands.tokenConnect}
-              copyLabel={t("hosts:connect.copyCommands.tokenConnect")}
-            />
-          ) : null}
-        </AdvancedDetails>
+        </TabsContent>
       )}
       {editing ? <EditHostSheet host={host} onClose={() => setEditing(false)} /> : null}
       <AlertDialog open={confirmingDrain} onOpenChange={setConfirmingDrain}>
@@ -866,7 +851,7 @@ export function HostCard({
         isPending={forget.isPending}
         onConfirm={() => forget.mutate({ id: host.id })}
       />
-    </li>
+    </div>
   );
 }
 

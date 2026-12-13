@@ -338,6 +338,12 @@ describe("native clipboard events", () => {
       view.open(element);
       view.setFontSize(1);
       expect(view.fit()).toEqual({ cols: 1024, rows: 512 });
+      element.hidden = true;
+      propose.mockReturnValue({ cols: 2, rows: 1 });
+      expect(view.fit()).toBeNull();
+      element.hidden = false;
+      propose.mockReturnValue({ cols: 9000, rows: 5000 });
+      expect(view.fit()).toEqual({ cols: 1024, rows: 512 });
       // The full grid works: a write across it is parsed and read back.
       view.write(new TextEncoder().encode(`${"y".repeat(2000)}\r\nend`));
       await new Promise((resolve) => setTimeout(resolve, 100));

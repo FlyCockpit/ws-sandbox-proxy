@@ -882,7 +882,7 @@ describe("operation detail UX improvements (Cycle 3)", () => {
       within(summary)
         .getByRole("link", { name: enOperations.detail.recovery.openTerminal })
         .getAttribute("href"),
-    ).toBe("/en-US/dashboard/sandboxes/sbx-1#terminal");
+    ).toBe("/en-US/dashboard/sandboxes/sbx-1?tab=terminal");
     expect(
       within(summary)
         .getByRole("link", { name: enOperations.detail.recovery.sandboxOperations })

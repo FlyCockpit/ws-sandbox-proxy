@@ -1,7 +1,6 @@
 import { Button } from "@wssp/ui/components/button";
 import { cn } from "@wssp/ui/lib/utils";
 import { Check, Circle, LoaderCircle } from "lucide-react";
-import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   DiskLocationBadge,
@@ -21,7 +20,6 @@ import {
   sandboxDisplayOverride,
 } from "@/lib/sandbox-status";
 
-/** Sections of the detail page, in page order; the "On this page" index links them. */
 export const SANDBOX_SECTIONS = [
   "overview",
   "terminal",
@@ -31,11 +29,6 @@ export const SANDBOX_SECTIONS = [
   "activity",
 ] as const;
 export type SandboxSection = (typeof SANDBOX_SECTIONS)[number];
-
-/** The element id of a detail page section (a `#` target). */
-export function sectionId(section: SandboxSection): string {
-  return `sandbox-section-${section}`;
-}
 
 /**
  * The header summary under the title (design review #7): the state (with
@@ -222,64 +215,5 @@ function LifetimeSummary({
         </Button>
       ) : null}
     </p>
-  );
-}
-
-/**
- * "On this page": in-page `#` links (the root hash-target contract scrolls
- * <main> and keeps history); no tabs, so every section stays on the one page
- * scroller and nothing is hidden.
- */
-export function SandboxPageIndex({ sections }: { sections: readonly SandboxSection[] }) {
-  const { t } = useTranslation(["sandboxes"]);
-  return (
-    <nav aria-label={t("sandboxes:sections.label")} data-sandbox-index="" className="min-w-0">
-      <ul className="flex min-w-0 flex-wrap gap-x-1 gap-y-1 text-sm">
-        {sections.map((section) => (
-          <li key={section}>
-            <a
-              href={`#${sectionId(section)}`}
-              className="inline-flex min-h-11 items-center rounded-md px-2 text-muted-foreground underline-offset-4 hover:bg-muted hover:text-foreground hover:underline"
-            >
-              {t(`sandboxes:sections.${section}`)}
-            </a>
-          </li>
-        ))}
-      </ul>
-    </nav>
-  );
-}
-
-/**
- * A page section and its `#` target, which takes focus when an index link
- * lands on it. `titled={false}` for a section whose one card already carries
- * the same heading (Terminal, Files, Ports & previews): no duplicate heading.
- */
-export function SandboxSectionBlock({
-  section,
-  titled = true,
-  children,
-}: {
-  section: SandboxSection;
-  titled?: boolean;
-  children: ReactNode;
-}) {
-  const { t } = useTranslation(["sandboxes"]);
-  const id = sectionId(section);
-  return (
-    <section
-      id={id}
-      tabIndex={-1}
-      aria-labelledby={titled ? `${id}-heading` : undefined}
-      data-sandbox-section={section}
-      className="flex min-w-0 scroll-mt-2 flex-col gap-4 outline-none"
-    >
-      {titled ? (
-        <h2 id={`${id}-heading`} className="font-heading text-base font-semibold">
-          {t(`sandboxes:sections.${section}`)}
-        </h2>
-      ) : null}
-      {children}
-    </section>
   );
 }

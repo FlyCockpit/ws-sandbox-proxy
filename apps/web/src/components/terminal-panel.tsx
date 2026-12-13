@@ -3,6 +3,7 @@ import { toast } from "@wssp/ui/components/sileo";
 import { cn } from "@wssp/ui/lib/utils";
 import { ClipboardPaste, Copy, Keyboard, Plug, Power } from "lucide-react";
 import { type ReactNode, type Ref, useId, useImperativeHandle, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -224,7 +225,8 @@ export function TerminalPanel({
     setProofProblem(null);
     const code = attachCode?.();
     onAttempt?.();
-    terminal.attach(code);
+    // Commit the loading state and reveal the terminal surface before xterm measures it.
+    flushSync(() => terminal.attach(code));
   };
   useImperativeHandle(ref, () => ({
     attach: () => {
@@ -265,9 +267,6 @@ export function TerminalPanel({
 
   return (
     <section
-      // The Terminals page links here (`#terminal`); a panel inside a dialog
-      // (queued host commands) is never a page's hash target.
-      id={maximizable ? "terminal" : undefined}
       aria-labelledby={headingId}
       data-terminal-status={status}
       data-terminal-layout={header ? "phone" : "wide"}

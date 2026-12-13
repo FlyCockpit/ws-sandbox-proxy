@@ -28,6 +28,7 @@ import {
   SheetTitle,
 } from "@wssp/ui/components/sheet";
 import { toast } from "@wssp/ui/components/sileo";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@wssp/ui/components/tabs";
 import { TextField } from "@wssp/ui/components/text-field";
 import { focusFirstInvalidField } from "@wssp/ui/lib/focus-first-invalid";
 import { cn } from "@wssp/ui/lib/utils";
@@ -188,26 +189,21 @@ export function PoolsPage({
           </Button>
         }
       />
-      <div role="tablist" aria-label={t("hosts:pools.title")} className="flex gap-2">
-        {(["owned", "shared"] as const).map((value) => (
-          <Button
-            key={value}
-            role="tab"
-            aria-selected={tab === value}
-            size="touch"
-            variant={tab === value ? "default" : "outline"}
-            onClick={() => onTabChange(value)}
-          >
-            {t(`hosts:sharing.${value}`)}
-          </Button>
-        ))}
-      </div>
-      {deciding ? (
-        <SkeletonList count={3} />
-      ) : tab === "shared" ? (
-        <SharedPools lang={lang} />
-      ) : (
-        <>
+      <Tabs
+        value={tab ?? null}
+        onValueChange={(value) => {
+          if (value === "owned" || value === "shared") onTabChange(value);
+        }}
+      >
+        <TabsList aria-label={t("hosts:pools.title")}>
+          <TabsTrigger value="owned">{t("hosts:sharing.owned")}</TabsTrigger>
+          <TabsTrigger value="shared">{t("hosts:sharing.shared")}</TabsTrigger>
+        </TabsList>
+        {deciding ? <SkeletonList count={3} /> : null}
+        <TabsContent value="shared">
+          <SharedPools lang={lang} />
+        </TabsContent>
+        <TabsContent value="owned" className="space-y-4">
           {pools.isPending ? (
             <SkeletonList count={3} />
           ) : pools.isError ? (
@@ -242,8 +238,8 @@ export function PoolsPage({
             isFetchingNextPage={pools.isFetchingNextPage}
             onLoadMore={() => void pools.fetchNextPage()}
           />
-        </>
-      )}
+        </TabsContent>
+      </Tabs>
       {creating ? <CreatePoolDialog lang={lang} onClose={() => setCreating(false)} /> : null}
     </div>
   );

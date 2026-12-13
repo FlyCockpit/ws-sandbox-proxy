@@ -2,9 +2,10 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { BidiText } from "@wssp/ui/components/bidi-text";
 import { Button, buttonVariants } from "@wssp/ui/components/button";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@wssp/ui/components/tabs";
 import type { TFunction } from "i18next";
 import { ArrowLeft, SquareTerminal, Trash2 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AdvancedDetails } from "@/components/advanced-details";
 import { EmptyState } from "@/components/empty-state";
@@ -40,10 +41,8 @@ import {
 import { SandboxPorts } from "@/components/sandboxes/sandbox-ports";
 import {
   SANDBOX_SECTIONS,
-  SandboxPageIndex,
-  SandboxSectionBlock,
+  type SandboxSection,
   SandboxSummary,
-  sectionId,
 } from "@/components/sandboxes/sandbox-summary";
 import { SandboxTerminal } from "@/components/sandboxes/sandbox-terminal";
 import {
@@ -88,8 +87,8 @@ import { SaveAsTemplateDialog } from "./save-as-template-dialog";
 /**
  * One sandbox (C47, design review #7): a header summary (state, step
  * progress, lifetime with Renew) with one primary action (Open terminal, or
- * Start when stopped), the rest in "More actions"; then an "On this page"
- * index over Overview, Terminal, Ports & previews, Files, Configuration and
+ * Start when stopped), the rest in "More actions"; then tabs for Overview,
+ * Terminal, Ports & previews, Files, Configuration and
  * Activity. Every action is a request: the page shows the server's answer and
  * then whatever the next read reports, never an assumed READY, STOPPED or
  * DELETED. Another owner's sandbox is a plain "not found" (the server's
@@ -134,7 +133,17 @@ const sandboxDetailRefetchInterval = createIdleBackoff<SandboxView>({
       : "",
 });
 
-export function SandboxDetailPage({ lang, sandboxId }: { lang: string; sandboxId: string }) {
+type SandboxTabs = {
+  tab?: SandboxSection;
+  onTabChange: (tab: SandboxSection) => void;
+};
+
+export function SandboxDetailPage({
+  lang,
+  sandboxId,
+  tab,
+  onTabChange,
+}: SandboxTabs & { lang: string; sandboxId: string }) {
   const { t, i18n } = useTranslation(["sandboxes", "dashboard", "common", "hosts"]);
   const query = useQuery({
     ...orpc.sandboxes.getSandbox.queryOptions({ input: { id: sandboxId } }),
@@ -217,6 +226,8 @@ export function SandboxDetailPage({ lang, sandboxId }: { lang: string; sandboxId
         locale={i18n.language}
         now={now}
         observationNow={observationNow}
+        tab={tab}
+        onTabChange={onTabChange}
       />
     </section>
   );
@@ -228,7 +239,9 @@ function SandboxDetail({
   locale,
   now,
   observationNow,
-}: {
+  tab = "overview",
+  onTabChange,
+}: SandboxTabs & {
   sandbox: SandboxView;
   lang: string;
   locale: string;
@@ -240,6 +253,9 @@ function SandboxDetail({
   const lifecycle = useSandboxLifecycle(sandbox, lang);
   const { setOpen, problem, pending } = lifecycle;
   const terminalRef = useRef<TerminalPanelHandle>(null);
+  const terminalPanelRef = useRef<HTMLDivElement>(null);
+  const [terminalRequest, setTerminalRequest] = useState<string | null>(null);
+  const [filesOpenedFor, setFilesOpenedFor] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const imagePolicy = useQuery({
@@ -274,6 +290,23 @@ function SandboxDetail({
       !deleted || section === "overview" || section === "configuration" || section === "activity",
   );
 
+  const activeTab = sections.includes(tab) ? tab : "overview";
+  // Start reading files on first use and keep transfers alive between tab switches.
+  if (activeTab === "files" && filesOpenedFor !== sandbox.id) setFilesOpenedFor(sandbox.id);
+
+  // effect:audited — attach after the selected tab commits and its terminal can be measured.
+  useEffect(() => {
+    if (terminalRequest !== sandbox.id || activeTab !== "terminal" || sandbox.state !== "READY")
+      return;
+    const frame = requestAnimationFrame(() => {
+      setTerminalRequest(null);
+      terminalPanelRef.current?.scrollIntoView({ block: "start" });
+      terminalPanelRef.current?.focus({ preventScroll: true });
+      terminalRef.current?.attach();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeTab, sandbox.id, sandbox.state, terminalRequest]);
+
   const primary = deleted ? null : startOffered ? (
     <Button
       type="button"
@@ -285,25 +318,18 @@ function SandboxDetail({
       {t(offloaded ? "sandboxes:start.restoreAction" : "sandboxes:start.action")}
     </Button>
   ) : sandbox.state === "READY" ? (
-    <a
-      href={`#${sectionId("terminal")}`}
+    <Button
+      type="button"
+      size="touch"
       data-primary-action="terminal"
-      onClick={(event) => {
-        if (
-          event.button === 0 &&
-          !event.metaKey &&
-          !event.ctrlKey &&
-          !event.shiftKey &&
-          !event.altKey
-        ) {
-          terminalRef.current?.attach();
-        }
+      onClick={() => {
+        setTerminalRequest(sandbox.id);
+        if (activeTab !== "terminal") onTabChange("terminal");
       }}
-      className={buttonVariants({ size: "touch" })}
     >
       <SquareTerminal aria-hidden="true" className="size-4" />
       {t("sandboxes:openTerminal")}
-    </a>
+    </Button>
   ) : (sandbox.state === "ERROR" || sandbox.state === "HOST_LOST" || waiting) &&
     actions.has("destroy") &&
     display !== "DESTROYING" ? (
@@ -403,7 +429,17 @@ function SandboxDetail({
   ];
 
   return (
-    <>
+    <Tabs
+      className="gap-6"
+      value={activeTab}
+      onValueChange={(value) => {
+        const next = sections.find((section) => section === value);
+        if (next) {
+          setTerminalRequest(null);
+          onTabChange(next);
+        }
+      }}
+    >
       <PageHeader
         className="sm:flex-col lg:flex-row"
         title={sandboxTitle(sandbox)}
@@ -444,16 +480,27 @@ function SandboxDetail({
         onDestroy={lifecycle.openDestroy}
         onRetryCleanup={() => lifecycle.mutations.retryCleanup.mutate({ id: sandbox.id })}
       />
-      <SandboxPageIndex sections={sections} />
+      <TabsList aria-label={t("sandboxes:title")}>
+        {sections.map((section) => (
+          <TabsTrigger key={section} value={section}>
+            {t(`sandboxes:sections.${section}`)}
+          </TabsTrigger>
+        ))}
+      </TabsList>
 
-      <SandboxSectionBlock section="overview">
+      <TabsContent value="overview" className="space-y-4">
         <StateCard sandbox={sandbox} lang={lang} locale={locale} now={now} lifecycle={lifecycle} />
         <UsageCard sandbox={sandbox} locale={locale} now={now} />
         <LifetimeCard sandbox={sandbox} locale={locale} now={now} observationNow={observationNow} />
-      </SandboxSectionBlock>
+      </TabsContent>
 
       {deleted ? null : (
-        <SandboxSectionBlock section="terminal" titled={false}>
+        <TabsContent
+          ref={terminalPanelRef}
+          value="terminal"
+          keepMounted
+          className="scroll-mt-2 space-y-4"
+        >
           {/* Keyed: this component survives navigation to another cached
               sandbox, and A's terminal must never stay attached on B's page. */}
           <SandboxTerminal
@@ -468,17 +515,22 @@ function SandboxDetail({
             }
           />
           <SandboxConnectHint target={sandbox.name} />
-        </SandboxSectionBlock>
+        </TabsContent>
       )}
 
       {deleted ? null : (
-        <SandboxSectionBlock section="previews" titled={false}>
+        <TabsContent value="previews">
           <SandboxPorts sandbox={sandbox} />
-        </SandboxSectionBlock>
+        </TabsContent>
       )}
 
       {deleted ? null : (
-        <SandboxSectionBlock section="files" titled={false}>
+        <TabsContent
+          key={sandbox.id}
+          value="files"
+          keepMounted={filesOpenedFor === sandbox.id}
+          className="space-y-4"
+        >
           {actions.has("files") ? (
             <>
               <SandboxFiles sandboxId={sandbox.id} lang={lang} />
@@ -491,10 +543,10 @@ function SandboxDetail({
           ) : (
             <p className="text-sm text-muted-foreground">{t("sandboxes:files.unavailable")}</p>
           )}
-        </SandboxSectionBlock>
+        </TabsContent>
       )}
 
-      <SandboxSectionBlock section="configuration">
+      <TabsContent value="configuration" className="space-y-4">
         <DiskCard
           sandboxId={sandbox.id}
           disk={sandbox.disk}
@@ -543,9 +595,9 @@ function SandboxDetail({
             </div>
           </section>
         ) : null}
-      </SandboxSectionBlock>
+      </TabsContent>
 
-      <SandboxSectionBlock section="activity">
+      <TabsContent value="activity" className="space-y-4">
         <Card title={t("sandboxes:receipt.title")} id="sandbox-receipt">
           <ReceiptLine receipt={sandbox.lastLifecycleOperation} locale={locale} now={now} />
           <p className="text-sm text-muted-foreground">{t("sandboxes:detail.activityHint")}</p>
@@ -565,7 +617,7 @@ function SandboxDetail({
         </Card>
         {/* Kept after the sandbox is destroyed: the audit outlives it. */}
         <SandboxConnections key={`connections-${sandbox.id}`} lang={lang} sandboxId={sandbox.id} />
-      </SandboxSectionBlock>
+      </TabsContent>
 
       <SandboxLifecycleDialogs
         sandbox={sandbox}
@@ -573,7 +625,7 @@ function SandboxDetail({
         lifecycle={lifecycle}
         waiting={waiting}
       />
-    </>
+    </Tabs>
   );
 }
 
