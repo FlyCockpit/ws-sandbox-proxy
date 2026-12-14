@@ -89,6 +89,11 @@ const INVENTORY: &[(&str, &str, Class)] = &[
         Agnostic,
     ),
     (
+        "connect.rs",
+        r#"let cold_resize = dispatch.kind == "sandbox.reconnect""#,
+        Agnostic,
+    ),
+    (
         "journal/leases.rs",
         r#"if matches!(d.kind.as_str(), "sandbox.create" | "sandbox.reconnect")"#,
         Agnostic,
@@ -144,6 +149,21 @@ const INVENTORY: &[(&str, &str, Class)] = &[
         Agnostic,
     ),
     (
+        "journal/leases.rs",
+        r#""sandbox.create" | "sandbox.reconnect""#,
+        Agnostic,
+    ),
+    (
+        "journal/leases.rs",
+        r#"cold_pending: d.kind == "sandbox.create" || d.restore.is_some() || cold_resize,"#,
+        Routed,
+    ),
+    (
+        "journal/leases.rs",
+        r#"cold_resize = d.kind == "sandbox.reconnect""#,
+        Agnostic,
+    ),
+    (
         "journal.rs",
         r#""sandbox.create" | "sandbox.reconnect""#,
         Agnostic,
@@ -193,6 +213,22 @@ const INVENTORY: &[(&str, &str, Class)] = &[
         r#"if matches!(r.kind.as_str(), "sandbox.create" | "sandbox.reconnect")"#,
         Agnostic,
     ),
+    // Failed cold-launch cleanup routes creates and restores via allocation_kind().
+    (
+        "journal/storage.rs",
+        r#"&& (receipt.allocation_kind() == Some(sandbox_runtime::AllocationKind::Create)"#,
+        Routed,
+    ),
+    (
+        "journal/storage.rs",
+        r#"let cold_resize = receipt.kind == "sandbox.reconnect""#,
+        Agnostic,
+    ),
+    (
+        "journal/storage.rs",
+        r#"r.kind == "sandbox.reconnect""#,
+        Agnostic,
+    ),
     (
         "live_admission.rs",
         r#""sandbox.create" | "sandbox.reconnect""#,
@@ -202,6 +238,11 @@ const INVENTORY: &[(&str, &str, Class)] = &[
         "live_admission.rs",
         r#"} else if d.kind != "sandbox.create" && d.restore.is_none() {"#,
         Routed,
+    ),
+    (
+        "live_admission.rs",
+        r#"let cold_resize = d.kind == "sandbox.reconnect""#,
+        Agnostic,
     ),
     (
         "reconcile.rs",

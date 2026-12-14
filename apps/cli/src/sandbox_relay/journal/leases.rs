@@ -462,7 +462,7 @@ impl HostJournal {
             guest_root,
             restore_base,
             evicted: false,
-            cold_pending: d.kind == "sandbox.create" || cold_resize,
+            cold_pending: d.kind == "sandbox.create" || d.restore.is_some() || cold_resize,
         };
         receipt.lease = Some(record.clone());
         let mut record = record;

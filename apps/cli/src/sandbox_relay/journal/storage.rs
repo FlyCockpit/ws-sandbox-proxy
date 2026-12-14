@@ -73,7 +73,7 @@ pub(super) fn failed_cold_launch(
         receipt.kind.as_str(),
         "sandbox.create" | "sandbox.reconnect"
     ) && receipt.state == OperationState::Failed
-        && (receipt.kind == "sandbox.create"
+        && (receipt.allocation_kind() == Some(sandbox_runtime::AllocationKind::Create)
             || leases.get(&receipt.sandbox_id).is_none_or(|l| {
                 if l.generation < receipt.generation {
                     l.stopped_generation.is_some_and(|g| g >= l.generation)
