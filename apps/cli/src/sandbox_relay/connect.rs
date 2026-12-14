@@ -11630,6 +11630,18 @@ exit 1
                     let seed = sandbox_runtime::CreateSandboxRequest::for_test("sbx", "create");
                     // Same pinned request size as the lost first attempt;
                     // allocation drift is in the daemon, not the retry.
+                    // Stopped `sandbox.reconnect` permits a valid differing CPU/RAM
+                    // size as a cold resize (covered in `warm_reconnect_refuses_changed_size_while_cold_reconnect_resizes_stopped_vm`
+                    // and `cold_resize_pinned_allows_stopped_root_grow_shrink_and_refuses_live`),
+                    // so exercise a noncanonical `limits.memory` (`4096M`) to cover
+                    // `VmSizeMismatch` refusal on stopped reconnect as well.
+                    let memory_limit = if identity_drift {
+                        "2048MiB"
+                    } else if kind == "sandbox.reconnect" && stopped {
+                        "4096M"
+                    } else {
+                        "4096MiB"
+                    };
                     std::fs::write(dir.path().join("instance.json"), json!({
                         "status": if stopped { "Stopped" } else { "Running" },
                         "status_code": if stopped { 102 } else { 103 },
@@ -11641,7 +11653,7 @@ exit 1
                             "user.flycockpit.create_idempotency_key":"create",
                             "user.flycockpit.template_digest":seed.template_digest,
                             "volatile.base_image":seed.template_digest.strip_prefix("sha256:").unwrap(),
-                            "limits.cpu":"2", "limits.memory": if identity_drift { "2048MiB" } else { "4096MiB" }
+                            "limits.cpu":"2", "limits.memory": memory_limit
                         }
                     }).to_string()).unwrap();
                     let mut runtime = IncusKvmRuntime::new(IncusConfig {
