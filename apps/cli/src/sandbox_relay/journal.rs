@@ -1591,6 +1591,7 @@ impl HostJournal {
         guard.receipts.insert(operation_id.into(), existing);
         leases::retire_cleanup(&self.io, &self.leases_dir, &mut guard, &stored)?;
         prune_completed(&self.io, &self.receipts_dir, &mut guard.receipts)?;
+        let release_failed_cold = { storage::failed_cold_launch(&guard.leases, &stored) };
         drop(guard);
         if confirmed_release(&stored.kind, stored.state, stored.result.as_ref()) {
             self.release_retained(
@@ -1598,6 +1599,8 @@ impl HostJournal {
                 stored.generation,
                 stored.kind == "sandbox.kill",
             )?;
+        } else if release_failed_cold {
+            self.release_retained(&stored.sandbox_id, stored.generation, false)?;
         }
         self.maybe_crash(CrashPoint::AfterResult)?;
         Ok(Some(stored))

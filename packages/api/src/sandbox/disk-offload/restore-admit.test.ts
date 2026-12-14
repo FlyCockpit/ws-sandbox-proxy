@@ -63,6 +63,7 @@ import { sandboxStateConflict } from "../errors";
 import { sandboxOutboxTransaction } from "../outbox";
 import { hostDatabaseNow } from "../relay-fence";
 import { lockPlacementPrincipals } from "../sharing-authority";
+import { restoreHostEligibility } from "./eligibility";
 import { acceptRestore, runRestoreWaitPass } from "./restore-admit";
 import {
   PERMANENT_RESTORE_LOGIN_CODES,
@@ -396,4 +397,88 @@ it("restore acceptance validates only its CURRENT request timeout", async () => 
   });
   expect(db.sandboxRestoreWait.create).not.toHaveBeenCalled();
   expect(db.sandboxOperation.create).not.toHaveBeenCalled();
+});
+
+it("restoreRequestOf preserves resize overrides and cachedDiskExpectation evicts on capacity miss with useAnyHost", async () => {
+  const { cachedDiskExpectation, restoreRequestOf } = await import("./restore-admit");
+  expect(
+    restoreRequestOf({
+      timeoutMs: 60_000,
+      cpuCount: 4,
+      memoryMiB: 4096,
+    }),
+  ).toMatchObject({ cpuCount: 4, memoryMiB: 4096 });
+
+  db.sandbox.findFirst.mockResolvedValue({
+    id: "sbx-1",
+    userId: "owner",
+    templateId: "tpl-1",
+    purpose: "WORKLOAD",
+    diskGiB: 20,
+    guestSudo: true,
+    nestedVirt: false,
+    egressPolicy: { mode: "allowlist", domains: [], cidrs: [] },
+    offloadPin: "ANY",
+    credentialFilesEver: false,
+    sandboxHostId: "host-1",
+    diskOffloadId: "off-1",
+    cachedOffloadSeq: 1,
+  } as never);
+  vi.mocked(db.$queryRaw).mockResolvedValueOnce([
+    { state: "STORED", seq: 1, fingerprint: "fp-1" },
+  ] as never);
+  vi.mocked(hostDatabaseNow).mockResolvedValue(now);
+  db.sandboxHost.findFirst.mockResolvedValue({
+    liveCount: 0,
+    rootCount: 1,
+    memoryReservedMiB: 0,
+    vcpuReserved: 0,
+    daemonMemoryBudgetMiB: 2048,
+    daemonVcpuBudget: 4,
+    daemonMaxCpuCount: 4,
+    admissionEpoch: 1,
+    connectionEpoch: 1,
+    daemonFeatures: { resize: true },
+  } as never);
+
+  // Without useAnyHost, cachedDiskExpectation stays on the host (never calls restoreHostEligibility or triggers host_capacity eviction).
+  vi.mocked(restoreHostEligibility).mockResolvedValueOnce({ ok: false, reason: "no_room" });
+  await expect(
+    cachedDiskExpectation(db, "owner", "sbx-1", false, {
+      size: { cpuCount: 4, memoryMiB: 4096, diskGiB: 20 },
+      liveResourcesHeld: false,
+      hostOwnerId: "owner",
+      useAnyHost: false,
+    }),
+  ).resolves.toEqual({ seq: 1, fingerprint: "fp-1" });
+  expect(restoreHostEligibility).not.toHaveBeenCalled();
+  vi.mocked(restoreHostEligibility).mockReset().mockResolvedValue({ ok: true });
+
+  // With useAnyHost, insufficient capacity triggers CachedCopyIneligible so eviction/restore runs.
+  db.sandbox.findFirst.mockResolvedValue({
+    id: "sbx-1",
+    userId: "owner",
+    templateId: "tpl-1",
+    purpose: "WORKLOAD",
+    diskGiB: 20,
+    guestSudo: true,
+    nestedVirt: false,
+    egressPolicy: { mode: "allowlist", domains: [], cidrs: [] },
+    offloadPin: "ANY",
+    credentialFilesEver: false,
+    sandboxHostId: "host-1",
+    diskOffloadId: "off-1",
+    cachedOffloadSeq: 1,
+  } as never);
+  vi.mocked(db.$queryRaw).mockResolvedValueOnce([
+    { state: "STORED", seq: 1, fingerprint: "fp-1" },
+  ] as never);
+  await expect(
+    cachedDiskExpectation(db, "owner", "sbx-1", false, {
+      size: { cpuCount: 4, memoryMiB: 4096, diskGiB: 20 },
+      liveResourcesHeld: false,
+      hostOwnerId: "owner",
+      useAnyHost: true,
+    }),
+  ).rejects.toMatchObject({ reason: "no_room" });
 });

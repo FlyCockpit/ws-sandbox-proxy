@@ -2,6 +2,7 @@ import {
   createSandboxInput,
   killSandboxInput,
   reconnectSandboxInput,
+  resizeSandboxInput,
   setSandboxTimeoutInput,
   stopSandboxInput,
 } from "@wssp/api/sandbox/contracts";
@@ -59,6 +60,11 @@ export const sandboxMutationHandlers = {
       owner,
       requestInput(reconnectSandboxInput, { ...body, id: params.id, idempotencyKey }),
     ),
+  resizeSandbox: (owner, { params, body, idempotencyKey }) =>
+    reconnectSandbox(owner, {
+      ...requestInput(resizeSandboxInput, { ...body, id: params.id, idempotencyKey }),
+      mode: "cold",
+    }),
   renewSandboxLease: async (owner, { params, body, idempotencyKey }) => {
     await setSandboxTimeout(
       owner,
@@ -89,6 +95,7 @@ export const sandboxMutationHandlers = {
   | "destroySandbox"
   | "stopSandbox"
   | "reconnectSandbox"
+  | "resizeSandbox"
   | "renewSandboxLease"
   | "probeSandbox"
   | "captureSandbox"

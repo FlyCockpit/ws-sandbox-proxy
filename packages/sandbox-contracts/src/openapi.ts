@@ -422,7 +422,7 @@ function operation(id: string, route: SdkRoute): JsonObject {
     ...(route.body
       ? {
           requestBody: {
-            required: false,
+            required: route.bodyRequired === true,
             content: {
               "application/json": {
                 schema: z.toJSONSchema(route.body, {

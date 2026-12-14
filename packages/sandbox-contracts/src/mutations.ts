@@ -23,7 +23,9 @@ import { tunnelDeclaredPortsSchema } from "./tunnels";
 import {
   captureResourceDefaults,
   revisionSizeOverridesSchema,
+  vmCpuCountSchema,
   vmDiskGiBSchema,
+  vmMemoryMiBSchema,
   vmSizeOverridesSchema,
 } from "./vm-size";
 
@@ -242,12 +244,56 @@ export const reconnectBodySchema = z
      * room, else fail `restore_no_allowed_host`. Omitted: fail at once.
      */
     waitForCapacityMs: capacityWaitRequestSchema.optional(),
+    /**
+     * New vCPU count for a cold start or restore (1–32). Refuses warm/running
+     * sandboxes and non-workload sandboxes.
+     */
+    cpuCount: vmCpuCountSchema.optional(),
+    /**
+     * New memory allocation in MiB for a cold start or restore (512–65536, in
+     * 256 MiB steps). Refuses warm/running sandboxes and non-workload sandboxes.
+     */
+    memoryMiB: vmMemoryMiBSchema.optional(),
+    /**
+     * Opt in to evicting an ineligible STOPPED cached host and restoring onto
+     * another eligible host when resizing (`cpuCount`/`memoryMiB`).
+     */
+    useAnyHost: z.boolean().optional(),
   })
   .strict()
   .refine(
     (input) => input.poolId === undefined || input.sandboxHostId === undefined,
     "Choose at most one restore target.",
-  );
+  )
+  .meta({ not: { required: ["sandboxHostId", "poolId"] } });
+export const resizeBodySchema = z
+  .object({
+    cpuCount: vmCpuCountSchema.optional(),
+    memoryMiB: vmMemoryMiBSchema.optional(),
+    timeoutMs: sandboxTimeoutSchema.optional().meta({
+      description: `${RECONNECT_TIMEOUT_DESCRIPTION} ${sandboxTimeoutSchema.description}`,
+    }),
+    credentials: sandboxCredentialRequestsSchema.optional(),
+    sandboxHostId: resourceIdSchema.optional(),
+    poolId: resourceIdSchema.optional(),
+    waitForCapacityMs: capacityWaitRequestSchema.optional(),
+    useAnyHost: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    (input) => input.cpuCount !== undefined || input.memoryMiB !== undefined,
+    "Specify cpuCount or memoryMiB.",
+  )
+  .refine(
+    (input) => input.poolId === undefined || input.sandboxHostId === undefined,
+    "Choose at most one restore target.",
+  )
+  .meta({
+    allOf: [
+      { anyOf: [{ required: ["cpuCount"] }, { required: ["memoryMiB"] }] },
+      { not: { required: ["sandboxHostId", "poolId"] } },
+    ],
+  });
 /**
  * Stop and destroy: `credentialCapture: "skip"` tears down without copying the
  * guest's login files back (the vault keeps its previous value).

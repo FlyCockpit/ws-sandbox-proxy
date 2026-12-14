@@ -124,6 +124,11 @@ pub struct LeaseRecord {
     /// Omitted while false so existing records keep their checksum.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub evicted: bool,
+    /// Set when a create or cold reconnect claims a new/stopped generation and
+    /// cleared when that launch succeeds. Lets definite `Failed` cold attempts
+    /// release their storage live mark without weakening warm-reconnect holds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cold_pending: bool,
 }
 
 /// Guest identity bound into a lease record (see [`LeaseRecord::guest`]).

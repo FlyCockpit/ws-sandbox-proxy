@@ -90,6 +90,7 @@ const actions = {
   destroySandbox: "sandboxes.kill",
   stopSandbox: "sandboxes.stop",
   reconnectSandbox: "sandboxes.reconnect",
+  resizeSandbox: "sandboxes.reconnect",
   renewSandboxLease: "sandboxes.setTimeout",
   captureSandbox: "sandboxes.capture",
   probeSandbox: "sandboxes.probe",
@@ -334,6 +335,7 @@ const bodies: Record<string, unknown> = {
   },
   signalProcess: { generation: 1, processId: "process", attempt: 1, signal: "SIGTERM" },
   killProcess: { generation: 1, processId: "process", attempt: 1 },
+  resizeSandbox: { cpuCount: 2 },
 };
 for (const id of SDK_ROUTE_IDS) {
   const route = SDK_ROUTES[id];

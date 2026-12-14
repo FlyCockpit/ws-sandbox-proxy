@@ -2483,14 +2483,23 @@ impl IncusKvmRuntime {
                     request.egress_policy.as_ref(),
                     request.egress_policy_hash.as_deref(),
                 )?;
-                pre::binding(
+                let pre_bound = pre::binding(
                     &before,
                     &client,
                     &request.instance_name,
                     &request.sandbox_id,
                     &request.template_fingerprint,
                 )?;
-                pre::launch_config(&before, &client, &request.instance_name, request.vm_size)?;
+                if pre_bound.is_stopped() {
+                    client
+                        .verify_launch_config_for_cold_resize(
+                            &request.instance_name,
+                            request.vm_size,
+                        )
+                        .map_err(not_issued)?;
+                } else {
+                    pre::launch_config(&before, &client, &request.instance_name, request.vm_size)?;
+                }
                 // Reconnect allocates nothing: the recorded network must
                 // verify as-is (C37 R1 refusal semantics), so no subnet
                 // allocation lock is taken here.
@@ -2524,7 +2533,12 @@ impl IncusKvmRuntime {
                         &request.template_fingerprint,
                         None,
                     )?;
-                    client.verify_launch_config(bound.name(), request.vm_size)?;
+                    if bound.is_stopped() {
+                        client
+                            .verify_launch_config_for_cold_resize(bound.name(), request.vm_size)?;
+                    } else {
+                        client.verify_launch_config(bound.name(), request.vm_size)?;
+                    }
                     // C37 R2 (one bound-enforcement boundary): reconnect
                     // verifies through the shared boundary, so the failure
                     // code is the bound VM's power state:
@@ -2609,6 +2623,21 @@ impl IncusKvmRuntime {
                         RuntimeError::new(SandboxErrorCode::ProtocolError, "invalid lease")
                     })?;
                     client.config_set(&bound, "user.flycockpit.lease", &lease)?;
+                    if bound.is_stopped()
+                        && client.configured_vm_size(bound.name())? != request.vm_size
+                    {
+                        client.config_set(
+                            &bound,
+                            "limits.cpu",
+                            &request.vm_size.cpu_count.to_string(),
+                        )?;
+                        client.config_set(
+                            &bound,
+                            "limits.memory",
+                            &format!("{}MiB", request.vm_size.memory_mi_b),
+                        )?;
+                        client.verify_launch_config(bound.name(), request.vm_size)?;
+                    }
                     request.lease.validate_now().map_err(|message| {
                         RuntimeError::new(SandboxErrorCode::StateConflict, message)
                     })?;

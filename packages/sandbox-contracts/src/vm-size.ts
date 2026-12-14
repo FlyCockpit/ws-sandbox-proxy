@@ -408,6 +408,8 @@ export const daemonCapabilitiesV11Schema = z
     /** The daemon accepts a launch dispatch's `tunnelPorts` (its runtime
      * compiles them into the recorded plan), with or without a client. */
     tunnelPorts: z.literal(true).optional(),
+    /** The daemon supports cold resize (`cpuCount`/`memoryMiB` on a stopped reconnect). */
+    resize: z.literal(true).optional(),
     /** Interactive channels (`channel.*`); omitted by daemons that open none. */
     channels: channelsCapabilitySchema.optional(),
   })

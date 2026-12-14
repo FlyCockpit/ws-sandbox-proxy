@@ -374,6 +374,8 @@ fn daemon_capabilities(
         } else {
             sandbox_protocol::BOOT_IDENTITY_VERSION
         },
+        // Cold resize (`cpuCount`/`memoryMiB` on a stopped reconnect).
+        resize: !matches!(runtime_kind, sandbox_protocol::RuntimeKind::Unsupported),
         runtime_kind,
         // Set in the hello literal from the credential service (C8a).
         credentials: None,
@@ -4884,21 +4886,25 @@ fn handle_dispatch(
                 return Ok(());
             }
         };
-    // A conflicting immutable allocation is a normal pre-effect refusal.
-    // Keep the original root journal intact and classify the outcome using
-    // the same first-attempt/runtime evidence fence as other refusals.
+    // A conflicting immutable allocation is a normal pre-effect refusal
+    // (except cold resize on a stopped retained root, where CPU/RAM may change).
     if matches!(
         dispatch.kind.as_str(),
         "sandbox.create" | "sandbox.reconnect"
     ) && let (Some(old), Some(requested)) = (
         journal.retained_roots().get(&dispatch.sandbox_id),
         dispatch.allocation.as_ref(),
-    ) && (old.root() != super::journal::storage::allocation_root(requested)
-        || old.allocation.root_charge_gi_b != requested.root_charge_gi_b
-        || old.allocation.cpu_count != requested.cpu_count
-        || old.allocation.memory_mi_b != requested.memory_mi_b
-        || (old.live && old.allocation != *requested))
-    {
+    ) && {
+        let cold_resize = dispatch.kind == "sandbox.reconnect"
+            && !old.live
+            && dispatch.generation > old.generation;
+        old.root() != super::journal::storage::allocation_root(requested)
+            || old.allocation.root_charge_gi_b != requested.root_charge_gi_b
+            || (!cold_resize
+                && (old.allocation.cpu_count != requested.cpu_count
+                    || old.allocation.memory_mi_b != requested.memory_mi_b))
+            || (old.live && old.allocation != *requested)
+    } {
         if let Some(finished) = relay.refuse_unadmitted(
             dispatch,
             journal.first_unadmitted_allocation(&receipt),

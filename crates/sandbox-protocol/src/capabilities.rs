@@ -188,6 +188,14 @@ pub struct DaemonCapabilities {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub tunnel_ports: bool,
+    /// The daemon accepts cold resize (`cpuCount`/`memoryMiB` differing from
+    /// the prior stopped size on a cold `sandbox.reconnect`).
+    #[serde(
+        default,
+        deserialize_with = "true_offer",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub resize: bool,
     /// Optional interactive channels (`channel.*`): the kinds this node opens.
     #[serde(
         default,
@@ -326,6 +334,7 @@ impl Default for DaemonCapabilities {
             disk_offload: false,
             tunnel: None,
             tunnel_ports: false,
+            resize: false,
             channels: None,
         }
     }

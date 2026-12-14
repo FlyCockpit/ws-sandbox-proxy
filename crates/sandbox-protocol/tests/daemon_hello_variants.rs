@@ -103,6 +103,7 @@ fn capabilities(runtime_kind: RuntimeKind, reason: Option<NestedVirtReason>) -> 
             live_ports: true,
         }),
         tunnel_ports: true,
+        resize: true,
         channels: Some(ChannelsCapability {
             kinds: vec![
                 ChannelKind::Pty,

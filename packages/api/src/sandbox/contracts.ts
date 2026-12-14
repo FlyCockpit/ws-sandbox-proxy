@@ -29,6 +29,8 @@ import {
   sandboxTimeoutSchema,
   stdinBase64Schema,
   templateSelectorSchema,
+  vmCpuCountSchema,
+  vmMemoryMiBSchema,
   vmSizeOverridesSchema,
 } from "@wssp/sandbox-contracts";
 
@@ -398,6 +400,17 @@ export const reconnectSandboxInput = sandboxIdInput
     poolId: entityId.optional(),
     waitForCapacityMs: capacityWaitRequestSchema.optional(),
     /**
+     * Cold resize (`cpuCount`/`memoryMiB`): refuse running/warm/non-workload
+     * sandboxes; grow/shrink within VM size limits.
+     */
+    cpuCount: vmCpuCountSchema.optional(),
+    memoryMiB: vmMemoryMiBSchema.optional(),
+    /**
+     * Opt in to evicting an ineligible STOPPED cached host and restoring onto
+     * another eligible host when resizing (`cpuCount`/`memoryMiB`).
+     */
+    useAnyHost: z.boolean().optional(),
+    /**
      * Dashboard only (§5a): restore outside the creating SDK key's
      * allowlists; that key then loses use of the sandbox. The /v1 body
      * schema has no such field, and the service refuses it for any SDK
@@ -410,6 +423,37 @@ export const reconnectSandboxInput = sandboxIdInput
     (input) => input.poolId === undefined || input.sandboxHostId === undefined,
     "Choose at most one restore target.",
   );
+
+export const resizeSandboxInput = sandboxIdInput
+  .extend({
+    idempotencyKey,
+    cpuCount: vmCpuCountSchema.optional(),
+    memoryMiB: vmMemoryMiBSchema.optional(),
+    timeoutMs: sandboxTimeoutSchema.optional(),
+    credentials: z
+      .array(credentialRequest)
+      .max(8)
+      .refine(
+        (rows) => new Set(rows.map((row) => row.credentialId)).size === rows.length,
+        "Each login may be named once.",
+      )
+      .optional(),
+    sandboxHostId: entityId.optional(),
+    poolId: entityId.optional(),
+    waitForCapacityMs: capacityWaitRequestSchema.optional(),
+    useAnyHost: z.boolean().optional(),
+    overrideCreatorAllowlist: z.boolean().optional(),
+  })
+  .strict()
+  .refine(
+    (input) => input.cpuCount !== undefined || input.memoryMiB !== undefined,
+    "Specify cpuCount or memoryMiB.",
+  )
+  .refine(
+    (input) => input.poolId === undefined || input.sandboxHostId === undefined,
+    "Choose at most one restore target.",
+  );
+export type ResizeSandboxInput = z.infer<typeof resizeSandboxInput>;
 
 /** CLI logins (§10.1): live attach on READY, record-only attach on STOPPED. */
 export const attachSandboxCredentialInput = sandboxIdInput

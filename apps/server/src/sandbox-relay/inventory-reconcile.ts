@@ -2307,6 +2307,9 @@ export async function recordHostAdmission(
             ? { nestedVirtReason: hello.helloNestedVirtReason }
             : {}),
           ...(helloCredentials ? { credentials: helloCredentials } : {}),
+          ...(hello.helloResize === true && message.runtimeKind !== "unsupported"
+            ? { resize: true }
+            : {}),
         },
         ...(helloImage && message.image
           ? {

@@ -423,7 +423,8 @@ export async function poll<T>(
           error.status !== null &&
           error.status >= 400 &&
           error.status < 500 &&
-          error.status !== 429
+          error.status !== 429 &&
+          error.code !== "sandbox.disk_evicting"
         ) &&
         (retryOn ? retryOn(error) : RETRYABLE_KINDS.has(error.kind))
       ) {

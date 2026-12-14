@@ -193,9 +193,18 @@ impl HostJournal {
         // is an observation of the healthy current lease, not a failure:
         // rejecting it would map a running sandbox to ERROR.
         let mut observation: Option<LeaseRecord> = None;
+        let mut cold_resize = false;
         if let Some(current) = state.leases.get(&d.sandbox_id) {
+            cold_resize = d.kind == "sandbox.reconnect"
+                && d.generation > current.generation
+                && (current
+                    .stopped_generation
+                    .is_some_and(|g| g >= current.generation)
+                    || (current.expired && current.expiry_complete)
+                    || current.cold_pending);
             if matches!(d.kind.as_str(), "sandbox.create" | "sandbox.reconnect")
                 && current.vm_size != receipt.vm_size
+                && !cold_resize
             {
                 bail!("lease VM size differs");
             }
@@ -406,10 +415,14 @@ impl HostJournal {
         {
             bail!("private config binding differs");
         }
-        let vm_size = state
-            .leases
-            .get(&d.sandbox_id)
-            .map_or(receipt.vm_size, |current| current.vm_size);
+        let vm_size = if cold_resize {
+            receipt.vm_size
+        } else {
+            state
+                .leases
+                .get(&d.sandbox_id)
+                .map_or(receipt.vm_size, |current| current.vm_size)
+        };
         let record = LeaseRecord {
             version: JOURNAL_VERSION,
             sandbox_owner_id: receipt.sandbox_owner_id.clone(),
@@ -449,6 +462,7 @@ impl HostJournal {
             guest_root,
             restore_base,
             evicted: false,
+            cold_pending: d.kind == "sandbox.create" || cold_resize,
         };
         receipt.lease = Some(record.clone());
         let mut record = record;
@@ -1056,8 +1070,22 @@ pub(super) fn retire_cleanup(
             .copied()
             .unwrap_or(0)
             != 0
-        || !super::confirmed_release(&receipt.kind, receipt.state, receipt.result.as_ref())
     {
+        return Ok(());
+    }
+    if matches!(
+        receipt.kind.as_str(),
+        "sandbox.create" | "sandbox.reconnect"
+    ) && receipt.state == OperationState::Succeeded
+        && row.cold_pending
+    {
+        let mut next = row.clone();
+        next.cold_pending = false;
+        persist(io, dir, &next)?;
+        *row = next;
+        return Ok(());
+    }
+    if !super::confirmed_release(&receipt.kind, receipt.state, receipt.result.as_ref()) {
         return Ok(());
     }
     // B1: the host's own confirmed stop is the authority of a later STOPPED

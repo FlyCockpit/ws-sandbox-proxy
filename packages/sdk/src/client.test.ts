@@ -2091,3 +2091,249 @@ it("a capture forwards newTemplate and preserves the slug conflict", async () =>
     newTemplate: { slug: "my-capture", label: "My capture" },
   });
 });
+
+describe("sandboxes.resize and connect resize options", () => {
+  it("forwards cpuCount and memoryMiB on sandboxes.connect", async () => {
+    const { client, calls } = harness(
+      json(202, receipt()),
+      json(200, operation("SUCCEEDED", { kind: "RECONNECT_SANDBOX" })),
+      json(200, sandbox("READY", { cpuCount: 4, memoryMiB: 4096 })),
+    );
+    const handle = await ok(
+      client.sandboxes.connect("sbx_1", { mode: "cold", cpuCount: 4, memoryMiB: 4096 }),
+    );
+    expect(handle.cpuCount).toBe(4);
+    expect(handle.memoryMiB).toBe(4096);
+    expect(JSON.parse(String(callAt(calls, 0).init.body))).toEqual({
+      mode: "cold",
+      cpuCount: 4,
+      memoryMiB: 4096,
+    });
+  });
+
+  it("sandbox.resize stops a READY sandbox and cold-resizes it via /resize", async () => {
+    const { client, calls } = harness(
+      json(200, sandbox("READY")),
+      json(202, receipt("op_stop")),
+      json(200, operation("SUCCEEDED", { id: "op_stop", kind: "STOP_SANDBOX" })),
+      json(200, sandbox("STOPPED")),
+      json(202, receipt("op_resize")),
+      json(
+        200,
+        operation("SUCCEEDED", { id: "op_resize", kind: "RECONNECT_SANDBOX", generation: 2 }),
+      ),
+      json(200, sandbox("READY", { generation: 2, cpuCount: 4, memoryMiB: 4096 })),
+    );
+    const resized = await ok(client.sandboxes.resize("sbx_1", { cpuCount: 4, memoryMiB: 4096 }));
+    expect(resized.cpuCount).toBe(4);
+    expect(resized.memoryMiB).toBe(4096);
+    expect(callAt(calls, 1).url).toBe(`${BASE}/v1/sandboxes/sbx_1/stop`);
+    expect(callAt(calls, 4).url).toBe(`${BASE}/v1/sandboxes/sbx_1/resize`);
+    expect(JSON.parse(String(callAt(calls, 4).init.body))).toEqual({
+      cpuCount: 4,
+      memoryMiB: 4096,
+    });
+  });
+
+  it("resize with useAnyHost offloads and retries through disk_evicting after host_capacity", async () => {
+    const { client, calls } = harness(
+      json(
+        200,
+        sandbox("STOPPED", {
+          disk: {
+            location: "host",
+            offloadState: "none",
+            offloadFailure: null,
+            offloadedAt: null,
+            sizeBytes: null,
+            eligibility: "any_host",
+            offloadPin: "ANY",
+            offloadPolicy: { mode: "on_pressure" },
+            offloadDueAt: null,
+          },
+        }),
+      ),
+      envelope("sandbox.host_capacity"),
+      json(
+        200,
+        sandbox("STOPPED", {
+          disk: {
+            location: "host",
+            offloadState: "none",
+            offloadFailure: null,
+            offloadedAt: null,
+            sizeBytes: null,
+            eligibility: "any_host",
+            offloadPin: "ANY",
+            offloadPolicy: { mode: "on_pressure" },
+            offloadDueAt: null,
+          },
+        }),
+      ),
+      json(
+        200,
+        sandbox("STOPPED", {
+          disk: {
+            location: "host",
+            offloadState: "none",
+            offloadFailure: null,
+            offloadedAt: null,
+            sizeBytes: null,
+            eligibility: "any_host",
+            offloadPin: "ANY",
+            offloadPolicy: { mode: "on_stop" },
+            offloadDueAt: null,
+          },
+        }),
+      ),
+      json(
+        200,
+        sandbox("STOPPED", {
+          disk: {
+            location: "host_and_store",
+            offloadState: "stored",
+            offloadFailure: null,
+            offloadedAt: NOW,
+            sizeBytes: 1024,
+            eligibility: "any_host",
+            offloadPin: "ANY",
+            offloadPolicy: { mode: "on_stop" },
+            offloadDueAt: null,
+          },
+        }),
+      ),
+      envelope("sandbox.disk_evicting"),
+      json(202, receipt("op_restore")),
+      json(
+        200,
+        operation("SUCCEEDED", { id: "op_restore", kind: "RECONNECT_SANDBOX", generation: 2 }),
+      ),
+      json(
+        200,
+        sandbox("READY", { generation: 2, cpuCount: 8, memoryMiB: 8192, hostId: "host_2" }),
+      ),
+    );
+    const resized = await ok(
+      client.sandboxes.resize("sbx_1", { cpuCount: 8, memoryMiB: 8192, useAnyHost: true }),
+    );
+    expect(resized.hostId).toBe("host_2");
+    expect(resized.cpuCount).toBe(8);
+    expect(callAt(calls, 3).init.method).toBe("PUT");
+    expect(JSON.parse(String(callAt(calls, 3).init.body))).toEqual({
+      offload: { mode: "on_stop" },
+    });
+    expect(JSON.parse(String(callAt(calls, 5).init.body))).toEqual({
+      cpuCount: 8,
+      memoryMiB: 8192,
+      useAnyHost: true,
+    });
+  });
+
+  it("rejects resize without cpuCount or memoryMiB locally", async () => {
+    const { client, calls } = harness();
+    const error = await fails(client.sandboxes.resize("sbx_1", {}));
+    expect(isWsspError(error, "invalid_request")).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("rejects out-of-step memoryMiB before calling getSandbox or stop", async () => {
+    const { client, calls } = harness();
+    const error = await fails(client.sandboxes.resize("sbx_1", { memoryMiB: 600 }));
+    expect(isWsspError(error, "invalid_request")).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("replays an idempotent resize on a now-READY sandbox without calling stop again", async () => {
+    const { client, calls } = harness(
+      json(202, receipt("op_resize_replay")),
+      json(
+        200,
+        operation("SUCCEEDED", {
+          id: "op_resize_replay",
+          kind: "RECONNECT_SANDBOX",
+          generation: 2,
+        }),
+      ),
+      json(200, sandbox("READY", { generation: 2, cpuCount: 4, memoryMiB: 4096 })),
+    );
+    const resized = await ok(
+      client.sandboxes.resize("sbx_1", { cpuCount: 4, memoryMiB: 4096, idempotencyKey: "k_idem" }),
+    );
+    expect(resized.cpuCount).toBe(4);
+    expect(calls.every((call) => !call.url.endsWith("/stop"))).toBe(true);
+    expect(callAt(calls, 0).init.method).toBe("POST");
+    expect(callAt(calls, 0).url).toMatch(/\/v1\/sandboxes\/sbx_1\/resize$/);
+  });
+
+  it("stops a READY sandbox on initial idempotent resize state_conflict and replays", async () => {
+    const { client, calls } = harness(
+      envelope("sandbox.state_conflict"),
+      json(200, sandbox("READY")),
+      json(202, receipt("op_stop")),
+      json(200, operation("SUCCEEDED", { id: "op_stop", kind: "STOP_SANDBOX" })),
+      json(200, sandbox("STOPPED")),
+      json(202, receipt("op_resize")),
+      json(
+        200,
+        operation("SUCCEEDED", { id: "op_resize", kind: "RECONNECT_SANDBOX", generation: 2 }),
+      ),
+      json(200, sandbox("READY", { generation: 2, cpuCount: 4, memoryMiB: 4096 })),
+    );
+    const resized = await ok(
+      client.sandboxes.resize("sbx_1", { cpuCount: 4, memoryMiB: 4096, idempotencyKey: "k_stop" }),
+    );
+    expect(resized.cpuCount).toBe(4);
+    expect(callAt(calls, 2).url).toMatch(/\/v1\/sandboxes\/sbx_1\/stop$/);
+    expect(callAt(calls, 5).url).toMatch(/\/v1\/sandboxes\/sbx_1\/resize$/);
+  });
+
+  it("triggers useAnyHost offload fallback when resize fails asynchronously with host_capacity", async () => {
+    const { client, calls } = harness(
+      json(200, sandbox("STOPPED")),
+      json(202, receipt("op_async_fail")),
+      json(
+        200,
+        operation("FAILED", {
+          id: "op_async_fail",
+          kind: "RECONNECT_SANDBOX",
+          errorCode: "host_capacity",
+          errorMessage: "host lacks free capacity",
+        }),
+      ),
+      json(
+        200,
+        sandbox("OFFLOADED", {
+          disk: {
+            location: "store",
+            offloadState: "stored",
+            offloadFailure: null,
+            offloadedAt: NOW,
+            sizeBytes: 1024,
+            eligibility: "any_host",
+            offloadPin: "ANY",
+            offloadPolicy: { mode: "on_stop" },
+            offloadDueAt: null,
+          },
+        }),
+      ),
+      json(202, receipt("op_restore")),
+      json(
+        200,
+        operation("SUCCEEDED", { id: "op_restore", kind: "RECONNECT_SANDBOX", generation: 2 }),
+      ),
+      json(
+        200,
+        sandbox("READY", { generation: 2, cpuCount: 8, memoryMiB: 8192, hostId: "host_2" }),
+      ),
+    );
+    const resized = await ok(
+      client.sandboxes.resize("sbx_1", { cpuCount: 8, memoryMiB: 8192, useAnyHost: true }),
+    );
+    expect(resized.hostId).toBe("host_2");
+    expect(JSON.parse(String(callAt(calls, 4).init.body))).toEqual({
+      cpuCount: 8,
+      memoryMiB: 8192,
+      useAnyHost: true,
+    });
+  });
+});

@@ -236,6 +236,7 @@ const NOT_FOUND = "Sandbox not found";
 const sandboxSelect = {
   id: true,
   name: true,
+  purpose: true,
   diskOffloadId: true,
   hostOwnerId: true,
   usagePoolId: true,
@@ -290,6 +291,13 @@ const sandboxSelect = {
 const sandboxReadSelect = { ...sandboxSelect, ...sandboxDiskSelect } satisfies Prisma.SandboxSelect;
 
 const RECONNECT_STATES: ReadonlySet<SandboxState> = new Set(["READY", "STOPPED"]);
+
+function hostHasResizeCapability(daemonFeatures: unknown): boolean {
+  if (!daemonFeatures || typeof daemonFeatures !== "object" || Array.isArray(daemonFeatures))
+    return false;
+  const features = daemonFeatures as Record<string, unknown>;
+  return features.resize === true || features.helloResize === true;
+}
 
 function ownerWhere(ownerId: string) {
   return { userId: ownerId, Sandbox: { userId: ownerId } };
@@ -428,6 +436,8 @@ async function enqueueOwnedOperation(
     restore?: { request: RestoreRequestInput; clock: LeaseClock };
     /** Stop only: the offload policy written with the accepted stop (never on replay). */
     offloadPolicy?: OffloadPolicyColumns;
+    /** Cold resize target overrides (`cpuCount` / `memoryMiB`) and cross-host opt-in. */
+    resize?: { cpuCount?: number; memoryMiB?: number; useAnyHost?: boolean };
   },
 ) {
   const action = serviceActionForOperationKind(spec.kind);
@@ -477,6 +487,16 @@ async function enqueueOwnedOperation(
           select: sandboxSelect,
         });
         if (!located) throw new ORPCError("NOT_FOUND");
+        if (spec.resize) {
+          if (located.purpose !== "WORKLOAD")
+            throw sandboxStateConflict("Only workload sandboxes can be resized.");
+          if (located.state !== "STOPPED" && located.state !== "OFFLOADED")
+            throw sandboxStateConflict("VM size can only be changed while stopped.");
+          if (located.liveResourcesHeld)
+            throw sandboxStateConflict(
+              "VM size can only be changed once live resources are released.",
+            );
+        }
         // an OFFLOADED sandbox resumes only through
         // restore admission (a new root on an eligible host), never the
         // cold reconnect below. A warm request cannot restore.
@@ -505,14 +525,21 @@ async function enqueueOwnedOperation(
             await tx.$queryRaw`SELECT id FROM sandbox_host WHERE id = ${custody.hostId} FOR SHARE`;
         }
         const cold = spec.kind === "RECONNECT_SANDBOX" && located.state === "STOPPED";
+        const nextSize = {
+          cpuCount: spec.resize?.cpuCount ?? located.cpuCount,
+          memoryMiB: spec.resize?.memoryMiB ?? located.memoryMiB,
+          diskGiB: located.diskGiB,
+        };
+        const sizeChanged =
+          nextSize.cpuCount !== located.cpuCount || nextSize.memoryMiB !== located.memoryMiB;
         let resumeCredentials = false;
         let coldPool: Awaited<ReturnType<typeof requirePoolShareAcquisition>> | null = null;
         const added = {
           memoryMiB:
             !cold || located.liveResourcesHeld
               ? 0n
-              : BigInt(vmLiveMemoryChargeMiB(located.memoryMiB)),
-          vcpu: !cold || located.liveResourcesHeld ? 0n : BigInt(located.cpuCount),
+              : BigInt(vmLiveMemoryChargeMiB(nextSize.memoryMiB)),
+          vcpu: !cold || located.liveResourcesHeld ? 0n : BigInt(nextSize.cpuCount),
           diskGiB: 0n,
         };
         // A reconnect re-arms the lease: it reads the lease-path policy under
@@ -569,6 +596,12 @@ async function enqueueOwnedOperation(
           select: sandboxSelect,
         });
         if (!sandbox) throw new ORPCError("NOT_FOUND");
+        if (spec.resize) {
+          if (sandbox.purpose !== "WORKLOAD")
+            throw sandboxStateConflict("Only workload sandboxes can be resized.");
+          if (sandbox.state !== "STOPPED" || sandbox.liveResourcesHeld)
+            throw sandboxStateConflict("VM size can only be changed while stopped.");
+        }
         if (stopping) {
           const locked = await readSandboxCustody(tx, owner.ownerId, sandboxId);
           if (
@@ -673,7 +706,20 @@ async function enqueueOwnedOperation(
         let expectDisk: { seq: number; fingerprint: string } | null = null;
         if (spec.kind === "RECONNECT_SANDBOX" && sandbox.state === "STOPPED") {
           await supersedeOnAdmission(tx, sandbox.id);
-          expectDisk = await cachedDiskExpectation(tx, owner.ownerId, sandbox.id, cachedFallback);
+          expectDisk = await cachedDiskExpectation(
+            tx,
+            owner.ownerId,
+            sandbox.id,
+            cachedFallback,
+            spec.resize && sizeChanged
+              ? {
+                  size: nextSize,
+                  liveResourcesHeld: sandbox.liveResourcesHeld,
+                  hostOwnerId: sandbox.hostOwnerId,
+                  useAnyHost: spec.resize.useAnyHost === true,
+                }
+              : undefined,
+          );
         }
         if (
           spec.kind === "RECONNECT_SANDBOX" &&
@@ -691,9 +737,15 @@ async function enqueueOwnedOperation(
           // before the launch intent (operation, slot, outbox) exists.
           const capable = await tx.sandboxHost.findFirst({
             where: { id: sandbox.sandboxHostId, userId: pinned?.hostOwnerId ?? owner.ownerId },
-            select: { egressEnforcement: true },
+            select: { egressEnforcement: true, daemonFeatures: true },
           });
           if (!capable?.egressEnforcement) throw unsupportedCapability("egress");
+          if (spec.resize && sizeChanged && !hostHasResizeCapability(capable.daemonFeatures)) {
+            throw new ORPCError("CONFLICT", {
+              message: "This host does not support resizing stopped sandboxes.",
+              data: { code: "sandbox.host_capability_missing" },
+            });
+          }
           // CLI logins (§7.4.2): a credentialed cold start waits for its host's
           // census to settle every envelope; an offline host is pending_drain.
           resumeCredentials = await assertCredentialDrain(tx, {
@@ -918,6 +970,8 @@ async function enqueueOwnedOperation(
             },
           });
           if (!previous) throw sandboxStateConflict("Sandbox placement is missing.");
+          const nextCpu = spec.resize?.cpuCount ?? previous.cpuCount;
+          const nextMem = spec.resize?.memoryMiB ?? previous.memoryMiB;
           const placement = await tx.sandboxPlacement.create({
             data: {
               userId: owner.ownerId,
@@ -936,8 +990,8 @@ async function enqueueOwnedOperation(
               originMemberId: previous.originMemberId,
               templateId: previous.templateId,
               templateRevisionId: previous.templateRevisionId,
-              cpuCount: previous.cpuCount,
-              memoryMiB: previous.memoryMiB,
+              cpuCount: nextCpu,
+              memoryMiB: nextMem,
               diskGiB: previous.diskGiB,
               storagePoolId: previous.storagePoolId,
               storagePoolName: previous.storagePoolName,
@@ -945,8 +999,8 @@ async function enqueueOwnedOperation(
               rootChargeGiB: previous.rootChargeGiB,
               chargedMemoryMiB: sandbox.liveResourcesHeld
                 ? previous.chargedMemoryMiB
-                : vmLiveMemoryChargeMiB(previous.memoryMiB),
-              chargedVcpu: sandbox.liveResourcesHeld ? previous.chargedVcpu : previous.cpuCount,
+                : vmLiveMemoryChargeMiB(nextMem),
+              chargedVcpu: sandbox.liveResourcesHeld ? previous.chargedVcpu : nextCpu,
               artifact: previous.artifact,
               architecture: previous.architecture,
               guestUid: previous.guestUid,
@@ -959,7 +1013,11 @@ async function enqueueOwnedOperation(
           });
           await tx.sandbox.update({
             where: { id: sandbox.id },
-            data: { currentPlacementId: placement.id },
+            data: {
+              currentPlacementId: placement.id,
+              ...(nextCpu !== sandbox.cpuCount ? { cpuCount: nextCpu } : {}),
+              ...(nextMem !== sandbox.memoryMiB ? { memoryMiB: nextMem } : {}),
+            },
           });
           await reserveLiveResources(tx, {
             hostId: sandbox.sandboxHostId ?? previous.originHostId,
@@ -1943,63 +2001,85 @@ export const readFile = serviceProcedure(
   },
 );
 
+async function acceptReconnectOperation(
+  owner: Principal,
+  input: ReconnectSandboxInput,
+  clock: LeaseClock = leaseNow,
+) {
+  // A build is exempt; the helper stays kind-free.
+  const budgetOwner = budgetSubjectOf(owner)?.ownerId;
+  if (budgetOwner) await consumeCreateConnectBudget(budgetOwner);
+  requireCreateCredentialsAllowed(owner, input.credentials);
+  // §5a: the override of the creating key's allowlists is the owner's
+  // dashboard choice only; any SDK principal (unrestricted keys included)
+  // and any build is refused, whatever the sandbox's state.
+  if (input.overrideCreatorAllowlist === true && !isBrowserSession(owner))
+    throw insufficientScope();
+  const hasResize = input.cpuCount !== undefined || input.memoryMiB !== undefined;
+  if (hasResize && input.mode === "warm") {
+    throw sandboxStateConflict("VM size can only be changed while stopped.");
+  }
+  return enqueueOwnedOperation(owner, input.id, input.idempotencyKey, {
+    kind: "RECONNECT_SANDBOX",
+    eventType: "sandbox.reconnect_requested",
+    body: {
+      sandboxId: input.id,
+      action: "reconnect",
+      // The hash binds the requested mode: a warm receipt must never replay
+      // for a cold request with the same key. "default" is the deliberate
+      // representation of a browser's omitted mode (any of READY/STOPPED).
+      mode: input.mode ?? "default",
+      // Omitted: the sandbox's remembered lease, resolved under S.
+      ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+      // Resume pins are part of the intent only when present, so existing
+      // keys keep their hash.
+      ...(input.credentials?.length ? { credentials: input.credentials } : {}),
+      // Restore intent (§8.3a), likewise only when present.
+      ...(input.sandboxHostId ? { sandboxHostId: input.sandboxHostId } : {}),
+      ...(input.poolId ? { poolId: input.poolId } : {}),
+      ...(input.waitForCapacityMs !== undefined
+        ? { waitForCapacityMs: input.waitForCapacityMs }
+        : {}),
+      ...(input.overrideCreatorAllowlist ? { overrideCreatorAllowlist: true } : {}),
+      ...(input.cpuCount !== undefined ? { cpuCount: input.cpuCount } : {}),
+      ...(input.memoryMiB !== undefined ? { memoryMiB: input.memoryMiB } : {}),
+      ...(input.useAnyHost !== undefined ? { useAnyHost: input.useAnyHost } : {}),
+    },
+    ...(hasResize
+      ? {
+          resize: {
+            ...(input.cpuCount !== undefined ? { cpuCount: input.cpuCount } : {}),
+            ...(input.memoryMiB !== undefined ? { memoryMiB: input.memoryMiB } : {}),
+            ...(input.useAnyHost !== undefined ? { useAnyHost: input.useAnyHost } : {}),
+          },
+        }
+      : {}),
+    ...(input.credentials?.length ? { credentialPins: input.credentials } : {}),
+    restore: {
+      request: restoreRequestOf(input),
+      clock,
+    },
+    payload: {},
+    allowedStates:
+      input.mode === "warm"
+        ? new Set(["READY"])
+        : input.mode === "cold"
+          ? new Set(["STOPPED"])
+          : RECONNECT_STATES,
+    conflictMessage: "Sandbox cannot be reconnected from this state.",
+    skipStateUpdate: true,
+    advanceGeneration: (state) => state === "STOPPED",
+    rearmLease: { timeoutMs: input.timeoutMs, clock },
+  });
+}
+
 export const reconnectSandbox = serviceProcedure(
   {
     action: "sandboxes.reconnect",
     intentOnly: true,
     target: (input: ReconnectSandboxInput) => ({ sandboxId: input.id }),
   },
-  async (owner: Principal, input: ReconnectSandboxInput, clock: LeaseClock = leaseNow) => {
-    // A build is exempt; the helper stays kind-free.
-    const budgetOwner = budgetSubjectOf(owner)?.ownerId;
-    if (budgetOwner) await consumeCreateConnectBudget(budgetOwner);
-    requireCreateCredentialsAllowed(owner, input.credentials);
-    // §5a: the override of the creating key's allowlists is the owner's
-    // dashboard choice only; any SDK principal (unrestricted keys included)
-    // and any build is refused, whatever the sandbox's state.
-    if (input.overrideCreatorAllowlist === true && !isBrowserSession(owner))
-      throw insufficientScope();
-    return enqueueOwnedOperation(owner, input.id, input.idempotencyKey, {
-      kind: "RECONNECT_SANDBOX",
-      eventType: "sandbox.reconnect_requested",
-      body: {
-        sandboxId: input.id,
-        action: "reconnect",
-        // The hash binds the requested mode: a warm receipt must never replay
-        // for a cold request with the same key. "default" is the deliberate
-        // representation of a browser's omitted mode (any of READY/STOPPED).
-        mode: input.mode ?? "default",
-        // Omitted: the sandbox's remembered lease, resolved under S.
-        ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
-        // Resume pins are part of the intent only when present, so existing
-        // keys keep their hash.
-        ...(input.credentials?.length ? { credentials: input.credentials } : {}),
-        // Restore intent (§8.3a), likewise only when present.
-        ...(input.sandboxHostId ? { sandboxHostId: input.sandboxHostId } : {}),
-        ...(input.poolId ? { poolId: input.poolId } : {}),
-        ...(input.waitForCapacityMs !== undefined
-          ? { waitForCapacityMs: input.waitForCapacityMs }
-          : {}),
-        ...(input.overrideCreatorAllowlist ? { overrideCreatorAllowlist: true } : {}),
-      },
-      ...(input.credentials?.length ? { credentialPins: input.credentials } : {}),
-      restore: {
-        request: restoreRequestOf(input),
-        clock,
-      },
-      payload: {},
-      allowedStates:
-        input.mode === "warm"
-          ? new Set(["READY"])
-          : input.mode === "cold"
-            ? new Set(["STOPPED"])
-            : RECONNECT_STATES,
-      conflictMessage: "Sandbox cannot be reconnected from this state.",
-      skipStateUpdate: true,
-      advanceGeneration: (state) => state === "STOPPED",
-      rearmLease: { timeoutMs: input.timeoutMs, clock },
-    });
-  },
+  acceptReconnectOperation,
 );
 
 export const stopSandbox = serviceProcedure(

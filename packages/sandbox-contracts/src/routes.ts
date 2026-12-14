@@ -102,6 +102,7 @@ import {
   reconnectBodySchema,
   removeBodySchema,
   renewBodySchema,
+  resizeBodySchema,
   retireTemplateRevisionBodySchema,
   sandboxCredentialParamsSchema,
   setTemplateTagBodySchema,
@@ -177,6 +178,7 @@ export type SdkRoute = {
   idempotency?: boolean;
   successStatus?: 200 | 201 | 202;
   body?: z.ZodType;
+  bodyRequired?: boolean;
   /** OpenAPI path template, e.g. `/v1/sandboxes/{id}`. */
   path: `/v1/${string}`;
   summary: string;
@@ -1627,7 +1629,17 @@ export const JSON_ROUTES = {
       ["sandboxes:manage"],
       reconnectBodySchema,
     ),
-    errors: ["sandbox.unsupported_capability"],
+    errors: ["sandbox.unsupported_capability", "sandbox.host_capability_missing"],
+  },
+  resizeSandbox: {
+    ...mutation(
+      "/v1/sandboxes/{id}/resize",
+      "sandboxes.manage",
+      ["sandboxes:manage"],
+      resizeBodySchema,
+    ),
+    bodyRequired: true,
+    errors: ["sandbox.host_capability_missing"],
   },
   renewSandboxLease: mutation(
     "/v1/sandboxes/{id}/lease",
@@ -1886,6 +1898,7 @@ export const SDK_FEATURE_ROUTES = {
     "updateSandbox",
     "stopSandbox",
     "reconnectSandbox",
+    "resizeSandbox",
     "renewSandboxLease",
     "getOperation",
   ],
@@ -1897,6 +1910,7 @@ export const SDK_FEATURE_ROUTES = {
     "getSandbox",
     "listSandboxes",
     "reconnectSandbox",
+    "resizeSandbox",
   ],
   "sandboxes.probe": ["probeSandbox", "getOperation"],
   "commands.execute": ["startCommand", "writeStdin", "sendProcessStdin", "getOperation"],

@@ -19,7 +19,7 @@ import type {
   UpdateTunnelPortsBody,
   updateSandboxBodySchema,
 } from "@wssp/sandbox-contracts";
-import { sandboxListFiltersSchema } from "@wssp/sandbox-contracts";
+import { resizeBodySchema, sandboxListFiltersSchema } from "@wssp/sandbox-contracts";
 import type { z } from "zod";
 import type { WriteStdinOptions } from "./commands";
 import { type CommandsApi, createCommandsApi } from "./commands";
@@ -62,6 +62,7 @@ export type CreateSandboxRequest = CreateSandboxBody & { allowInternetAccess?: b
 export type MutationReceipt = z.output<typeof mutationReceiptSchema>;
 
 export type ReconnectInput = z.input<typeof reconnectBodySchema>;
+export type ResizeInput = z.input<typeof resizeBodySchema>;
 /** Update input (`PUT /v1/sandboxes/{id}`): `name` and/or the offload policy `offload`. */
 export type UpdateSandboxInput = z.input<typeof updateSandboxBodySchema>;
 export type RenewLeaseInput = z.input<typeof renewBodySchema>;
@@ -101,7 +102,15 @@ export type ConnectOptions = MutationOptions & {
   sandboxHostId?: ReconnectInput["sandboxHostId"];
   poolId?: ReconnectInput["poolId"];
   waitForCapacityMs?: ReconnectInput["waitForCapacityMs"];
+  /** New vCPU count on a cold start or restore (1–32). */
+  cpuCount?: ReconnectInput["cpuCount"];
+  /** New memory allocation in MiB on a cold start or restore (512–65536 in 256 MiB steps). */
+  memoryMiB?: ReconnectInput["memoryMiB"];
+  /** Opt in to offloading and restoring onto another host when resizing (`cpuCount`/`memoryMiB`). */
+  useAnyHost?: ReconnectInput["useAnyHost"];
 };
+
+export type ResizeOptions = Omit<ConnectOptions, "mode">;
 
 /** Stop and destroy: `credentialCapture: "skip"` skips copying login files back. */
 export type TeardownOptions = MutationOptions & { credentialCapture?: "skip" };
@@ -169,6 +178,8 @@ export type Sandbox = SandboxDto & {
   /** Rename and/or set the offload policy; returns a fresh read. This handle's own fields stay the snapshot. */
   update(input: UpdateSandboxInput, options?: WaitOptions): Promise<SandboxDto>;
   connect(options?: ConnectOptions): Promise<Sandbox>;
+  /** Resize vCPU/memory (stops the sandbox if running, then cold-starts with the new size). */
+  resize(options: ResizeOptions): Promise<Sandbox>;
   setTimeout(input: RenewLeaseInput, options?: MutationOptions): Promise<RenewResult>;
   stop(options?: StopOptions): Promise<SandboxDto>;
   /** Save this sandbox as a new template revision (moves `latest`). */
@@ -334,6 +345,8 @@ export type SandboxesApi = {
   create(input: CreateSandboxRequest, options?: MutationOptions): Promise<Sandbox>;
   /** Reconnect and return a bound sandbox after its exact ACK and READY. */
   connect(id: string, options?: ConnectOptions): Promise<ConnectResult>;
+  /** Resize vCPU/memory (stops the sandbox if running, then cold-starts with the new size). */
+  resize(id: string, options: ResizeOptions): Promise<ConnectResult>;
   /**
    * Stop, including during boot. A retained disk ends STOPPED; if boot never
    * created an instance, Stop succeeds and the sandbox reads DELETED.
@@ -674,10 +687,42 @@ export function createSandboxesApi(
     );
   }
 
-  async function connect(id: string, options: ConnectOptions = {}): Promise<ConnectResult> {
+  async function runReconnectRoute(
+    route: "reconnectSandbox" | "resizeSandbox",
+    label: string,
+    id: string,
+    body: ReconnectInput | ResizeInput,
+    options: MutationOptions,
+  ): Promise<ConnectResult> {
     const key = options.idempotencyKey ?? generateKey();
-    const body: ReconnectInput = {
-      ...(options.mode !== undefined ? { mode: options.mode } : {}),
+    const { receipt, deadline, context } = await runMutation(label, key, options, (k, s) =>
+      route === "resizeSandbox"
+        ? transport.request("resizeSandbox", {
+            params: { id },
+            body: body as ResizeInput,
+            idempotencyKey: k,
+            signal: s,
+          })
+        : transport.request("reconnectSandbox", {
+            params: { id },
+            body: body as ReconnectInput,
+            idempotencyKey: k,
+            signal: s,
+          }),
+    );
+    const operation = await awaitOperation(label, receipt, deadline, context, options);
+    requireLeaseAck(operation, context, "RECONNECT_SANDBOX", id);
+    const sandbox = await waitIntentReady(id, operation.generation ?? 0, options, deadline, {
+      ...context,
+      label: `${label} readiness`,
+    });
+    return bindSandbox(sandbox);
+  }
+
+  function connectOptionsBody(
+    options: ConnectOptions | ResizeOptions,
+  ): Omit<ReconnectInput, "mode"> {
+    return {
       ...(options.leaseTimeoutMs !== undefined ? { timeoutMs: options.leaseTimeoutMs } : {}),
       ...(options.credentials !== undefined ? { credentials: options.credentials } : {}),
       ...(options.sandboxHostId !== undefined ? { sandboxHostId: options.sandboxHostId } : {}),
@@ -685,32 +730,166 @@ export function createSandboxesApi(
       ...(options.waitForCapacityMs !== undefined
         ? { waitForCapacityMs: options.waitForCapacityMs }
         : {}),
+      ...(options.cpuCount !== undefined ? { cpuCount: options.cpuCount } : {}),
+      ...(options.memoryMiB !== undefined ? { memoryMiB: options.memoryMiB } : {}),
+      ...(options.useAnyHost !== undefined ? { useAnyHost: options.useAnyHost } : {}),
     };
-    const { receipt, deadline, context } = await runMutation(
-      `reconnectSandbox ${id}`,
-      key,
-      options,
-      (k, s) =>
-        transport.request("reconnectSandbox", {
-          params: { id },
-          body,
-          idempotencyKey: k,
-          signal: s,
-        }),
+  }
+
+  async function connect(id: string, options: ConnectOptions = {}): Promise<ConnectResult> {
+    const body: ReconnectInput = {
+      ...(options.mode !== undefined ? { mode: options.mode } : {}),
+      ...connectOptionsBody(options),
+    };
+    return runReconnectRoute("reconnectSandbox", `reconnectSandbox ${id}`, id, body, options);
+  }
+
+  function isResizeCapacityRefusal(error: unknown): error is WsspError {
+    if (!(error instanceof WsspError)) return false;
+    const capacityCodes = new Set<string>([
+      "sandbox.host_capacity",
+      "sandbox.vm_size_unsupported",
+      "host_capacity",
+      "vm_size_unsupported",
+    ]);
+    return (
+      (error.code !== null && capacityCodes.has(error.code)) ||
+      (error.operationErrorCode !== null && capacityCodes.has(error.operationErrorCode))
     );
-    const operation = await awaitOperation(
-      `reconnectSandbox ${id}`,
-      receipt,
-      deadline,
-      context,
-      options,
-    );
-    requireLeaseAck(operation, context, "RECONNECT_SANDBOX", id);
-    const sandbox = await waitIntentReady(id, operation.generation ?? 0, options, deadline, {
-      ...context,
-      label: `reconnectSandbox ${id} readiness`,
-    });
-    return bindSandbox(sandbox);
+  }
+
+  async function resize(id: string, options: ResizeOptions): Promise<ConnectResult> {
+    const { useAnyHost: _deferredAnyHost, ...inPlaceFields } = connectOptionsBody(options);
+    const parsedBody = resizeBodySchema.safeParse(inPlaceFields);
+    if (!parsedBody.success) {
+      throw new WsspError({
+        kind: "invalid_request",
+        route: "resizeSandbox",
+        message:
+          options.cpuCount === undefined && options.memoryMiB === undefined
+            ? "resizeSandbox: specify cpuCount or memoryMiB."
+            : (parsedBody.error.issues[0]?.message ?? "resizeSandbox: invalid resize options."),
+      });
+    }
+    const inPlaceBody = parsedBody.data as ResizeInput;
+    const { idempotencyKey, ...stepOptions } = options;
+    const attemptInPlace = async (): Promise<ConnectResult> => {
+      if (idempotencyKey !== undefined) {
+        try {
+          return await runReconnectRoute(
+            "resizeSandbox",
+            `resizeSandbox ${id}`,
+            id,
+            inPlaceBody,
+            options,
+          );
+        } catch (error) {
+          if (!(error instanceof WsspError) || error.code !== "sandbox.state_conflict") {
+            throw error;
+          }
+          const current = await transport.request("getSandbox", {
+            params: { id },
+            signal: options.signal,
+            timeoutMs: waitTimeout(options),
+          });
+          if (current.state !== "READY") throw error;
+          await stop(id, stepOptions);
+          return await runReconnectRoute(
+            "resizeSandbox",
+            `resizeSandbox ${id}`,
+            id,
+            inPlaceBody,
+            options,
+          );
+        }
+      }
+      const current = await transport.request("getSandbox", {
+        params: { id },
+        signal: options.signal,
+        timeoutMs: waitTimeout(options),
+      });
+      if (current.state === "READY") {
+        await stop(id, stepOptions);
+      }
+      return await runReconnectRoute(
+        "resizeSandbox",
+        `resizeSandbox ${id}`,
+        id,
+        inPlaceBody,
+        options,
+      );
+    };
+    try {
+      return await attemptInPlace();
+    } catch (error) {
+      if (options.useAnyHost !== true || !isResizeCapacityRefusal(error)) throw error;
+      const fresh = await transport.request("getSandbox", {
+        params: { id },
+        signal: options.signal,
+        timeoutMs: waitTimeout(options),
+      });
+      if (
+        fresh.disk == null ||
+        fresh.disk.eligibility === "never" ||
+        fresh.disk.offloadState === "failed"
+      ) {
+        throw new WsspError({
+          kind: error.kind,
+          code: error.code,
+          status: error.status,
+          operationId: error.operationId,
+          operationErrorCode: error.operationErrorCode,
+          message:
+            "Cross-host resize requires disk offload, which is unavailable or failed for this sandbox.",
+        });
+      }
+      if (
+        fresh.state !== "OFFLOADED" &&
+        fresh.disk.offloadState !== "stored" &&
+        fresh.disk.offloadState !== "evicting"
+      ) {
+        if (fresh.disk.offloadPolicy.mode !== "on_stop") {
+          await update(id, { offload: { mode: "on_stop" } }, stepOptions);
+        }
+        const deadline = new Deadline(resolvePolling(defaults, options).timeoutMs);
+        const context: PollContext = { label: `resizeSandbox ${id} offload` };
+        const offloaded = await waitForState(
+          id,
+          context.label,
+          (sandbox) =>
+            sandbox.state === "OFFLOADED" ||
+            sandbox.disk == null ||
+            sandbox.disk.offloadState === "stored" ||
+            sandbox.disk.offloadState === "evicting" ||
+            sandbox.disk.offloadState === "failed" ||
+            sandbox.disk.eligibility === "never",
+          stepOptions,
+          deadline,
+          context,
+        );
+        if (
+          offloaded.disk == null ||
+          offloaded.disk.offloadState === "failed" ||
+          offloaded.disk.eligibility === "never"
+        ) {
+          throw new WsspError({
+            kind: error.kind,
+            code: error.code,
+            status: error.status,
+            operationId: error.operationId,
+            operationErrorCode: error.operationErrorCode,
+            message: "Disk offload failed before cross-host resize could restore.",
+          });
+        }
+      }
+      return await runReconnectRoute(
+        "resizeSandbox",
+        `resizeSandbox ${id}`,
+        id,
+        { ...inPlaceBody, useAnyHost: true },
+        stepOptions,
+      );
+    }
   }
 
   async function captureTemplate(
@@ -990,6 +1169,7 @@ export function createSandboxesApi(
         }),
       update: (input: UpdateSandboxInput, options?: WaitOptions) => update(id, input, options),
       connect: (options?: ConnectOptions) => connect(id, options),
+      resize: (options: ResizeOptions) => resize(id, options),
       setTimeout: (input: RenewLeaseInput, options?: MutationOptions) =>
         setTimeout(id, input, options),
       stop: (options?: StopOptions) => stop(id, options),
@@ -1167,6 +1347,7 @@ export function createSandboxesApi(
     update,
     create,
     connect,
+    resize,
     stop,
     captureTemplate,
     destroy,

@@ -37,7 +37,7 @@ const READS: Record<string, number> = {
   "packages/api/src/sandbox/disk-offload/restore-admit.ts": 1, // the restorable-state constant
   "packages/api/src/lib/sdk-key-access.ts": 1, // restore-intent target `where`
   "packages/api/src/sandbox/process-controls.ts": 1, // locked waiting-restore cancel rechecks hostless state
-  "packages/api/src/sandbox/services/sandboxes.ts": 4, // reconnect routing, destroy discovery and locked reread, destroy state constant
+  "packages/api/src/sandbox/services/sandboxes.ts": 5, // reconnect routing, cold-resize guard, destroy discovery and locked reread, destroy state constant
   "packages/api/src/sandbox/sharing-authority.ts": 1, // restore placement principals
   "packages/api/src/sandbox/tunnels/controller.ts": 2, // port sync and acknowledgments skip offloaded sandboxes
 };

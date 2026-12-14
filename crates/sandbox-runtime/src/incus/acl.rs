@@ -3788,7 +3788,28 @@ impl IncusClient {
         instance_name: &str,
         vm_size: sandbox_protocol::VmSize,
     ) -> Result<bool, RuntimeError> {
-        crate::resources::validate_vm_size(vm_size)?;
+        self.verify_launch_config_inner(instance_name, Some(vm_size))
+    }
+
+    /// Verify config allowlist, root binding, nesting policy, and canonical current size
+    /// before resizing a stopped VM to `target`.
+    pub(crate) fn verify_launch_config_for_cold_resize(
+        &self,
+        instance_name: &str,
+        target: sandbox_protocol::VmSize,
+    ) -> Result<bool, RuntimeError> {
+        crate::resources::validate_vm_size(target)?;
+        self.verify_launch_config_inner(instance_name, None)
+    }
+
+    fn verify_launch_config_inner(
+        &self,
+        instance_name: &str,
+        expected: Option<sandbox_protocol::VmSize>,
+    ) -> Result<bool, RuntimeError> {
+        if let Some(vm_size) = expected {
+            crate::resources::validate_vm_size(vm_size)?;
+        }
         let metadata = self.query_instance_metadata(instance_name)?;
         let config = metadata
             .get("expanded_config")
@@ -3828,7 +3849,11 @@ impl IncusClient {
                 ));
             }
         }
-        crate::resources::verify_vm_size(config, vm_size, false)?;
+        if let Some(vm_size) = expected {
+            crate::resources::verify_vm_size(config, vm_size, false)?;
+        } else {
+            crate::resources::configured_vm_size(config)?;
+        }
         self.verify_expected_root(instance_name)?;
         if nested {
             if config

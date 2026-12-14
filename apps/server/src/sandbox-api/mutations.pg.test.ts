@@ -186,6 +186,8 @@ function bodyFor(id: SdkRouteId, f: Fixture): Record<string, unknown> {
       return { sandboxHostId: f.host.id, template: "revision/" + f.template.id };
     case "reconnectSandbox":
       return { mode: "warm" };
+    case "resizeSandbox":
+      return { cpuCount: 2 };
     case "renewSandboxLease":
       return { timeoutMs: 60000 };
     case "startCommand":
@@ -345,13 +347,25 @@ it("E3B-02 DELETE of an already-DELETED sandbox succeeds idempotently; another o
 });
 
 it("mounts every mutation with its declared scope, durable receipt and operation location", async () => {
-  expect(routeIds).toHaveLength(22);
+  expect(routeIds).toHaveLength(23);
   for (const id of routeIds) {
     const required = [...SDK_ROUTES[id].scopes];
     // The fixture cancellation target is RUN_COMMAND, so cancellation composes
     // its mutation grant with operations:cancel.
     if (id === "cancelOperation") required.push("commands:execute");
     const f = await fixture(required);
+    if (id === "resizeSandbox") {
+      await db.inspect.sandboxHost.update({
+        where: { id: f.host.id },
+        data: {
+          daemonFeatures: { egressPolicy: true, terminal: true, bootIdentity: 1, resize: true },
+        },
+      });
+      await db.inspect.sandbox.update({
+        where: { id: f.sandbox.id },
+        data: { state: "STOPPED", liveResourcesHeld: false },
+      });
+    }
     const response = await request(f, id);
     const receipt = await json(response);
     expect(response.status, `${id}: ${JSON.stringify(receipt)}`).toBe(202);

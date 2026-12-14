@@ -98,6 +98,8 @@ Examples
     Stop(LifecycleArgs),
     /// Start a stopped sandbox again (cold reconnect).
     Start(StartArgs),
+    /// Resize a sandbox's vCPU or memory (stops if running, then cold-starts).
+    Resize(ResizeArgs),
     /// Destroy a sandbox and its disk.
     Destroy(DestroyArgs),
     /// Guest files: list, stat, read, write, mkdir, move and remove.
@@ -263,6 +265,36 @@ pub struct StartArgs {
     pub timeout: Option<u64>,
 }
 
+#[derive(Debug, clap::Args)]
+pub struct ResizeArgs {
+    /// Sandbox id or exact name.
+    pub id: String,
+
+    /// Target vCPU count (1–32).
+    #[arg(long, value_name = "N", required_unless_present = "memory")]
+    pub cpu: Option<u32>,
+
+    /// Target memory in MiB (512–65536 in 256 MiB steps).
+    #[arg(long, value_name = "MiB", required_unless_present = "cpu")]
+    pub memory: Option<u32>,
+
+    /// New lease, counted from when the resize start is accepted: `30m`, `2h`, `1d` (`0`: no lease timer where policy allows it).
+    #[arg(long, value_name = "DUR", value_parser = parse_duration_ms)]
+    pub timeout: Option<u64>,
+
+    /// Offload and restore onto any eligible host if the current host lacks capacity.
+    #[arg(long)]
+    pub use_any_host: bool,
+
+    /// Wait until the operation finishes and the sandbox is READY again.
+    #[arg(long)]
+    pub wait: bool,
+
+    /// Emit JSON instead of human-readable text.
+    #[arg(long)]
+    pub json: bool,
+}
+
 pub fn run(args: &Args, quiet: bool) -> Result<()> {
     match &args.command {
         SandboxCommand::Create(args) => create(args),
@@ -278,6 +310,7 @@ pub fn run(args: &Args, quiet: bool) -> Result<()> {
         SandboxCommand::StopCommand(args) => exec::stop_command(args),
         SandboxCommand::Stop(args) => lifecycle(args, Lifecycle::Stop),
         SandboxCommand::Start(args) => lifecycle(&args.lifecycle, Lifecycle::Start(args.timeout)),
+        SandboxCommand::Resize(args) => resize(args),
         SandboxCommand::Destroy(args) => destroy(args),
         SandboxCommand::Files(args) => files::run(args),
         SandboxCommand::Push(args) => sync::push(args, quiet),
@@ -509,6 +542,15 @@ fn ready_wait(state: &str, only_reading: bool) -> ReadyWait {
 
 /// Wait for a sandbox to be READY, by [`ready_wait`].
 fn wait_ready(client: &Client, sandbox_id: &str, only_reading: bool) -> Result<Value> {
+    wait_ready_for_generation(client, sandbox_id, None, only_reading)
+}
+
+fn wait_ready_for_generation(
+    client: &Client,
+    sandbox_id: &str,
+    expected_generation: Option<u64>,
+    only_reading: bool,
+) -> Result<Value> {
     let deadline = Instant::now() + OPERATION_DEADLINE;
     let path = format!("/v1/sandboxes/{}", segment(sandbox_id)?);
     loop {
@@ -517,6 +559,24 @@ fn wait_ready(client: &Client, sandbox_id: &str, only_reading: bool) -> Result<V
         let readiness = ready_wait(state, only_reading);
         let display_state = output::remote_text(state);
         let display_id = output::remote_text(sandbox_id);
+        if let Some(expected) = expected_generation
+            && let Some(actual) = sandbox.get("generation").and_then(Value::as_u64)
+        {
+            if actual > expected {
+                anyhow::bail!(
+                    "sandbox `{display_id}` boot generation {expected} was superseded by generation {actual}"
+                );
+            }
+            if actual < expected && matches!(readiness, ReadyWait::Ready) {
+                if Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "sandbox `{display_id}` is still on generation {actual} waiting for generation {expected}"
+                    );
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        }
         match readiness {
             ReadyWait::Ready => return Ok(sandbox),
             ReadyWait::Never => {
@@ -1082,6 +1142,212 @@ fn lifecycle(args: &LifecycleArgs, action: Lifecycle) -> Result<()> {
     }
 }
 
+fn poll_sandbox_until<F>(
+    client: &Client,
+    sandbox_id: &str,
+    deadline: Instant,
+    mut done: F,
+    timeout_msg: &str,
+) -> Result<Value>
+where
+    F: FnMut(&Value) -> Result<bool>,
+{
+    let path = format!("/v1/sandboxes/{}", segment(sandbox_id)?);
+    loop {
+        let sandbox: Value = crate::api::retry_poll(deadline, || client.get(&path, &[]))?;
+        if done(&sandbox)? {
+            return Ok(sandbox);
+        }
+        let state = str_field(&sandbox, "state");
+        if matches!(state, "ERROR" | "DELETED" | "HOST_LOST") {
+            anyhow::bail!(
+                "sandbox `{}` reached {}",
+                output::remote_text(sandbox_id),
+                output::remote_text(state)
+            );
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("{timeout_msg}");
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+fn validate_resize_flags(cpu: Option<u32>, memory: Option<u32>) -> Result<()> {
+    if cpu.is_none() && memory.is_none() {
+        return Err(anyhow::anyhow!("specify `--cpu` or `--memory`"))
+            .context(CodedError::new(ExitCode::Usage));
+    }
+    let limits = sandbox_protocol::vm_size_limits()?;
+    if let Some(cpu) = cpu
+        && (cpu < limits.cpu_count_min || cpu > limits.cpu_count_max)
+    {
+        return Err(anyhow::anyhow!(
+            "`--cpu` must be between {} and {}",
+            limits.cpu_count_min,
+            limits.cpu_count_max
+        ))
+        .context(CodedError::new(ExitCode::Usage));
+    }
+    if let Some(memory) = memory
+        && (memory < limits.memory_mi_b_min
+            || memory > limits.memory_mi_b_max
+            || memory % limits.memory_mi_b_step != 0)
+    {
+        return Err(anyhow::anyhow!(
+            "`--memory` must be between {} and {} MiB in {} MiB steps",
+            limits.memory_mi_b_min,
+            limits.memory_mi_b_max,
+            limits.memory_mi_b_step
+        ))
+        .context(CodedError::new(ExitCode::Usage));
+    }
+    Ok(())
+}
+
+fn is_resize_capacity_refusal(error: &anyhow::Error) -> bool {
+    crate::api::api_error_of(error).is_some_and(|e| {
+        matches!(
+            e.code.as_str(),
+            "sandbox.host_capacity" | "sandbox.vm_size_unsupported"
+        )
+    }) || crate::api::operation_error_of(error)
+        .is_some_and(|e| matches!(e.code().as_str(), "host_capacity" | "vm_size_unsupported"))
+}
+
+fn resize(args: &ResizeArgs) -> Result<()> {
+    validate_resize_flags(args.cpu, args.memory)?;
+    let client = client(args.json)?.with_status_details();
+    let deadline = Instant::now() + OPERATION_DEADLINE;
+    let initial: Value = sandbox_action(&client, &args.id, crate::api::SANDBOX_NOT_FOUND, |id| {
+        client.get(&format!("/v1/sandboxes/{id}"), &[])
+    })?;
+    let id = crate::commands::resolve::id(&initial)?.to_owned();
+    let path = format!("/v1/sandboxes/{}", segment(&id)?);
+    if str_field(&initial, "state") == "READY" {
+        let stop_receipt: MutationReceipt =
+            client.mutate(Method::Post, &format!("{path}/stop"), &json!({}))?;
+        await_operation(&client, &stop_receipt.operation_id, false)?;
+        poll_sandbox_until(
+            &client,
+            &id,
+            deadline,
+            |sandbox| {
+                Ok(matches!(
+                    str_field(sandbox, "state"),
+                    "STOPPED" | "OFFLOADED"
+                ))
+            },
+            "timed out waiting for sandbox to stop before resize",
+        )?;
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ResizeBody {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cpu_count: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        memory_mi_b: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        use_any_host: Option<bool>,
+    }
+    let mut body = ResizeBody {
+        cpu_count: args.cpu,
+        memory_mi_b: args.memory,
+        timeout_ms: args.timeout,
+        use_any_host: None,
+    };
+    let in_place: Result<(MutationReceipt, Option<Value>)> =
+        match client.mutate::<MutationReceipt, _>(Method::Post, &format!("{path}/resize"), &body) {
+            Ok(receipt) if args.use_any_host || args.wait => {
+                await_operation(&client, &receipt.operation_id, false)
+                    .map(|operation| (receipt, Some(operation)))
+            }
+            Ok(receipt) => Ok((receipt, None)),
+            Err(error) => Err(error),
+        };
+    let (receipt, awaited_operation) = match in_place {
+        Ok(pair) => pair,
+        Err(error) if args.use_any_host && is_resize_capacity_refusal(&error) => {
+            let current: Value = client.get(&path, &[])?;
+            let eligibility = current["disk"]["eligibility"].as_str().unwrap_or("");
+            let offload_state = current["disk"]["offloadState"].as_str().unwrap_or("");
+            anyhow::ensure!(
+                eligibility != "never" && offload_state != "failed",
+                "cross-host resize requires disk offload, which is unavailable or failed for this sandbox"
+            );
+            if str_field(&current, "state") != "OFFLOADED"
+                && !matches!(offload_state, "stored" | "evicting")
+            {
+                if current["disk"]["offloadPolicy"]["mode"].as_str() != Some("on_stop") {
+                    let _: Value = client.mutate(
+                        Method::Put,
+                        &path,
+                        &json!({ "offload": { "mode": "on_stop" } }),
+                    )?;
+                }
+                poll_sandbox_until(
+                    &client,
+                    &id,
+                    deadline,
+                    |sandbox| {
+                        let s = sandbox["disk"]["offloadState"].as_str().unwrap_or("");
+                        if s == "failed" || sandbox["disk"]["eligibility"].as_str() == Some("never")
+                        {
+                            anyhow::bail!(
+                                "disk offload failed before cross-host resize could restore"
+                            );
+                        }
+                        Ok(str_field(sandbox, "state") == "OFFLOADED"
+                            || matches!(s, "stored" | "evicting"))
+                    },
+                    "timed out waiting for disk offload before cross-host resize",
+                )?;
+            }
+            body.use_any_host = Some(true);
+            let receipt = loop {
+                match client.mutate(Method::Post, &format!("{path}/resize"), &body) {
+                    Ok(receipt) => break receipt,
+                    Err(err)
+                        if crate::api::api_error_of(&err)
+                            .is_some_and(|e| e.code == "sandbox.disk_evicting")
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            (receipt, None)
+        }
+        Err(error) => return Err(error),
+    };
+    if !args.wait {
+        return if args.json {
+            output::json(&receipt)
+        } else {
+            output::line(format!(
+                "resize accepted (operation {}, {})",
+                output::remote_text(&receipt.operation_id),
+                output::remote_text(&receipt.state)
+            ))
+        };
+    }
+    let operation = match awaited_operation {
+        Some(operation) => operation,
+        None => await_operation(&client, &receipt.operation_id, false)?,
+    };
+    let sandbox = wait_ready_for_generation(&client, &id, operation["generation"].as_u64(), false)
+        .with_context(|| operation_recovery(&receipt.operation_id, false))?;
+    if args.json {
+        output::json(&sandbox)
+    } else {
+        print_sandbox(&sandbox)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1270,5 +1536,71 @@ mod tests {
         for bad in ["", "../x", "a/b", "a?b", &"a".repeat(65)] {
             assert!(segment(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn resize_cli_requires_cpu_or_memory_and_accepts_flags() {
+        use clap::Parser;
+        assert!(
+            crate::cli::Cli::try_parse_from(["wssp", "sandbox", "resize", "sbx_1"]).is_err(),
+            "resize without --cpu or --memory must fail CLI parsing"
+        );
+        let parsed = crate::cli::Cli::try_parse_from([
+            "wssp",
+            "sandbox",
+            "resize",
+            "sbx_1",
+            "--cpu",
+            "4",
+            "--memory",
+            "4096",
+            "--use-any-host",
+            "--wait",
+            "--json",
+        ])
+        .unwrap();
+        let crate::cli::Command::Sandbox(args) = parsed.command else {
+            panic!("expected sandbox command");
+        };
+        let SandboxCommand::Resize(resize) = args.command else {
+            panic!("expected resize command");
+        };
+        assert_eq!(resize.id, "sbx_1");
+        assert_eq!(resize.cpu, Some(4));
+        assert_eq!(resize.memory, Some(4096));
+        assert!(resize.use_any_host);
+        assert!(resize.wait);
+        assert!(resize.json);
+    }
+
+    #[test]
+    fn validate_resize_flags_rejects_invalid_and_detects_capacity_refusals() {
+        assert!(validate_resize_flags(None, None).is_err());
+        assert!(validate_resize_flags(Some(0), None).is_err());
+        assert!(validate_resize_flags(None, Some(600)).is_err());
+        assert!(validate_resize_flags(Some(4), Some(4096)).is_ok());
+
+        for code in ["sandbox.host_capacity", "sandbox.vm_size_unsupported"] {
+            let api_err = anyhow::Error::new(crate::api::ApiError {
+                status: 409,
+                code: code.to_owned(),
+                message: "no room".to_owned(),
+                data: None,
+                retry_after_seconds: None,
+            });
+            assert!(is_resize_capacity_refusal(&api_err), "{code}");
+        }
+        for code in ["host_capacity", "vm_size_unsupported"] {
+            let op_err = operation_failure(
+                "op_1",
+                &json!({"outcome": "failed", "state": "FAILED", "errorCode": code}),
+            );
+            assert!(is_resize_capacity_refusal(&op_err), "{code}");
+        }
+        let other = operation_failure(
+            "op_2",
+            &json!({"outcome": "failed", "state": "FAILED", "errorCode": "guest_unavailable"}),
+        );
+        assert!(!is_resize_capacity_refusal(&other));
     }
 }

@@ -91,6 +91,7 @@ export async function commitHostHello(input: {
           ...(message.daemon.capabilities.credentials
             ? { helloCredentials: message.daemon.capabilities.credentials }
             : {}),
+          ...(message.daemon.capabilities.resize === true ? { helloResize: true } : {}),
         },
         imageCacheCapBytes: null,
         imageCacheUsedBytes: null,

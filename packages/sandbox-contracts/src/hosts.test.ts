@@ -55,6 +55,7 @@ it("keeps the service scope order and splits lifecycle mutation authority", () =
     "updateSandbox",
     "stopSandbox",
     "reconnectSandbox",
+    "resizeSandbox",
     "renewSandboxLease",
   ] as const)
     expect(SDK_ROUTES[id].scopes).toEqual(["sandboxes:manage"]);

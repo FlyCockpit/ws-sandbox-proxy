@@ -192,6 +192,8 @@ export {
   type ReconnectInput,
   type RenewLeaseInput,
   type RenewResult,
+  type ResizeInput,
+  type ResizeOptions,
   type Sandbox,
   type SandboxCommands,
   type SandboxCredentials,

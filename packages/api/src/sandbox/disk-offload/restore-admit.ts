@@ -7,6 +7,7 @@ import {
   type CapacityWaitRequest,
   type OperationErrorCode,
   VM_SIZE_LIMITS,
+  type VmSize,
   vmLiveMemoryChargeMiB,
   vmRootChargeGiB,
 } from "@wssp/sandbox-contracts";
@@ -29,7 +30,11 @@ import { digestContextSnapshot, RESTORE_INTENT_DIGEST_DOMAIN } from "../digest-c
 import { lockOwnerPlacement, selectDirectTarget } from "../direct-placement";
 import { recordedEgressPolicy } from "../egress-policy";
 import { PlacementChanged, restoreNoAllowedHost, sandboxStateConflict } from "../errors";
-import { reserveLiveResources, reserveRootResources } from "../host-admission";
+import {
+  requireHostVmCapacity,
+  reserveLiveResources,
+  reserveRootResources,
+} from "../host-admission";
 import { privateConfigBinding, requestDigestMetadata } from "../idempotency";
 import { defaultIncusInstanceName } from "../incus-name";
 import {
@@ -105,6 +110,8 @@ type RestoreRequest = {
   target: { hostId: string } | { poolId: string } | null;
   waitForCapacityMs?: CapacityWaitRequest;
   overrideCreatorAllowlist: boolean;
+  cpuCount?: number;
+  memoryMiB?: number;
 };
 
 /** A reconnect's restore request; omitted `timeoutMs` is the sandbox's
@@ -126,6 +133,8 @@ const intentSchema = {
       timeoutMs: v.timeoutMs,
       target,
       overrideCreatorAllowlist: v.overrideCreatorAllowlist === true,
+      ...(typeof v.cpuCount === "number" ? { cpuCount: v.cpuCount } : {}),
+      ...(typeof v.memoryMiB === "number" ? { memoryMiB: v.memoryMiB } : {}),
       ...(Array.isArray(v.credentials)
         ? { credentials: v.credentials as CredentialClaimRequest[] }
         : {}),
@@ -137,6 +146,8 @@ const intentSchema = {
       ...(request.target && "hostId" in request.target ? { hostId: request.target.hostId } : {}),
       ...(request.target && "poolId" in request.target ? { poolId: request.target.poolId } : {}),
       overrideCreatorAllowlist: request.overrideCreatorAllowlist,
+      ...(request.cpuCount !== undefined ? { cpuCount: request.cpuCount } : {}),
+      ...(request.memoryMiB !== undefined ? { memoryMiB: request.memoryMiB } : {}),
       ...(request.credentials?.length
         ? {
             credentials: request.credentials.map((pin) => ({
@@ -209,6 +220,8 @@ export function restoreRequestOf(input: {
   poolId?: string;
   waitForCapacityMs?: CapacityWaitRequest;
   overrideCreatorAllowlist?: boolean;
+  cpuCount?: number;
+  memoryMiB?: number;
 }): RestoreRequestInput {
   return {
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
@@ -218,6 +231,8 @@ export function restoreRequestOf(input: {
       ? { waitForCapacityMs: input.waitForCapacityMs }
       : {}),
     overrideCreatorAllowlist: input.overrideCreatorAllowlist === true,
+    ...(input.cpuCount !== undefined ? { cpuCount: input.cpuCount } : {}),
+    ...(input.memoryMiB !== undefined ? { memoryMiB: input.memoryMiB } : {}),
   };
 }
 
@@ -349,8 +364,8 @@ async function selectRestoreTargetOrNull(
     : await creatingKeyRestriction(tx, sandbox);
   const legs = [requester, creator];
   const size = {
-    cpuCount: sandbox.cpuCount,
-    memoryMiB: sandbox.memoryMiB,
+    cpuCount: request.cpuCount ?? sandbox.cpuCount,
+    memoryMiB: request.memoryMiB ?? sandbox.memoryMiB,
     diskGiB: sandbox.diskGiB,
   };
   const charge = vmLiveMemoryChargeMiB(size.memoryMiB);
@@ -382,7 +397,9 @@ async function selectRestoreTargetOrNull(
         WHERE h."userId" = ${ownerId} AND h.status::text = 'CONNECTED'
           AND h."deletionRequestedAt" IS NULL ${hostFilter} AND h.id > ${after}
           AND h."daemonDiskOffload"
+          AND h."daemonMaxCpuCount" IS NOT NULL AND h."daemonMaxCpuCount" >= ${size.cpuCount}
           AND h."daemonMemoryBudgetMiB" IS NOT NULL AND h."daemonVcpuBudget" IS NOT NULL
+          AND ${charge}::bigint <= h."daemonMemoryBudgetMiB"
           AND h."memoryReservedMiB"::bigint + ${charge}::bigint <= h."daemonMemoryBudgetMiB"
           AND h."vcpuReserved" + ${size.cpuCount} <= h."daemonVcpuBudget"
           AND h."rootCount" < ${VM_SIZE_LIMITS.hostManagedSandboxCeiling}
@@ -577,6 +594,8 @@ async function bindRestore(
   });
   if (!previous) throw sandboxStateConflict("Sandbox placement is missing.");
   const now = await leaseTransactionNow(tx, clock);
+  const nextCpu = request.cpuCount ?? sandbox.cpuCount;
+  const nextMem = request.memoryMiB ?? sandbox.memoryMiB;
   // 2.4 Bind host, host owner, storage, usage pool/member (2.8 is the CAS).
   const bound = await tx.sandbox.updateMany({
     where: {
@@ -589,6 +608,8 @@ async function bindRestore(
     data: {
       state: "PROVISIONING",
       generation,
+      ...(nextCpu !== sandbox.cpuCount ? { cpuCount: nextCpu } : {}),
+      ...(nextMem !== sandbox.memoryMiB ? { memoryMiB: nextMem } : {}),
       sandboxHostId: target.hostId,
       hostOwnerId: target.hostOwnerId,
       storagePoolId: target.storagePool.id,
@@ -622,15 +643,15 @@ async function bindRestore(
       acceptedGraceSeconds: target.acceptedGraceSeconds,
       templateId: previous.templateId,
       templateRevisionId: previous.templateRevisionId,
-      cpuCount: previous.cpuCount,
-      memoryMiB: previous.memoryMiB,
+      cpuCount: nextCpu,
+      memoryMiB: nextMem,
       diskGiB: previous.diskGiB,
       storagePoolId: target.storagePool.id,
       storageMarker: target.storagePool.marker,
       storagePoolName: target.storagePool.name,
       rootChargeGiB: vmRootChargeGiB(previous.diskGiB),
-      chargedMemoryMiB: vmLiveMemoryChargeMiB(previous.memoryMiB),
-      chargedVcpu: previous.cpuCount,
+      chargedMemoryMiB: vmLiveMemoryChargeMiB(nextMem),
+      chargedVcpu: nextCpu,
       artifact: previous.artifact,
       architecture: previous.architecture,
       guestUid: previous.guestUid,
@@ -1316,6 +1337,12 @@ export async function cachedDiskExpectation(
   ownerId: string,
   sandboxId: string,
   stayCached: boolean,
+  resizeTarget?: {
+    size: VmSize;
+    liveResourcesHeld: boolean;
+    hostOwnerId: string | null;
+    useAnyHost: boolean;
+  },
 ): Promise<{ seq: number; fingerprint: string } | null> {
   const sandbox = await tx.sandbox.findFirst({
     where: { id: sandboxId, userId: ownerId },
@@ -1336,7 +1363,7 @@ export async function cachedDiskExpectation(
     const now = await hostDatabaseNow(tx);
     throw new CachedCopyIneligible(await hostOnline(tx, sandbox.sandboxHostId, now), "disk_stale");
   }
-  if (!stayCached) {
+  if (!stayCached && resizeTarget?.useAnyHost !== false) {
     const now = await hostDatabaseNow(tx);
     const verdict = await restoreHostEligibility(
       tx,
@@ -1350,6 +1377,43 @@ export async function cachedDiskExpectation(
         await hostOnline(tx, sandbox.sandboxHostId, now),
         verdict.reason,
       );
+    if (resizeTarget?.useAnyHost) {
+      const host = await tx.sandboxHost.findFirst({
+        where: { id: sandbox.sandboxHostId, userId: resizeTarget.hostOwnerId ?? ownerId },
+        select: {
+          liveCount: true,
+          rootCount: true,
+          memoryReservedMiB: true,
+          vcpuReserved: true,
+          daemonMemoryBudgetMiB: true,
+          daemonVcpuBudget: true,
+          daemonMaxCpuCount: true,
+          admissionEpoch: true,
+          connectionEpoch: true,
+          daemonFeatures: true,
+        },
+      });
+      const supportsResize =
+        host?.daemonFeatures != null &&
+        typeof host.daemonFeatures === "object" &&
+        !Array.isArray(host.daemonFeatures) &&
+        ((host.daemonFeatures as Record<string, unknown>).resize === true ||
+          (host.daemonFeatures as Record<string, unknown>).helloResize === true);
+      const fitsHost =
+        host != null &&
+        supportsResize &&
+        (() => {
+          try {
+            requireHostVmCapacity(host, resizeTarget.size, resizeTarget.liveResourcesHeld);
+            return true;
+          } catch (error) {
+            if (error instanceof ORPCError) return false;
+            throw error;
+          }
+        })();
+      if (!fitsHost)
+        throw new CachedCopyIneligible(await hostOnline(tx, sandbox.sandboxHostId, now), "no_room");
+    }
   }
   return { seq: offload.seq, fingerprint: offload.fingerprint };
 }

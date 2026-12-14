@@ -389,7 +389,7 @@ fn common_start_rejects_noncanonical_and_missing_nondefault_limits_without_mutat
 }
 
 #[test]
-fn retry_warm_and_cold_reconnect_refuse_changed_size_and_keep_disk() {
+fn warm_reconnect_refuses_changed_size_while_cold_reconnect_resizes_stopped_vm() {
     for stopped in [false, true] {
         let (mut runtime, log) = sized_runtime();
         let request = sized_request();
@@ -416,20 +416,55 @@ fn retry_warm_and_cold_reconnect_refuse_changed_size_and_keep_disk() {
             "preflight must precede planning, including reuse without daemon IO"
         );
         clear(&log);
-        let refused = runtime.reconnect_bound(&reconnect(&changed)).unwrap_err();
-        assert_eq!(refused.code, SandboxErrorCode::VmSizeMismatch);
-        assert!(matches!(refused, crate::EffectError::Unknown(_)));
-        assert_eq!(
-            refused.state(),
-            sandbox_protocol::OperationState::UnknownOutcome
-        );
-        no_mutation(&log);
-        no_start(&log);
-        assert!(!log_invoked(&log, "delete"));
-        assert_eq!(
-            fs::read_to_string(dir.join("config/limits.memory")).unwrap(),
-            "2048MiB"
-        );
+        if !stopped {
+            let refused = runtime.reconnect_bound(&reconnect(&changed)).unwrap_err();
+            assert_eq!(refused.code, SandboxErrorCode::VmSizeMismatch);
+            assert!(matches!(refused, crate::EffectError::Unknown(_)));
+            assert_eq!(
+                refused.state(),
+                sandbox_protocol::OperationState::UnknownOutcome
+            );
+            no_mutation(&log);
+            no_start(&log);
+            assert!(!log_invoked(&log, "delete"));
+            assert_eq!(
+                fs::read_to_string(dir.join("config/limits.memory")).unwrap(),
+                "2048MiB"
+            );
+        } else {
+            let resized = runtime.reconnect_bound(&reconnect(&changed)).unwrap();
+            assert_eq!(
+                resized.sandbox.state,
+                sandbox_protocol::SandboxLifecycleState::Ready
+            );
+            assert!(!log_invoked(&log, "delete"));
+            assert_eq!(
+                fs::read_to_string(dir.join("config/limits.cpu")).unwrap(),
+                "4"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("config/limits.memory")).unwrap(),
+                "4096MiB"
+            );
+            // Shrinking back while stopped also updates limits and keeps the root disk.
+            fs::write(dir.join("stopped-instance"), "").unwrap();
+            let mut shrunk = request.clone();
+            shrunk.vm_size = VmSize::new(1, 1024).unwrap();
+            let shrunk_res = runtime.reconnect_bound(&reconnect(&shrunk)).unwrap();
+            assert_eq!(
+                shrunk_res.sandbox.state,
+                sandbox_protocol::SandboxLifecycleState::Ready
+            );
+            assert!(!log_invoked(&log, "delete"));
+            assert_eq!(
+                fs::read_to_string(dir.join("config/limits.cpu")).unwrap(),
+                "1"
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("config/limits.memory")).unwrap(),
+                "1024MiB"
+            );
+        }
     }
 }
 

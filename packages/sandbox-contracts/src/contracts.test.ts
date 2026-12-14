@@ -669,3 +669,38 @@ it("validates bounded build placement diagnostics and anonymous shared hosts", (
   });
   expect(error.error).toMatchObject({ skipped: { failed_attempt: true } });
 });
+
+it("validates resizeBodySchema and reconnectBodySchema resize fields", async () => {
+  const { reconnectBodySchema, resizeBodySchema } = await import("./mutations");
+  expect(resizeBodySchema.safeParse({}).success).toBe(false);
+  expect(resizeBodySchema.safeParse({ cpuCount: 4, memoryMiB: 2048 }).success).toBe(true);
+  expect(
+    resizeBodySchema.safeParse({ cpuCount: 1, memoryMiB: 512, useAnyHost: true }).success,
+  ).toBe(true);
+  expect(resizeBodySchema.safeParse({ diskGiB: 40, cpuCount: 2 }).success).toBe(false);
+  expect(resizeBodySchema.safeParse({ memoryMiB: 600 }).success).toBe(false);
+  expect(
+    reconnectBodySchema.safeParse({ mode: "cold", cpuCount: 2, memoryMiB: 1024, useAnyHost: true })
+      .success,
+  ).toBe(true);
+  const spec = buildSdkOpenApiDocument();
+  const paths = spec.paths as Record<
+    string,
+    {
+      post?: {
+        requestBody?: {
+          required?: boolean;
+          content?: { "application/json"?: { schema?: Record<string, unknown> } };
+        };
+      };
+    }
+  >;
+  const resizePost = paths["/v1/sandboxes/{id}/resize"]?.post;
+  expect(resizePost?.requestBody?.required).toBe(true);
+  expect(resizePost?.requestBody?.content?.["application/json"]?.schema).toMatchObject({
+    allOf: expect.arrayContaining([
+      { anyOf: [{ required: ["cpuCount"] }, { required: ["memoryMiB"] }] },
+      { not: { required: ["sandboxHostId", "poolId"] } },
+    ]),
+  });
+});

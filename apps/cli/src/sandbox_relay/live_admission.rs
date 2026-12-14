@@ -430,6 +430,9 @@ impl LiveSandboxAdmission {
         }
         if !slot.live && slot.allocations.is_empty() {
             self.reservations.remove(sandbox_id);
+            if let Some(r) = self.retained.get_mut(sandbox_id) {
+                r.live = false;
+            }
         }
     }
 
@@ -438,6 +441,9 @@ impl LiveSandboxAdmission {
     /// subsequently acquired slot, or resurrect a slot after confirmed cleanup.
     pub fn release_confirmed(&mut self, sandbox_id: &str) {
         self.reservations.remove(sandbox_id);
+        if let Some(r) = self.retained.get_mut(sandbox_id) {
+            r.live = false;
+        }
     }
 
     /// A completed local expiry of `generation` proves that arm inactive. It
@@ -450,6 +456,9 @@ impl LiveSandboxAdmission {
             .is_some_and(|slot| slot.generation <= generation && slot.allocations.is_empty())
         {
             self.reservations.remove(sandbox_id);
+            if let Some(r) = self.retained.get_mut(sandbox_id) {
+                r.live = false;
+            }
             return true;
         }
         false
@@ -734,11 +743,15 @@ impl LiveSandboxAdmission {
         root.validate()
             .map_err(|_| SandboxErrorCode::VmSizeMismatch)?;
         let prior = self.retained.get(&d.sandbox_id);
+        let cold_resize = d.kind == "sandbox.reconnect"
+            && !self.reservations.contains_key(&d.sandbox_id)
+            && prior.is_some_and(|p| !p.live && d.generation > p.generation);
         if let Some(prior) = prior {
             if prior.root() != root
                 || prior.allocation.root_charge_gi_b != a.root_charge_gi_b
-                || prior.allocation.cpu_count != a.cpu_count
-                || prior.allocation.memory_mi_b != a.memory_mi_b
+                || (!cold_resize
+                    && (prior.allocation.cpu_count != a.cpu_count
+                        || prior.allocation.memory_mi_b != a.memory_mi_b))
             {
                 return Err(SandboxErrorCode::VmSizeMismatch);
             }

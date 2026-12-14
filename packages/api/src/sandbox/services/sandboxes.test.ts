@@ -1176,3 +1176,61 @@ it("a stored selector failure is not mislabeled as current request input", async
   expect(failure).toMatchObject({ code: "BAD_REQUEST", message: "Invalid template selector." });
   expect(failure).not.toHaveProperty("data.issues");
 });
+
+it("resizeSandbox and reconnect resize refuse READY, warm, liveResourcesHeld, and non-WORKLOAD sandboxes", async () => {
+  const owner = { kind: "session" as const, ownerId: "user-a" };
+  await expect(
+    services.reconnectSandbox(
+      owner,
+      {
+        id: sandbox.id,
+        mode: "warm",
+        cpuCount: 4,
+        idempotencyKey: "warm-resize",
+      },
+      () => now,
+    ),
+  ).rejects.toMatchObject({
+    code: "CONFLICT",
+    data: { code: "sandbox.state_conflict" },
+  });
+
+  for (const overrides of [
+    { state: "READY", liveResourcesHeld: true },
+    { state: "STOPPED", liveResourcesHeld: true },
+    { state: "STOPPED", liveResourcesHeld: false, purpose: "BUILD" },
+  ] as const) {
+    const row = {
+      ...sandbox,
+      ...overrides,
+      cpuCount: 2,
+      memoryMiB: 1024,
+      diskGiB: 20,
+      sandboxHostId: "host-1",
+      hostOwnerId: "user-a",
+      SandboxHost: { id: "host-1", userId: "user-a", connectionEpoch: 1 },
+      CurrentPlacement: { id: "placement", originHostId: "host-1", hostOwnerId: "user-a" },
+    };
+    db.sandbox.findFirst.mockImplementation(async ({ where, select }: Query) =>
+      matches(row, where) ? project(row, select) : null,
+    );
+    await expect(
+      services.reconnectSandbox(
+        owner,
+        {
+          id: sandbox.id,
+          mode: "cold",
+          cpuCount: 4,
+          memoryMiB: 2048,
+          idempotencyKey: `refuse-${overrides.state}-${overrides.liveResourcesHeld}`,
+        },
+        () => now,
+      ),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      data: { code: "sandbox.state_conflict" },
+    });
+  }
+  expect(db.sandboxOperation.create).not.toHaveBeenCalled();
+  expect(db.outboxEvent.create).not.toHaveBeenCalled();
+});

@@ -65,6 +65,26 @@ impl RetainedRoot {
         allocation_root(&self.allocation)
     }
 }
+pub(super) fn failed_cold_launch(
+    leases: &std::collections::HashMap<String, super::LeaseRecord>,
+    receipt: &HostReceipt,
+) -> bool {
+    matches!(
+        receipt.kind.as_str(),
+        "sandbox.create" | "sandbox.reconnect"
+    ) && receipt.state == OperationState::Failed
+        && (receipt.kind == "sandbox.create"
+            || leases.get(&receipt.sandbox_id).is_none_or(|l| {
+                if l.generation < receipt.generation {
+                    l.stopped_generation.is_some_and(|g| g >= l.generation)
+                        || (l.expired && l.expiry_complete)
+                        || l.cold_pending
+                } else {
+                    l.cold_pending && l.stopped_generation.is_none()
+                }
+            }))
+}
+
 pub fn allocation_root(a: &PinnedAllocationV11) -> sandbox_runtime::RootDisk {
     sandbox_runtime::RootDisk {
         pool: sandbox_runtime::StoragePoolIdentity {
@@ -462,12 +482,16 @@ impl HostJournal {
         );
         let mut a = a.clone();
         if let Some(old) = next.roots.get(&receipt.sandbox_id) {
+            let cold_resize = receipt.kind == "sandbox.reconnect"
+                && !old.live
+                && receipt.generation > old.generation;
             refuse!(
                 old.sandbox_owner_id == receipt.sandbox_owner_id
                     && old.root() == allocation_root(&a)
                     && old.allocation.root_charge_gi_b == a.root_charge_gi_b
-                    && old.allocation.cpu_count == a.cpu_count
-                    && old.allocation.memory_mi_b == a.memory_mi_b,
+                    && (cold_resize
+                        || (old.allocation.cpu_count == a.cpu_count
+                            && old.allocation.memory_mi_b == a.memory_mi_b)),
                 SandboxErrorCode::VmSizeMismatch,
                 "retained allocation differs"
             );
@@ -581,8 +605,15 @@ impl HostJournal {
                     .is_some_and(|p| p.name == a.storage_pool_name),
                 "bound allocation missing implicit ceiling; restore original journal"
             );
+            let replace_stopped_cold = next.roots.get(&r.sandbox_id).is_some_and(|old| {
+                r.kind == "sandbox.reconnect"
+                    && !old.live
+                    && r.generation > old.generation
+                    && old.root() == allocation_root(a)
+                    && old.allocation.root_charge_gi_b == a.root_charge_gi_b
+            });
             if matches!(r.kind.as_str(), "sandbox.create" | "sandbox.reconnect")
-                && !next.roots.contains_key(&r.sandbox_id)
+                && (!next.roots.contains_key(&r.sandbox_id) || replace_stopped_cold)
                 && !next
                     .deleted
                     .get(&r.sandbox_id)
@@ -602,7 +633,8 @@ impl HostJournal {
                     },
                 );
             }
-            if super::confirmed_release(&r.kind, r.state, r.result.as_ref())
+            if (super::confirmed_release(&r.kind, r.state, r.result.as_ref())
+                || failed_cold_launch(&state.leases, r))
                 && let Some(root) = next.roots.get_mut(&r.sandbox_id)
                 && root.generation <= r.generation
                 && root.root() == allocation_root(a)

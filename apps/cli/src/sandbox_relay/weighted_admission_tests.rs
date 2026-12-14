@@ -471,3 +471,141 @@ fn receipt_only_unknown_create_faces_lowered_caps_after_restart() {
         assert_eq!(slots.memory_held_mib().unwrap(), 4416);
     }
 }
+
+#[test]
+fn cold_resize_pinned_allows_stopped_root_grow_shrink_and_refuses_live() {
+    let mut slots = crate::sandbox_relay::test_support::admission(16, test_capacity());
+    let mut create = dispatch("create-1", 1, Some(VmSize::new(2, 1024).unwrap()));
+    create.sandbox_id = "sbx-resize".into();
+    let create = crate::sandbox_relay::test_support::pinned_dispatch(&create);
+    slots.try_acquire_pinned(&create).unwrap();
+    slots.finish_allocation("sbx-resize", "create-1", OperationState::Succeeded);
+
+    let mut grow = dispatch("grow-live", 2, Some(VmSize::new(4, 4096).unwrap()));
+    grow.sandbox_id = "sbx-resize".into();
+    grow.kind = "sandbox.reconnect".into();
+    let grow = crate::sandbox_relay::test_support::pinned_dispatch(&grow);
+    assert_eq!(
+        slots.try_acquire_pinned(&grow),
+        Err(SandboxErrorCode::VmSizeMismatch),
+        "warm resize while live must be refused"
+    );
+
+    slots.release_confirmed("sbx-resize");
+    let mut cold_grow = grow.clone();
+    cold_grow.operation_id = "grow-cold".into();
+    slots.try_acquire_pinned(&cold_grow).unwrap();
+    slots.finish_allocation("sbx-resize", "grow-cold", OperationState::Succeeded);
+    assert_eq!(slots.memory_held_mib().unwrap(), 4416);
+
+    slots.release_confirmed("sbx-resize");
+    let mut shrink = dispatch("shrink-cold", 3, Some(VmSize::new(1, 512).unwrap()));
+    shrink.sandbox_id = "sbx-resize".into();
+    shrink.kind = "sandbox.reconnect".into();
+    let shrink = crate::sandbox_relay::test_support::pinned_dispatch(&shrink);
+    slots.try_acquire_pinned(&shrink).unwrap();
+    slots.finish_allocation("sbx-resize", "shrink-cold", OperationState::Succeeded);
+    assert_eq!(slots.memory_held_mib().unwrap(), 832);
+}
+
+#[test]
+fn failed_cold_reconnect_clears_root_live_so_subsequent_shrink_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let initial = VmSize::new(2, 2048).unwrap();
+    {
+        let j = journal(dir.path());
+        let create = dispatch("c1", 1, Some(initial));
+        j.record_intent(&intent_from_dispatch(&j, &binding(), &create))
+            .unwrap();
+        j.accept_lease(&create).unwrap();
+        j.record_effect(&create.operation_id).unwrap();
+        j.record_result(
+            &create.operation_id,
+            OperationState::Succeeded,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let stop: OperationDispatch = serde_json::from_value(serde_json::json!({
+            "sandboxOwnerId": "owner",
+            "operationId": "s1",
+            "sandboxId": "a",
+            "kind": "sandbox.stop",
+            "allocation": crate::sandbox_relay::test_support::allocation(),
+            "generation": 1,
+            "attempt": 1,
+            "idempotencyKey": "s1",
+            "bodyHash": "a".repeat(64)
+        }))
+        .unwrap();
+        let stop = crate::sandbox_relay::test_support::pinned_dispatch(&stop);
+        j.record_intent(&intent_from_dispatch(&j, &binding(), &stop))
+            .unwrap();
+        j.record_result(
+            &stop.operation_id,
+            OperationState::Succeeded,
+            Some(serde_json::json!({ "state": "stopped" })),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut grow = dispatch("r1", 2, Some(VmSize::new(4, 4096).unwrap()));
+        grow.kind = "sandbox.reconnect".into();
+        if let Some(a) = &mut grow.allocation {
+            a.cpu_count = 4;
+            a.charged_vcpu = 4;
+            a.memory_mi_b = 4096;
+            a.charged_memory_mi_b = 4416;
+        }
+        let grow = crate::sandbox_relay::test_support::pinned_dispatch(&grow);
+        j.record_intent(&intent_from_dispatch(&j, &binding(), &grow))
+            .unwrap();
+        j.record_effect(&grow.operation_id).unwrap();
+        j.record_result(
+            &grow.operation_id,
+            OperationState::Failed,
+            None,
+            Some(SandboxErrorCode::GuestUnavailable),
+            None,
+        )
+        .unwrap();
+        assert!(!j.retained_roots()["a"].live);
+        assert_eq!(
+            (
+                j.retained_roots()["a"].allocation.cpu_count,
+                j.retained_roots()["a"].allocation.memory_mi_b
+            ),
+            (4, 4096)
+        );
+
+        let mut shrink = dispatch("r2", 3, Some(VmSize::new(1, 512).unwrap()));
+        shrink.kind = "sandbox.reconnect".into();
+        if let Some(a) = &mut shrink.allocation {
+            a.cpu_count = 1;
+            a.charged_vcpu = 1;
+            a.memory_mi_b = 512;
+            a.charged_memory_mi_b = 832;
+        }
+        let shrink = crate::sandbox_relay::test_support::pinned_dispatch(&shrink);
+        j.record_intent(&intent_from_dispatch(&j, &binding(), &shrink))
+            .unwrap();
+        j.accept_lease(&shrink).unwrap();
+    }
+    {
+        let reopened = journal(dir.path());
+        assert!(reopened.retained_roots().contains_key("a"));
+        reopened
+            .record_result(
+                "r2",
+                OperationState::Failed,
+                None,
+                Some(SandboxErrorCode::GuestUnavailable),
+                None,
+            )
+            .unwrap();
+        assert!(!reopened.retained_roots()["a"].live);
+    }
+    let reopened_after_fail = journal(dir.path());
+    assert!(!reopened_after_fail.retained_roots()["a"].live);
+}

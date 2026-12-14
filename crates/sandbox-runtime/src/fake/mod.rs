@@ -723,7 +723,11 @@ impl FakeState {
             crate::ReadinessMode::Standard,
         )?;
         let sandbox = self.require_sandbox(&request.sandbox_id)?;
-        self.verify_size(&request.sandbox_id, request.vm_size)?;
+        if sandbox.state == SandboxLifecycleState::Ready {
+            self.verify_size(&request.sandbox_id, request.vm_size)?;
+        } else {
+            crate::resources::validate_vm_size(request.vm_size)?;
+        }
         self.policy_ready(
             &request.sandbox_id,
             sandbox.state == SandboxLifecycleState::Ready,
@@ -743,6 +747,8 @@ impl FakeState {
             .with_readiness_reason(sandbox_protocol::ReadinessFailureReason::GuestCheck));
         }
         if sandbox.state != SandboxLifecycleState::Ready {
+            self.sandbox_sizes
+                .insert(request.sandbox_id.clone(), request.vm_size);
             self.boot_qemu(&request.sandbox_id);
         }
         self.guest_sudo_step(
@@ -4895,6 +4901,80 @@ mod tests {
             assert_eq!(kill.sandbox.state, SandboxLifecycleState::Deleted);
             assert_eq!(runtime.query_sandbox("absent", None, None).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn stopped_reconnect_allows_grow_and_shrink_while_ready_refuses() {
+        let runtime = FakeRuntime::new();
+        let req = crate::CreateSandboxRequest::for_test("sbx-resize", "create-key");
+        runtime.create_fixture(&req).unwrap();
+        let mut reconnect = ReconnectSandboxRequest {
+            sandbox_id: req.sandbox_id.clone(),
+            instance_name: req.instance_name.clone(),
+            operation_id: "op-warm".into(),
+            idempotency_key: "warm-key".into(),
+            vm_size: sandbox_protocol::VmSize::new(4, 4096).unwrap(),
+            template_fingerprint: req.template_digest.clone(),
+            architecture: req.architecture.clone(),
+            lease: req.lease.clone(),
+            egress_policy: None,
+            egress_policy_hash: None,
+            egress_admission: crate::egress::EgressAdmission::PERMITTED,
+            guest_sudo: false,
+            nested_virt: false,
+            guest: req.guest.clone(),
+        };
+        let err = runtime.reconnect_fixture(&reconnect).unwrap_err();
+        assert_eq!(err.code, SandboxErrorCode::VmSizeMismatch);
+
+        runtime
+            .stop_sandbox(&StopSandboxRequest {
+                template_fingerprint: req.template_digest.clone(),
+                sandbox_id: req.sandbox_id.clone(),
+                instance_name: req.instance_name.clone(),
+                operation_id: "op-stop-1".into(),
+                idempotency_key: "stop-1".into(),
+            })
+            .unwrap();
+        let mut bad_sudo = reconnect.clone();
+        bad_sudo.operation_id = "op-bad-sudo".into();
+        bad_sudo.idempotency_key = "bad-sudo".into();
+        bad_sudo.guest_sudo = true;
+        bad_sudo.vm_size = sandbox_protocol::VmSize::new(8, 8192).unwrap();
+        assert_eq!(
+            runtime.reconnect_fixture(&bad_sudo).unwrap_err().code,
+            SandboxErrorCode::GuestUnavailable
+        );
+        assert_eq!(
+            runtime
+                .state
+                .lock()
+                .unwrap()
+                .sandbox_sizes
+                .get(&req.sandbox_id)
+                .copied(),
+            Some(req.vm_size),
+            "refused stopped reconnect must not overwrite recorded VM size"
+        );
+        reconnect.operation_id = "op-cold-grow".into();
+        reconnect.idempotency_key = "cold-grow".into();
+        let grown = runtime.reconnect_fixture(&reconnect).unwrap();
+        assert_eq!(grown.sandbox.state, SandboxLifecycleState::Ready);
+
+        runtime
+            .stop_sandbox(&StopSandboxRequest {
+                template_fingerprint: req.template_digest.clone(),
+                sandbox_id: req.sandbox_id.clone(),
+                instance_name: req.instance_name.clone(),
+                operation_id: "op-stop-2".into(),
+                idempotency_key: "stop-2".into(),
+            })
+            .unwrap();
+        reconnect.operation_id = "op-cold-shrink".into();
+        reconnect.idempotency_key = "cold-shrink".into();
+        reconnect.vm_size = sandbox_protocol::VmSize::new(1, 512).unwrap();
+        let shrunk = runtime.reconnect_fixture(&reconnect).unwrap();
+        assert_eq!(shrunk.sandbox.state, SandboxLifecycleState::Ready);
     }
 }
 
