@@ -476,7 +476,10 @@ fn true_probe_invocations(log: &Path) -> usize {
 }
 
 fn assert_query_contract(log: &Path, project: &str) {
-    let lines = query_invocations(log);
+    let lines: Vec<_> = query_invocations(log)
+        .into_iter()
+        .filter(|line| line != "query --help")
+        .collect();
     assert!(
         !lines.is_empty(),
         "expected query invocations for project `{project}`: {}",

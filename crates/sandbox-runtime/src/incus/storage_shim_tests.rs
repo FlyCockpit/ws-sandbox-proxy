@@ -564,7 +564,7 @@ if args[:1]==['profile'] and (base/'profile-extra.json').exists():
     rn=text('profile-root-name','root'); profiles[0]['devices'][rn].update(obj('profile-extra.json',{}))
     print(json.dumps(profiles)); sys.exit(out.returncode)
 if args[:1] == ['query']:
-    url=next(a for a in args if a.startswith('/1.0'))
+    url=next((a for a in args if a.startswith('/1.0')), '')
     path=urlsplit(url).path
     if path.startswith('/1.0/projects/'):
         emit(obj('project.json',{'config':{'features.profiles':'false','features.images':'false','features.storage.volumes':'true'}}))
@@ -1172,8 +1172,9 @@ fn create_and_cold_reconnect_spawn_counts() {
         .create_sandbox_on_storage(&request, &root)
         .expect("create");
     // 137 + 5 for the SSH readiness step (its own enforcement-verified
-    // section: 4 reads, plus the helper exec).
-    counts(&log, "create", 142);
+    // section: 4 reads, plus the helper exec) + 1 for the conditional-query
+    // CLI check in egress_support.
+    counts(&log, "create", 143);
     runtime
         .stop_sandbox(&crate::StopSandboxRequest {
             template_fingerprint: request.template_digest.clone(),
