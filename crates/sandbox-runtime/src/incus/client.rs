@@ -2237,7 +2237,7 @@ impl IncusClient {
         self.refresh_binding_metadata(bound).map(|(bound, _)| bound)
     }
 
-    fn refresh_binding_metadata(
+    pub(super) fn refresh_binding_metadata(
         &self,
         bound: &BoundInstance,
     ) -> Result<(BoundInstance, serde_json::Value), RuntimeError> {
@@ -4148,6 +4148,12 @@ impl IncusClient {
         name: &str,
     ) -> Result<sandbox_protocol::VmSize, RuntimeError> {
         let metadata = self.query_raw(&instance_query_url(name, &self.project)?)?;
+        Self::configured_vm_size_from_metadata(&metadata)
+    }
+
+    pub(super) fn configured_vm_size_from_metadata(
+        metadata: &serde_json::Value,
+    ) -> Result<sandbox_protocol::VmSize, RuntimeError> {
         let config = metadata
             .get("expanded_config")
             .or_else(|| metadata.get("config"))

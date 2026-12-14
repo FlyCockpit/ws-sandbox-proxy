@@ -2612,7 +2612,7 @@ impl IncusKvmRuntime {
                     // The existing VM's NIC must provably sit on the sandbox
                     // bridge before it is started again. The binding is
                     // refreshed immediately before any NIC mutation.
-                    let bound = client.refresh_binding(&bound)?;
+                    let (bound, metadata) = client.refresh_binding_metadata(&bound)?;
                     client.ensure_instance_egress_device(bound.name(), &plan)?;
                     // Adoption retires the provisioning write-ahead record —
                     // only AFTER the NIC is verifiably enforced: a repair or
@@ -2624,7 +2624,8 @@ impl IncusKvmRuntime {
                     })?;
                     client.config_set(&bound, "user.flycockpit.lease", &lease)?;
                     if bound.is_stopped()
-                        && client.configured_vm_size(bound.name())? != request.vm_size
+                        && IncusClient::configured_vm_size_from_metadata(&metadata)?
+                            != request.vm_size
                     {
                         client.config_set(
                             &bound,

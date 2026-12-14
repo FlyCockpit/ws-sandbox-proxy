@@ -317,36 +317,77 @@ fn existing_vm_refusals_are_unknown_in_both_power_states() {
             );
             assert_eq!(error.state(), OperationState::UnknownOutcome);
             // A reconnect does not compare a new create idempotency key.
-            if refusal != "create-key" {
-                let error = runtime
-                    .reconnect_fixture(&ReconnectSandboxRequest {
-                        vm_size: create.vm_size,
-                        lease: create.lease.clone(),
-                        template_fingerprint: create.template_digest.clone(),
-                        architecture: create.architecture.clone(),
-                        guest: create.guest.clone(),
-                        sandbox_id: create.sandbox_id.clone(),
-                        instance_name: create.instance_name.clone(),
-                        operation_id: "reconnect".into(),
-                        idempotency_key: "reconnect".into(),
-                        egress_policy: None,
-                        egress_policy_hash: None,
-                        egress_admission: crate::egress::EgressAdmission::PERMITTED,
-                        guest_sudo: false,
-                        nested_virt: false,
-                    })
-                    .unwrap_err();
+            if refusal == "create-key" {
+                assert_eq!(
+                    runtime.sandbox_inventory().unwrap(),
+                    before,
+                    "refusal must not mutate the VM"
+                );
+                continue;
+            }
+            let reconnect = ReconnectSandboxRequest {
+                vm_size: create.vm_size,
+                lease: create.lease.clone(),
+                template_fingerprint: create.template_digest.clone(),
+                architecture: create.architecture.clone(),
+                guest: create.guest.clone(),
+                sandbox_id: create.sandbox_id.clone(),
+                instance_name: create.instance_name.clone(),
+                operation_id: "reconnect".into(),
+                idempotency_key: "reconnect".into(),
+                egress_policy: None,
+                egress_policy_hash: None,
+                egress_admission: crate::egress::EgressAdmission::PERMITTED,
+                guest_sudo: false,
+                nested_virt: false,
+            };
+            if refusal == "size" && stopped {
+                assert_eq!(
+                    runtime.sandbox_inventory().unwrap(),
+                    before,
+                    "create refusal must not mutate the VM"
+                );
+                let invalid = ReconnectSandboxRequest {
+                    vm_size: sandbox_protocol::VmSize {
+                        cpu_count: 0,
+                        memory_mi_b: 1024,
+                    },
+                    operation_id: "reconnect-invalid".into(),
+                    idempotency_key: "reconnect-invalid".into(),
+                    ..reconnect.clone()
+                };
+                let invalid_err = runtime.reconnect_fixture(&invalid).unwrap_err();
+                assert_eq!(invalid_err.code, SandboxErrorCode::ProtocolError);
+                assert!(matches!(invalid_err, crate::EffectError::Unknown(_)));
+                assert_eq!(invalid_err.state(), OperationState::UnknownOutcome);
+                assert_eq!(
+                    runtime.sandbox_inventory().unwrap(),
+                    before,
+                    "invalid size refusal must not mutate the VM"
+                );
+
+                let resized = runtime.reconnect_fixture(&reconnect).unwrap();
+                assert_eq!(resized.sandbox.state, SandboxLifecycleState::Ready);
+                let after = runtime.sandbox_inventory().unwrap();
+                assert_eq!(after.len(), 1);
+                assert_eq!(after[0].state, SandboxLifecycleState::Ready);
+                assert_eq!(
+                    after[0].configured_size,
+                    crate::ConfiguredSize::Configured(create.vm_size)
+                );
+            } else {
+                let error = runtime.reconnect_fixture(&reconnect).unwrap_err();
                 assert!(
                     matches!(error, crate::EffectError::Unknown(_)),
                     "{refusal}, stopped={stopped}: {error:?}"
                 );
                 assert_eq!(error.state(), OperationState::UnknownOutcome);
+                assert_eq!(
+                    runtime.sandbox_inventory().unwrap(),
+                    before,
+                    "refusal must not mutate the VM"
+                );
             }
-            assert_eq!(
-                runtime.sandbox_inventory().unwrap(),
-                before,
-                "refusal must not mutate the VM"
-            );
         }
     }
 }
