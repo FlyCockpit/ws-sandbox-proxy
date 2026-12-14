@@ -268,7 +268,7 @@ export function launchCredentialSpec(
  * and a system stop/kill's `credentialTeardown: "system"` ride the dispatch
  * verbatim; anything else on the payload is a producer bug.
  */
-export function teardownCredentialCapture(
+function teardownCredentialCapture(
   kind: string,
   payload: Record<string, unknown>,
 ): { credentialCapture?: "skip"; credentialTeardown?: "system" } {

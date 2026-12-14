@@ -17,9 +17,9 @@ use rustls::pki_types::{CertificateDer, pem::PemObject};
 /// retained).
 pub const EXPECTED_KX_GROUPS: [rustls::NamedGroup; 4] = [
     rustls::NamedGroup::X25519MLKEM768,
+    rustls::NamedGroup::secp384r1,
     rustls::NamedGroup::X25519,
     rustls::NamedGroup::secp256r1,
-    rustls::NamedGroup::secp384r1,
 ];
 
 static CRYPTO_PROVIDER: OnceLock<Result<Arc<CryptoProvider>, String>> = OnceLock::new();

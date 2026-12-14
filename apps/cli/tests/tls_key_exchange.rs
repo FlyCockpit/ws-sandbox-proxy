@@ -22,9 +22,9 @@ const CODEPOINT_SECP256R1: u16 = 0x0017;
 const CODEPOINT_SECP384R1: u16 = 0x0018;
 const EXPECTED_GROUP_CODEPOINTS: [u16; 4] = [
     CODEPOINT_X25519MLKEM768,
+    CODEPOINT_SECP384R1,
     CODEPOINT_X25519,
     CODEPOINT_SECP256R1,
-    CODEPOINT_SECP384R1,
 ];
 const X25519MLKEM768_CLIENT_SHARE_LEN: usize = 1216;
 const X25519_CLIENT_SHARE_LEN: usize = 32;
@@ -86,7 +86,7 @@ fn classical_only_provider() -> Arc<rustls::crypto::CryptoProvider> {
             .iter()
             .map(|g| u16::from(g.name()))
             .collect::<Vec<_>>(),
-        vec![CODEPOINT_X25519, CODEPOINT_SECP256R1, CODEPOINT_SECP384R1]
+        vec![CODEPOINT_SECP384R1, CODEPOINT_X25519, CODEPOINT_SECP256R1]
     );
     Arc::new(provider)
 }
@@ -493,14 +493,14 @@ fn full_tls_1_3_round_trip_negotiates_hybrid_and_falls_back_to_classical() {
             "hybrid client <-> classical-only server",
             hybrid_client,
             classical_server_config(),
-            NamedGroup::X25519,
+            NamedGroup::secp384r1,
             true,
         ),
         (
             "classical-only client <-> hybrid server",
             classical_client,
             hybrid_server_config(),
-            NamedGroup::X25519,
+            NamedGroup::secp384r1,
             false,
         ),
     ];
@@ -579,7 +579,7 @@ fn ureq_http_agent_offers_x25519mlkem768_first_and_negotiates_hybrid_and_classic
     let (_dir, trust) = trust_test_ca();
     for (server_cfg, expected_group) in [
         (hybrid_server_config(), NamedGroup::X25519MLKEM768),
-        (classical_server_config(), NamedGroup::X25519),
+        (classical_server_config(), NamedGroup::secp384r1),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -629,7 +629,7 @@ fn tungstenite_ws_connector_offers_x25519mlkem768_first_and_negotiates_hybrid_an
 
     for (server_cfg, expected_group) in [
         (hybrid_server_config(), NamedGroup::X25519MLKEM768),
-        (classical_server_config(), NamedGroup::X25519),
+        (classical_server_config(), NamedGroup::secp384r1),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -732,7 +732,7 @@ fn connect_client_connect_offers_x25519mlkem768_first_and_negotiates_hybrid_and_
 
     for (server_cfg, expected_group) in [
         (hybrid_server_config(), NamedGroup::X25519MLKEM768),
-        (classical_server_config(), NamedGroup::X25519),
+        (classical_server_config(), NamedGroup::secp384r1),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -805,7 +805,7 @@ fn daemon_idle_http_agent_and_credential_proxy_offer_x25519mlkem768_first() {
 
     for (server_cfg, expected_group) in [
         (hybrid_server_config(), NamedGroup::X25519MLKEM768),
-        (classical_server_config(), NamedGroup::X25519),
+        (classical_server_config(), NamedGroup::secp384r1),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

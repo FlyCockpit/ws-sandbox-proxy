@@ -1,4 +1,4 @@
-FROM node:26.13.1-trixie-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS base
+FROM node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS base
 LABEL org.opencontainers.image.licenses="MIT"
 
 # Runtime base: OpenSSL for Prisma, bash for guarded commands, tini for PID 1,
@@ -274,7 +274,7 @@ RUN mkdir -p /app/.data/transfers /app/.data/transfers.build-context \
   && chown node:node /app/.data /app/.data/transfers /app/.data/transfers.build-context \
   && chmod 700 /app/.data /app/.data/transfers /app/.data/transfers.build-context
 
-# Drop privileges. The `node` user (uid 1000) ships in node:26.13.1-trixie-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc. The
+# Drop privileges. The `node` user (uid 1000) ships in node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389. The
 # server writes only its private transfer volume under /app; the entrypoint's writes go to /tmp
 # (temporary backup staging) and the /backups mount, and to
 # Postgres over the network, so no chown of /app is needed.

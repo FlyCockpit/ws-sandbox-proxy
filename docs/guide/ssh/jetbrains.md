@@ -25,7 +25,7 @@ provides.
   ([network egress](../network.md)).
 - You trust the sandbox's contents: Gateway runs code from the remote side
   and acts on what it sends ([Trust toward your
-  machine](../connect.md#ssh)).
+machine](../connect.md#ssh)).
 
 ## Connect
 

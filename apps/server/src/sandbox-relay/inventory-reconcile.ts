@@ -2338,7 +2338,7 @@ export async function recordHostAdmission(
  * capability at hello reports its cache at admission); otherwise the host
  * never takes part in image distribution on this connection.
  */
-export function admittedImageFeatures(
+function admittedImageFeatures(
   stored: Prisma.JsonValue | null,
   admission: ImageAdmissionV11 | undefined,
 ): (ImageCapabilitiesV11 & { captureStorageMarkers: string[] }) | null {

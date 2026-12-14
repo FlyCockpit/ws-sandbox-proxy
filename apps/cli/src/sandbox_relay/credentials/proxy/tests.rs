@@ -1878,14 +1878,14 @@ fn the_watchdog_cuts_a_socket_at_the_deadline() {
 
 /// The production credential-proxy `TlsConnector` offers `X25519MLKEM768`
 /// (`0x11ec`) first, negotiates it with a hybrid upstream, and falls back to
-/// `X25519` with a classical-only upstream.
+/// `secp384r1` with a classical-only upstream.
 #[test]
 fn tls_connector_offers_x25519mlkem768_first_and_negotiates_hybrid_and_classical() {
     use std::io::Read as _;
 
     for (hybrid_server, expected_group) in [
         (true, rustls::NamedGroup::X25519MLKEM768),
-        (false, rustls::NamedGroup::X25519),
+        (false, rustls::NamedGroup::secp384r1),
     ] {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         if !hybrid_server {

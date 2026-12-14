@@ -217,8 +217,8 @@ test("Compose preserves spool/drain, pins PG18/Valkey9, and wires the opt-in sch
       /schema-apply|db-applier|APPLY_SCHEMA|WAIT_FOR_SCHEMA|service_completed_successfully/,
     );
     assert.doesNotMatch(compose, /^\s+(ports|container_name):/m);
-    assert.match(compose, /image: docker.io\/library\/postgres:18.6-trixie@sha256:/);
-    assert.match(compose, /image: docker.io\/valkey\/valkey:9.1.3-alpine@sha256:/);
+    assert.match(compose, /image: docker.io\/library\/postgres:18\.7-trixie@sha256:/);
+    assert.match(compose, /image: docker.io\/valkey\/valkey:9\.2\.2-alpine@sha256:/);
     assert.match(compose, /postgres-data:\/var\/lib\/postgresql/);
     assert.match(compose, /--maxmemory-policy", "noeviction"/);
     const server = block(compose, "server");

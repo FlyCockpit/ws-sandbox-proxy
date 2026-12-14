@@ -51,10 +51,16 @@ overrides:
   # vite-plugin-pwa>workbox-build>...>ejs>jake>filelist>minimatch@5, and the v2
   # line has no fix for GHSA-mh99-v99m-4gvg (2.1.2 is its final release, still in
   # the advisory's <=5.0.7 range). filelist only calls `minimatch.match`, which
-  # minimatch 10 still exports from its CommonJS build, so lifting that one
-  # consumer to v10 removes the vulnerable v2 copy instead of suppressing it.
-  "filelist>minimatch": ^10.2.5
-  # Pin one patched Kysely release within better-auth 1.7.29's supported
+  # minimatch 11 still exports from its CommonJS build, so lifting that one
+  # consumer to v11 removes both the vulnerable v2 brace-expansion copy and
+  # minimatch <11.0.10 (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4).
+  "filelist>minimatch": ">=11.0.10 <12"
+  # GHSA-3g3m-2fjr-6pw4, GHSA-c6wh-w8c3-cv3g, and GHSA-hp5p-9wvv-f553 require glob >=14.0.8.
+  # workbox-build@7.4.1 still requests glob@^11.x (which also pulls minimatch@10).
+  "workbox-build>glob": ">=14.0.8 <15"
+  # GHSA-3924-r96c-gp9w requires minimatch >=11.0.10 (reached via eslint@10.16.0).
+  minimatch@>=11.0.6 <11.0.10: ">=11.0.10 <12"
+  # Pin one patched Kysely release within better-auth 1.7.30's supported
   # ^0.28.17 || ^0.29.0 peer range. Multiple copies split @better-auth/core's
   # plugin types. Kysely is used only transitively through better-auth here.
   kysely: 0.29.8
@@ -91,24 +97,24 @@ allowBuilds:
 # Catalog: single-version deps shared across workspace packages.
 # Bump versions HERE, not in individual package.json files.
 catalog:
-  "@better-auth/mcp": 1.7.29
-  "@better-auth/cimd": 1.7.29
-  "@better-auth/oauth-provider": 1.7.29
+  "@better-auth/mcp": 1.7.30
+  "@better-auth/cimd": 1.7.30
+  "@better-auth/oauth-provider": 1.7.30
   "@modelcontextprotocol/server": 2.4.0
   "@modelcontextprotocol/client": 2.4.0
-  "@better-auth/utils": 0.5.1
+  "@better-auth/utils": 0.5.2
   pg: ^8.23.1
-  "@babel/parser": 8.1.0
+  "@babel/parser": 8.1.5
   dotenv: ^18.0.10
   zod: ^4.6.7
   "@types/node": ^26.6.6
   "@types/ws": ^8.18.2
   hono: ^4.13.17
-  "@orpc/server": ^1.16.2
-  "@orpc/openapi": ^1.16.2
-  "@orpc/zod": ^1.16.2
-  better-auth: 1.7.29
-  lucide-react: ^1.70.0
+  "@orpc/server": ^1.17.3
+  "@orpc/openapi": ^1.17.3
+  "@orpc/zod": ^1.17.3
+  better-auth: 1.7.30
+  lucide-react: ^1.88.0
   next-themes: ^0.4.6
   react: ^19.3.1
   react-dom: ^19.3.1
@@ -116,45 +122,45 @@ catalog:
   "@prisma/client": ^7.10.1
   # Keep the Prisma CLI and client on the same stable release.
   prisma: ^7.10.1
-  "@orpc/client": ^1.16.2
-  "@orpc/tanstack-query": ^1.16.2
+  "@orpc/client": ^1.17.3
+  "@orpc/tanstack-query": ^1.17.3
   "@types/react": ^19.3.0
   "@types/react-dom": ^19.3.0
   tailwindcss: ^4.3.5
   typescript: ^7.0.2
-  vite: 8.3.7
-  "@vitejs/plugin-react": ^6.3.0
+  vite: 8.4.1
+  "@vitejs/plugin-react": ^6.3.1
   postcss: ^8.5.32
   "@tanstack/react-form": ^1.33.5
-  "@tanstack/react-query": ^5.107.1
-  "@tanstack/react-query-devtools": ^5.107.1
-  "@tanstack/react-router": 1.170.46
-  "@tanstack/react-router-devtools": ^1.167.3
+  "@tanstack/react-query": ^5.108.6
+  "@tanstack/react-query-devtools": ^5.108.6
+  "@tanstack/react-router": 1.171.0
+  "@tanstack/react-router-devtools": ^1.167.5
   "@tanstack/react-router-ssr-query": ^1.167.3
-  "@tanstack/react-start": 1.169.5
+  "@tanstack/react-start": 1.170.1
   tsx: ^4.23.15
   vitest: ^5.1.0
   ws: ^8.23.0
   vitest-mock-extended: ^6.0.0
   "@testing-library/react": 16.3.3
-  "@testing-library/user-event": 14.6.8
-  jsdom: 31.0.0
-  rate-limiter-flexible: ^11.4.0
-  nodemailer: ^10.4.0
+  "@testing-library/user-event": 14.6.14
+  jsdom: 31.0.1
+  rate-limiter-flexible: ^11.7.1
+  nodemailer: ^10.6.4
   "@types/nodemailer": ^8.0.2
-  bullmq: ^6.7.2
-  ioredis: ^6.0.0
-  tsdown: ^0.23.7
-  "@aws-sdk/client-s3": ^3.1164.0
-  "@aws-sdk/s3-request-presigner": ~3.1164.0
-  i18next: ^27.0.1
+  bullmq: ^6.7.13
+  ioredis: ^6.1.1
+  tsdown: ^0.23.8
+  "@aws-sdk/client-s3": ^3.1185.0
+  "@aws-sdk/s3-request-presigner": ~3.1185.0
+  i18next: ^27.2.11
   react-i18next: ^18.0.1
   i18next-browser-languagedetector: ^8.3.0
-  openai: ^7.53.0
-  "@anthropic-ai/sdk": ^1.6.0
+  openai: ^7.71.0
+  "@anthropic-ai/sdk": ^1.17.0
   qrcode.react: ^4.2.0
-  "@fontsource-variable/inter": ^5.3.0
-  tailwind-merge: ^3.7.0
+  "@fontsource-variable/inter": ^5.3.1
+  tailwind-merge: ^3.7.3
   # Browser terminal: lazy-loaded on explicit attach only.
   "@xterm/xterm": 6.0.0
   "@xterm/addon-fit": 0.11.0
