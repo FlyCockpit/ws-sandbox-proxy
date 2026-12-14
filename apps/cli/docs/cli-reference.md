@@ -348,6 +348,24 @@ wssp sandbox start [OPTIONS] <ID>
 | `--json` | Emit JSON instead of human-readable text |  |
 | `--timeout <DUR>` | New lease, counted from when the start is accepted: `30m`, `2h`, `1d` (`0`: no lease timer where policy allows it). Later starts reuse it. Default: the sandbox's remembered lease (the latest one its create, a start or a renewal set) |  |
 
+### `wssp sandbox resize`
+
+Resize a sandbox's vCPU or memory (stops if running, then cold-starts).
+
+```text
+wssp sandbox resize [OPTIONS] <ID>
+```
+
+| Argument | Description | Notes |
+| --- | --- | --- |
+| `<ID>` | Sandbox id or exact name | required |
+| `--cpu <N>` | Target vCPU count (1–32) |  |
+| `--memory <MiB>` | Target memory in MiB (512–65536 in 256 MiB steps) |  |
+| `--timeout <DUR>` | New lease, counted from when the resize start is accepted: `30m`, `2h`, `1d` (`0`: no lease timer where policy allows it) |  |
+| `--use-any-host` | Offload and restore onto any eligible host if the current host lacks capacity |  |
+| `--wait` | Wait until the operation finishes and the sandbox is READY again |  |
+| `--json` | Emit JSON instead of human-readable text |  |
+
 ### `wssp sandbox destroy`
 
 Destroy a sandbox and its disk.
