@@ -138,7 +138,7 @@
     "@wssp/config": "workspace:*",
     "knip": "^6.53.0",
     "lefthook": "^2.3.1",
-    "oxlint": "1.96.0",
+    "oxlint": "1.97.0",
     "pg": "catalog:",
     "react-doctor": "^0.9.22",
     "tree-sitter-bash": "0.25.1",
