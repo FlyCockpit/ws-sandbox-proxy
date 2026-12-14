@@ -4,18 +4,30 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+## 1.8.0 - 2026-12-14
+
 ### Upgrade notes
 
-- **Breaking (Incus hosts):** upgrade the Incus daemon and CLI to 7.4 or later before updating the wssp daemon. Network policy updates now require streamed request bodies and conditional ACL writes.
+- **Breaking (Incus hosts):** upgrade the Incus daemon and CLI to 7.4 or later before updating the `wssp` daemon. Network policy updates now require streamed request bodies and conditional ACL writes.
+- **Breaking (host relay): upgrade the server and every host daemon together.** A 1.8.0 server refuses workload registration from older daemons, including 1.7.1, and tells them to update `wssp` to 1.8.0 or newer. Upgrade hosts by hand in the same maintenance window (`curl ... /install.sh | sh`, then `wssp host service install` or `systemctl --user reload wssp-host`). No guard reinstall is needed.
+- **Upgrade the server first.** This release adds no new database migrations.
+- **Rollback:** a 1.7.1 server starts on this database. However, once a 1.8.0 host daemon records a sandbox create or cold resize (`coldPending` in the local host journal), a 1.7.1 daemon rejects that unknown field on startup; rolling a host back to 1.7.1 requires draining and resetting its local host journal first.
 
 ### Security
 
 - An MCP tool result is withheld when part of the calling credential's grant is removed while the call runs, also when another account removes it. This covers a shared pool deleted by its owner (directly, or with the owner's account), a share removed, a selected host deleted, and a selected CLI login deleted. Retry the call.
+- Upgraded `valkey/valkey` (`9.2.2-alpine`, patching 8 Valkey CVEs), `better-auth` (`1.7.30`), `glob` (`>=14.0.8`), and `minimatch` (`>=11.0.10`), clearing the reported `glob` and `minimatch` advisories.
+
+### Added
+
+- Cold sandbox VM resizing (`cpuCount` and `memoryMiB`, both grow and shrink within host limits) across the relay, `/v1/sandboxes/{id}/reconnect` and `/v1/sandboxes/{id}/resize`, `@wssp/sdk` (`sandboxes.resize()`), and CLI (`wssp sandbox resize`), including opt-in cross-host offload-and-restore fallback (`useAnyHost` / `--use-any-host`).
 
 ### Changed
 
 - Sandbox details, host details, and pools use keyboard-accessible tabs. Detail tabs support direct links, and live terminals stay connected when you switch tabs.
 - `@wssp/sdk` drops fields it does not know from server responses, error responses and webhook payloads, so a field a newer server adds no longer breaks an older SDK. Known fields are still checked: a wrong type or a missing required field still fails, and unknown enum values are handled as before. Where a response can take several shapes without a tag field (pool members, operation status), a field that another of those shapes declares is never dropped, so such a response still fails.
+- Simplified relay framing, bounded request handling, and host capability gates (collapsing always-on capability flags behind the Incus 7.4 floor).
+- Refreshed npm, Cargo (`nix 0.32.0`, `rustls 0.23.48`, `ureq 3.6.0`), Docker (`node 26.14.0`, `postgres 18.7`, `mailpit 1.34.1`, `caddy`), and GitHub Actions dependencies.
 
 ## 1.7.1 - 2026-12-12
 

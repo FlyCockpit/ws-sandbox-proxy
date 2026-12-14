@@ -3625,10 +3625,10 @@ function allocationFixture() {
   };
 }
 
-it("accepts the 1.7.1 workload hello with preview tunnels enabled", async () => {
+it("accepts a current workload hello carrying legacy additive fields with preview tunnels enabled", async () => {
   const host = socket();
   const hello = JSON.parse(helloFrame("host-1"));
-  hello.daemon.version = "1.7.1";
+  hello.daemon.version = SERVER_VERSION;
   hello.daemon.incusVersion = "7.7";
   Object.assign(hello.daemon.capabilities, {
     bootIdentity: 1,
