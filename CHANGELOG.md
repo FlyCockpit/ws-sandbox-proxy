@@ -8,7 +8,7 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ### Upgrade notes
 
-- **No database migrations or protocol changes.** This is a drop-in patch release over 1.8.0; server and host daemons stay wire-compatible.
+- **Coordinated upgrade (host relay): upgrade the server and every host daemon together.** Raising `SERVER_VERSION` to `1.8.1` causes the relay gate to refuse workload registration from `1.8.0` daemons until they are updated to `1.8.1`. Upgrade the server first (no new database migrations), then update every enrolled host (`curl ... /install.sh | sh`, then `wssp host service install` or `systemctl --user reload wssp-host`). No guard reinstall is needed.
 
 ### Security
 
