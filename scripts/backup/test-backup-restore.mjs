@@ -6,7 +6,7 @@
  *   node scripts/backup/test-backup-restore.mjs
  *
  * pg_dump/pg_restore/psql are not assumed on the host: the scripts run inside
- * a throwaway "tools" image (postgres:18 + the node binary from node:26.13.1-slim),
+ * a throwaway "tools" image (postgres:18 + the node binary from node:26.15.1-slim),
  * mirroring the app image (node + postgresql-client-18), on a private Docker
  * network. The server uses a Docker-assigned free loopback port.
  */
@@ -213,7 +213,7 @@ async function stepAsync(name, fn) {
 function setup() {
   if (!process.env.BACKUP_TEST_TOOLS_IMAGE)
     docker(["build", "-q", "-t", TOOLS_IMAGE, "-"], {
-      input: `FROM node:26.13.1-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS node
+      input: `FROM node:26.15.1-slim@sha256:4c639e467eb49f2898bf18c790355d70dbc50d4b179af2370e202e30e57d96bf AS node
 FROM ${POSTGRES_IMAGE}
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /lib/x86_64-linux-gnu/libatomic.so.1 /usr/local/lib/libatomic.so.1
@@ -283,7 +283,7 @@ try {
   assert.equal(nodeVersion.code, 0, nodeVersion.out);
   assert.equal(
     nodeVersion.stdout.trim(),
-    "v26.13.1",
+    "v26.15.1",
     "backup tools must use the pinned Node version",
   );
   console.log(`Tools: Node ${nodeVersion.stdout.trim()}, PostgreSQL 18 client.`);

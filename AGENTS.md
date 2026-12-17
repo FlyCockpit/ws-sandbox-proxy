@@ -19,7 +19,7 @@ KVM VMs on enrolled hosts, native API first.
 - Tailwind CSS v4 and shadcn/ui in `packages/ui/`
 - Zustand for client-side UI state
 - BullMQ + Valkey 9 for background jobs
-- Vite, vite-plugin-pwa, Turborepo, Node 26 LTS (26.13.1+), pnpm 12.18.0
+- Vite, vite-plugin-pwa, Turborepo, Node 26 LTS (26.15.1+), pnpm 12.18.0
 - react-i18next with locale-prefixed routes under `/$lang/...`
 - Rust CLI and node daemon in `apps/cli`; protocol/runtime crates under `crates/`
 

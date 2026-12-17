@@ -1,7 +1,7 @@
 # @wssp/sdk
 
 Server-side TypeScript client for the WS Sandbox Proxy (`wssp`) `/v1` sandbox API.
-It runs in Node 22+ (use this repository’s pinned Node 26.13.1) or another
+It runs in Node 22+ (use this repository’s pinned Node 26.15.1) or another
 runtime with `fetch`, on a
 machine you control, never in a browser: the key it holds can run commands in
 your sandboxes.

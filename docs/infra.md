@@ -1,6 +1,6 @@
 # Infrastructure
 
-The production images run Node 26.13.1 with pnpm 12.18.0, PostgreSQL 18 and
+The production images run Node 26.15.1 with pnpm 12.18.0, PostgreSQL 18 and
 Valkey 9. Deployment steps: [deployment](operations/deployment.md).
 
 ## Images

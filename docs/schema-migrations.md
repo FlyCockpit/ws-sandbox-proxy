@@ -376,7 +376,7 @@ The repo ships two production Dockerfiles: `Dockerfile` (Hono server + SSR + web
 
 **When you change one, open the other and check whether it needs a matching change.** Common cases:
 
-- **Bumping the Node version** in `FROM node:*` — update both (and `Dockerfile.dev`). **pnpm** is installed through `scripts/install-pnpm.mjs` from the checksum-pinned `packageManager` value. Keep Node 26.13.1 and pnpm 12.18.0 aligned with the root pins.
+- **Bumping the Node version** in `FROM node:*` — update both (and `Dockerfile.dev`). **pnpm** is installed through `scripts/install-pnpm.mjs` from the checksum-pinned `packageManager` value. Keep Node 26.15.1 and pnpm 12.18.0 aligned with the root pins.
 - **Build context** — every image builds from the repo root with the root `.dockerignore` only. It must keep excluding `.docker-volumes/` (agent-stack secrets such as `prod-auth-secret`), and `backups/`; a `<Dockerfile>.dockerignore` or a compose `context:` other than `.` would bypass it. `pnpm docker:check-copy` checks the build context and sensitive-path exclusions.
 - **Adding or removing a workspace package** — update the `COPY` lists in the builder and prod-deps stages of both files (`pnpm docker:check-copy` checks the builder lists).
 - **Editing `scripts/docker-entrypoint.sh`** — both images use it. Keep the `migrate` and `restore` commands, the `MIGRATE_ON_START` default, and the follower wait working for each image.

@@ -9,7 +9,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://shieldcn.dev/badge/license-MIT-blue.svg" alt="License: MIT"></a>
   <a href="https://github.com/FlyCockpit/ws-sandbox-proxy/releases"><img src="https://shieldcn.dev/github/FlyCockpit/ws-sandbox-proxy/release.svg" alt="GitHub release"></a>
-  <a href="https://nodejs.org"><img src="https://shieldcn.dev/badge/Node.js-26.13.1%2B-339933.svg?logo=nodedotjs" alt="Node.js 26.13.1+"></a>
+  <a href="https://nodejs.org"><img src="https://shieldcn.dev/badge/Node.js-26.15.1%2B-339933.svg?logo=nodedotjs" alt="Node.js 26.15.1+"></a>
   <a href="https://www.rust-lang.org/tools/install"><img src="https://shieldcn.dev/badge/Rust-1.99%2B-orange.svg?logo=rust" alt="Rust 1.99+"></a>
   <a href="https://github.com/FlyCockpit"><img src="https://shieldcn.dev/badge/part%20of-FlyCockpit-0ea5e9.svg" alt="Part of FlyCockpit"></a>
 </p>
@@ -66,7 +66,7 @@ pnpm dev
 
 ### Local development
 
-Prerequisites: Node.js 26 LTS (26.13.1 or newer), pnpm 12.18.0 (pinned in `package.json`), Docker or Podman,
+Prerequisites: Node.js 26 LTS (26.15.1 or newer), pnpm 12.18.0 (pinned in `package.json`), Docker or Podman,
 and [`portless`](https://www.npmjs.com/package/portless) (`npm install -g portless`)
 for `https://*.localhost` names.
 

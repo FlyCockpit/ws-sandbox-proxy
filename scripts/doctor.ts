@@ -625,10 +625,10 @@ function printSummary() {
 }
 
 function checkNodeVersion() {
-  // Matches package.json `engines` and .nvmrc: Node 26 LTS, 26.13.1 or newer
-  // (the 2026-11-10 security release).
+  // Matches package.json `engines` and .nvmrc: Node 26 LTS, 26.15.1 or newer
+  // (the CVE-2026-143945 security release).
   const [major = 0, minor = 0, patch = 0] = process.versions.node.split(".").map(Number);
-  const meetsFloor = major > 26 || (major === 26 && (minor > 13 || (minor === 13 && patch >= 1)));
+  const meetsFloor = major > 26 || (major === 26 && (minor > 15 || (minor === 15 && patch >= 1)));
   if (meetsFloor) {
     record({
       name: "node",
@@ -642,7 +642,7 @@ function checkNodeVersion() {
     name: "node",
     status: "fail",
     detail: process.versions.node,
-    hint: "This repo requires Node 26.13.1 or newer. See .nvmrc (`nvm use`).",
+    hint: "This repo requires Node 26.15.1 or newer. See .nvmrc (`nvm use`).",
     required: true,
   });
 }
