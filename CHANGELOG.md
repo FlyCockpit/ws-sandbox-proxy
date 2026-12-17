@@ -4,6 +4,17 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+## 1.8.1 - 2026-12-17
+
+### Upgrade notes
+
+- **No database migrations or protocol changes.** This is a drop-in patch release over 1.8.0; server and host daemons stay wire-compatible.
+
+### Security
+
+- Updated Node.js to 26.15.1 (CVE-2026-143945) across `.nvmrc`, `engines.node`, CI workflows, and the digest-pinned `node:26.15.1-trixie-slim` Docker images.
+- Refreshed npm and Cargo dependencies within the release-age policy.
+
 ## 1.8.0 - 2026-12-14
 
 ### Upgrade notes
