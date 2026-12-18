@@ -17,6 +17,15 @@
  *        0.75, no em size below 1, and no other size expression without a
  *        0.75rem floor (max()/clamp()). See
  *        docs/design/shell-rules.md § Viewport scale
+ *   G11 — nested scroll boxes chain to the page: no vertical overscroll
+ *        containment (overscroll-contain, overscroll-y-contain, overscroll-none,
+ *        overscroll-y-none, CSS overscroll-behavior(-y): contain|none, and the
+ *        arbitrary [overscroll-behavior…] properties) outside the root page
+ *        shells, the modal overlay primitives in packages/ui/src/components/
+ *        and a standalone viewport pane marked `data-overscroll-pane`, whose
+ *        containment is gated on that mark (`data-[overscroll-pane]:…`).
+ *        Horizontal overscroll-x-contain is fine. See
+ *        docs/design/shell-rules.md § Shell rules
  *
  * Tests: scripts/check-web-conventions.test.ts (run by the check-agent-rules
  * self-test, `pnpm policy:checks:self-test`).
@@ -256,12 +265,11 @@ function styleEntries(
 }
 
 /**
- * Every string a cva() call's class definitions can hold (base, variants, compound variants,
- * defaults), through local bindings (`const base = "…"; cva(base)`), spreads, arrays, cn() calls and
- * both branches of conditionals. Returns the literal nodes, so a finding (and its theme-exempt
- * comment) sits where the string is written.
+ * Every string a class-list expression can hold, through local bindings (`const base = "…";
+ * cva(base)`), spreads, arrays, objects, cn() calls and both branches of conditionals. Returns the
+ * literal nodes, so a finding (and its theme-exempt comment) sits where the string is written.
  */
-function cvaLiterals(call: Node, ancestors: Node[], context: Context): Node[] {
+function classLiterals(roots: unknown[], ancestors: Node[], context: Context): Node[] {
   const found: Node[] = [];
   const seen = new Set<Node>();
   const visit = (n: Node | undefined, at: Node[], depth: number): void => {
@@ -308,8 +316,15 @@ function cvaLiterals(call: Node, ancestors: Node[], context: Context): Node[] {
         return;
     }
   };
-  for (const arg of children(call.arguments)) visit(arg, [...ancestors, call], 0);
+  for (const root of roots) visit(node(root), ancestors, 0);
   return found;
+}
+/**
+ * Every string a cva() call's class definitions can hold (base, variants, compound variants,
+ * defaults), reached through the same traversal as `classLiterals`.
+ */
+function cvaLiterals(call: Node, ancestors: Node[], context: Context): Node[] {
+  return classLiterals(children(call.arguments), [...ancestors, call], context);
 }
 
 type ClassSet = { tokens: string[]; when: Map<string, boolean> };
@@ -597,6 +612,138 @@ function isThemeScanned(file: string): boolean {
     !/\.test\.[cm]?[jt]sx?$/.test(file)
   );
 }
+const OVERSCROLL_MESSAGE =
+  "the box keeps scrolling inside itself instead of chaining to the page or dialog around it. Fix: remove vertical overscroll containment so the box chains to the outer scroller; if this is a standalone viewport pane, mark it `data-overscroll-pane` and gate the containment on that mark (`data-[overscroll-pane]:overscroll-contain`) (docs/design/shell-rules.md § Shell rules).";
+/** Modal overlays lock the page behind them, so their one scroller keeps containing. */
+const OVERSCROLL_MODAL_FILES =
+  /^packages\/ui\/src\/components\/(?:dialog|alert-dialog|sheet|drawer|responsive-dialog)\.tsx$/;
+/** Tailwind utilities that contain the vertical axis (both axes for the unprefixed pair). */
+const VERTICAL_OVERSCROLL = new Set([
+  "overscroll-contain",
+  "overscroll-y-contain",
+  "overscroll-none",
+  "overscroll-y-none",
+]);
+/** `[overscroll-behavior:auto_contain]`, `[overscroll-behavior-y:none]`: arbitrary properties (`_` is a space). */
+const ARBITRARY_OVERSCROLL = /^\[(overscroll-behavior(?:-[xy])?):(.+)\]$/;
+/** A class token's variant prefix split at its top-level colons (brackets and parens mask theirs). */
+function variantSegments(prefix: string): string[] {
+  const segments: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < prefix.length; i++) {
+    const char = prefix[i];
+    if (char === "[" || char === "(") depth++;
+    else if (char === "]" || char === ")") depth--;
+    else if (char === ":" && depth === 0) {
+      segments.push(prefix.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return segments;
+}
+const PANE_VARIANT = /^(?:data-\[overscroll-pane\]|\[&\[data-overscroll-pane\]\])$/;
+/**
+ * A utility gated on the pane mark (`data-[overscroll-pane]:overscroll-contain`) applies only while
+ * the element is a marked standalone pane, so its containment is on exactly while the mark is.
+ */
+function paneGated(prefix: string): boolean {
+  return variantSegments(prefix).some((segment) => PANE_VARIANT.test(segment));
+}
+function isVerticalOverscrollClass(base: string): boolean {
+  if (VERTICAL_OVERSCROLL.has(base)) return true;
+  const arbitrary = ARBITRARY_OVERSCROLL.exec(base);
+  return (
+    arbitrary !== null &&
+    hasVerticalOverscrollCss(arbitrary[1] ?? "", (arbitrary[2] ?? "").replaceAll("_", " "))
+  );
+}
+/**
+ * The vertical overscroll utilities in a class string (`md:overscroll-contain`, or an arbitrary
+ * property), skipping the ones gated on the pane mark: those apply only while the element is one.
+ */
+function overscrollTraps(text: string): string[] {
+  return text
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(utility)
+    .filter((u) => !paneGated(u.prefix) && isVerticalOverscrollClass(u.base))
+    .map((u) => u.base);
+}
+/** Web source G11 judges: tests quote class lists, and the modal overlays are allowed to contain. */
+function isOverscrollScanned(file: string): boolean {
+  return (
+    /^(apps\/web|packages\/ui)\/src\//.test(file) &&
+    !/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file) &&
+    !OVERSCROLL_MODAL_FILES.test(file)
+  );
+}
+/** A CSS selector whose element owns the page scroll or is a marked standalone pane. */
+function isOverscrollShellTarget(selector: string): boolean {
+  // The element the rule styles is the selector's last compound.
+  const target = selector.split(/[\s>+~]+/).at(-1) ?? "";
+  return /^(?:html|body|main)(?![\w-])|#main-content(?![\w-])|\[data-overscroll-pane(?:[~|^$*]?=|\])/.test(
+    target,
+  );
+}
+/** The tags that are a document or a page shell root by definition. */
+const OVERSCROLL_SHELL_TAGS = new Set(["html", "body", "main"]);
+/**
+ * A JSX element allowed to contain vertical overscroll: the page shell's own scroller (`html`,
+ * `body`, `<main>`, `id="main-content"`) or a standalone viewport pane that is always one, marked
+ * with a constant `data-overscroll-pane`. A conditional mark exempts nothing: its classes gate on it.
+ */
+function isOverscrollExemptElement(tag: string | undefined, attrs: Node[]): boolean {
+  if (tag && OVERSCROLL_SHELL_TAGS.has(tag)) return true;
+  const marked = (attr: Node) =>
+    name(attr.name) === "data-overscroll-pane" && alwaysMarked(attr.value);
+  const shell = (attr: Node) => name(attr.name) === "id" && name(attr.value) === "main-content";
+  return attrs.some(marked) || attrs.some(shell);
+}
+/** A bare `data-overscroll-pane`, or one whose value is a constant (`""`, `{""}`, `{true}`). */
+function alwaysMarked(value: unknown): boolean {
+  const n = node(value);
+  if (!n) return true;
+  if (n.type === "StringLiteral") return true;
+  if (n.type !== "JSXExpressionContainer") return false;
+  const expression = unwrap(node(n.expression));
+  return (
+    expression?.type === "StringLiteral" ||
+    (expression?.type === "BooleanLiteral" && expression.value === true) ||
+    (expression?.type === "TemplateLiteral" && children(expression.expressions).length === 0)
+  );
+}
+/** Every class string a JSX attribute value can hold (`"…"`, `{cn(…)}`, `{CONST}`). */
+function attrLiterals(attr: Node, ancestors: Node[], context: Context): Node[] {
+  const value = node(attr.value);
+  const root = value?.type === "JSXExpressionContainer" ? node(value.expression) : value;
+  return classLiterals([root], ancestors, context);
+}
+/** The text of a class string literal, `StringLiteral` or the raw part of a template. */
+function literalText(literal: Node): string {
+  return literal.type === "StringLiteral"
+    ? String(literal.value)
+    : String((literal.value as { raw?: string })?.raw);
+}
+/**
+ * A CSS `overscroll-behavior(-y)` declaration that contains the vertical axis. The shorthand takes
+ * `<x> <y>` (the same order as `overflow`), so the last value is the vertical one; one value sets both.
+ */
+function hasVerticalOverscrollCss(property: string, value: string): boolean {
+  const css = property.trim().toLowerCase();
+  if (css !== "overscroll-behavior" && css !== "overscroll-behavior-y") return false;
+  const values = value
+    .replace(/!\s*important\s*$/i, "")
+    .trim()
+    .split(/\s+/);
+  const vertical = values.at(-1)?.toLowerCase() ?? "";
+  return vertical === "contain" || vertical === "none";
+}
+/** `@apply overscroll-contain …`: the same utilities, applied from CSS. */
+function appliedVerticalOverscroll(text: string): string[] {
+  const match = /^@apply\s+([\s\S]*)$/i.exec(text.trim());
+  return match?.[1] ? overscrollTraps(match[1]) : [];
+}
 /**
  * A deliberate fixed colour (a QR code that must stay dark-on-white to scan, a chess board, a share
  * image) carries `theme-exempt: <reason>` in a comment on the line above it, on its line, or inside
@@ -644,10 +791,21 @@ export function scanWebSource(file: string, source: string): Finding[] {
     ];
   }
   const context = bindings(ast);
+  // G11 collects, per JSX element, whether the element is an allowed overscroll pane, so a class
+  // constant is judged once per element it reaches and once in the literal pass below, and never
+  // reported for a pane alone (docs/design/shell-rules.md § Shell rules).
+  const paneLiterals = new Set<Node>();
+  const boxLiterals = new Set<Node>();
   walk(ast, [], (n, ancestors) => {
     if (n.type === "JSXOpeningElement") {
       const attrs = children(n.attributes);
       const tag = name(n.name);
+      const overscrollExempt = isOverscrollExemptElement(tag, attrs);
+      if (isOverscrollScanned(file))
+        for (const attr of attrs)
+          if (/class(?:name)?$/i.test(name(attr.name) ?? ""))
+            for (const literal of attrLiterals(attr, ancestors, context))
+              (overscrollExempt ? paneLiterals : boxLiterals).add(literal);
       for (const attr of attrs) {
         if (name(attr.name) !== "className") continue;
         let sets: ClassSet[];
@@ -687,6 +845,15 @@ export function scanWebSource(file: string, source: string): Finding[] {
               entry.at,
               "G8",
               `The page scroller reserves a scrollbar gutter (scrollbarGutter: ${gutter}), so every full-bleed rule inside it (footer, sub-nav, banners) stops short of the viewport edge with classic scrollbars. Fix: remove it from <main>; nested panes may keep it (docs/design/shell-rules.md § Shell rules).`,
+            );
+          // React style keys are camelCase (`overscrollBehaviorY`).
+          const cssProperty = entry.key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+          const trapped = entry.texts.filter((text) => hasVerticalOverscrollCss(cssProperty, text));
+          if (trapped.length && isOverscrollScanned(file) && !overscrollExempt)
+            add(
+              entry.at,
+              "G11",
+              `Nested scroll box contains vertical overscroll (${cssProperty}: ${trapped.join(" / ")}): ${OVERSCROLL_MESSAGE}`,
             );
         }
       }
@@ -749,6 +916,22 @@ export function scanWebSource(file: string, source: string): Finding[] {
     )
       add(n, "G9", `A prefers-color-scheme query ${THEME_MESSAGE}`);
   });
+  // G11's second pass reads class strings outside a class-carrying attribute (a shared constant, a
+  // cva() variant, a class list no element passes on), reported where the string is written. It runs
+  // after the walk above so every element has contributed: a string that reaches a marked pane and
+  // no other element is that pane's own class and passes.
+  if (isOverscrollScanned(file))
+    walk(ast, [], (n) => {
+      if (n.type !== "StringLiteral" && n.type !== "TemplateElement") return;
+      if (paneLiterals.has(n) && !boxLiterals.has(n)) return;
+      const traps = overscrollTraps(literalText(n));
+      if (traps.length)
+        add(
+          n,
+          "G11",
+          `Nested scroll box contains vertical overscroll (${traps.join(", ")}): ${OVERSCROLL_MESSAGE}`,
+        );
+    });
   return withoutThemeExemptions(source, findings, ends);
 }
 
@@ -821,6 +1004,23 @@ export function scanWebCss(file: string, source: string): Finding[] {
             message:
               "The page scroller reserves a scrollbar gutter, so every full-bleed rule inside it stops short of the viewport edge with classic scrollbars. Fix: remove scrollbar-gutter from <main> (docs/design/shell-rules.md § Shell rules).",
           });
+        if (isOverscrollScanned(file)) {
+          const trapped = hasVerticalOverscrollCss(property, value)
+            ? [d.text.replace(/\s+/g, " ").trim()]
+            : [];
+          const applied = appliedVerticalOverscroll(d.text);
+          if (applied.length) trapped.push(`@apply ${applied.join(" ")}`);
+          const selectors = topLevelSelectors(block?.selector ?? "");
+          // Every selector of the list must be a shell or a marked pane: `main, .pane` also styles `.pane`.
+          const shell = selectors.length > 0 && selectors.every(isOverscrollShellTarget);
+          if (trapped.length && !shell)
+            findings.push({
+              file,
+              line: at(),
+              rule: "G11",
+              message: `A CSS scroll box contains vertical overscroll (${trapped.join(", ")}): ${OVERSCROLL_MESSAGE}`,
+            });
+        }
       }
       start = i + 1;
     }

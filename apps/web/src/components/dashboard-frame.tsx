@@ -156,6 +156,9 @@ function SidebarNav({
       aria-label={t("dashboard:nav.ariaLabel")}
       data-dashboard-nav="sidebar"
       data-collapsed={toggle ? String(toggle.collapsed) : undefined}
+      // A standalone pane: it is the full height of the page scroller and pinned
+      // to it (sticky), so its scroll never has a page below it to chain to.
+      data-overscroll-pane=""
       className="hidden w-60 overflow-x-hidden overflow-y-auto overscroll-contain border-sidebar-border bg-sidebar in-data-[sidebar=collapsed]:w-16 md:sticky md:top-0 md:flex md:h-[100cqh] md:max-h-[100cqh] md:shrink-0 md:flex-col md:self-start md:border-e"
     >
       <div className={cn("flex justify-end p-2", COLLAPSED_CENTER)}>

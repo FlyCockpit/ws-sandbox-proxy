@@ -482,10 +482,13 @@ export function SelectTextOverlay({
   text,
   onDone,
   onCopy,
+  pane,
 }: {
   text: string;
   onDone: () => void;
   onCopy: (text: string) => void;
+  /** The overlay is the maximized terminal's, a standalone pane over the viewport. */
+  pane?: boolean;
 }) {
   const { t } = useTranslation(["terminal"]);
   const boxRef = useRef<HTMLDivElement | null>(null);
@@ -536,7 +539,15 @@ export function SelectTextOverlay({
         aria-label={t("terminal:selectText.label")}
         onCopy={block}
         onCut={block}
-        className="min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-auto overscroll-contain rounded-sm bg-black p-2 font-mono text-xs whitespace-pre text-white select-text"
+        // Maximized, the box is a standalone pane over the viewport, so it contains
+        // overscroll. Inline, it sits inside the page scroller and its vertical scroll
+        // chains to the page. The vertical containment hangs off the pane mark, so it is on
+        // only while the mark is (docs/design/shell-rules.md § Shell rules).
+        data-overscroll-pane={pane ? "" : undefined}
+        className={cn(
+          "min-h-0 min-w-0 flex-1 overflow-x-auto overflow-y-auto overscroll-x-contain rounded-sm bg-black p-2 font-mono text-xs whitespace-pre text-white select-text",
+          "data-[overscroll-pane]:overscroll-contain",
+        )}
       >
         {text}
       </div>

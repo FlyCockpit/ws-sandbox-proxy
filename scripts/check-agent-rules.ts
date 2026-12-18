@@ -46,11 +46,12 @@
  *   violations. A PUBLIC_PATHS array this cannot parse fails closed.
  *
  * GATE 4 — SHELL AND THEME RULES (docs/design/shell-rules.md § Shell rules).
- *   Rules G8, G9 and G10 in scripts/check-web-conventions.ts (no scrollbar gutter
+ *   Rules G8, G9, G10 and G11 in scripts/check-web-conventions.ts (no scrollbar gutter
  *   on a `<main>` page scroller, no site `<footer>` in a route file, no literal
  *   colour or prefers-color-scheme query outside the token file, no px or
- *   sub-12px text size). Its fixtures, scripts/check-web-conventions.test.ts,
- *   run in the self-test. G10 is docs/design/shell-rules.md § Viewport scale.
+ *   sub-12px text size, no vertical overscroll containment on a nested scroll
+ *   box). Its fixtures, scripts/check-web-conventions.test.ts, run in the
+ *   self-test. G10 is docs/design/shell-rules.md § Viewport scale.
  */
 
 import { spawnSync } from "node:child_process";
@@ -530,7 +531,7 @@ function main(): void {
     );
   }
 
-  // Gate 4: shell, theme and text-size rules (G8, G9, G10).
+  // Gate 4: shell, theme, text-size and overscroll-chaining rules (G8, G9, G10, G11).
   failures.push(...checkWebConventions(ROOT));
 
   if (failures.length > 0) {
@@ -540,7 +541,7 @@ function main(): void {
     process.exit(1);
   }
   console.log(
-    "agent rules passed: route exports clean, JSX literal gate clean, sitemap.md in sync with PUBLIC_PATHS, shell, theme and text-size rules (G8/G9/G10) clean.",
+    "agent rules passed: route exports clean, JSX literal gate clean, sitemap.md in sync with PUBLIC_PATHS, shell, theme, text-size and overscroll-chaining rules (G8/G9/G10/G11) clean.",
   );
 }
 
@@ -772,7 +773,7 @@ function runSelfTest(): void {
   );
 
   console.log(
-    "-- gate 4: shell, theme and text-size rules (scripts/check-web-conventions.test.ts) --",
+    "-- gate 4: shell, theme, text-size and overscroll-chaining rules (scripts/check-web-conventions.test.ts) --",
   );
   const webConventions = spawnSync(
     process.execPath,
@@ -780,7 +781,7 @@ function runSelfTest(): void {
     { cwd: ROOT, encoding: "utf8" },
   );
   check(
-    "the G8/G9/G10 fixtures pass",
+    "the G8/G9/G10/G11 fixtures pass",
     webConventions.status === 0,
     `${webConventions.stdout ?? ""}${webConventions.stderr ?? ""}`.trim().slice(-4000),
   );

@@ -308,10 +308,11 @@ Safe alternatives:
   with min-h-0/min-w-0, explicit overflow-y-auto/overflow-x-clip, overscroll
   containment and no scrollbar gutter. Layouts own safe areas and mobile
   BottomNav clearance; viewport metadata keeps viewport-fit=cover and pinch zoom.
-- Shell rules (docs/design/shell-rules.md, G8/G9 in `pnpm policy:checks`):
+- Shell rules (docs/design/shell-rules.md, G8/G9/G11 in `pnpm policy:checks`):
   full-bleed rules reach the viewport edge, the 404 renders in the public
   shell, toasts and every surface use globals.css tokens (no literal colours,
-  no prefers-color-scheme), and no route renders a site `<footer>`.
+  no prefers-color-scheme), no route renders a site `<footer>`, and nested
+  scroll boxes chain to their scroller.
 - Both mutually exclusive mains use MAIN_SCROLLER_ID/MAIN_SCROLLER_SELECTOR from
   apps/web/src/lib/main-scroller.ts. Router scrollRestoration and
   scrollToTopSelectors target that main. New page links reset; in-place URL state
@@ -341,6 +342,14 @@ Safe alternatives:
 - Wide content uses WideContent or SelectorRow with min-w-0/max-w-full, explicit
   overflow axes and overscroll-x-contain. Flex/grid children must be able to
   shrink; long account/brand/resource text must not force page width.
+- Nested vertical scroll boxes chain to their scroller (no overscroll-contain /
+  overscroll-y-contain / overscroll-none). Vertical containment stays only on
+  root page shells, modal overlays (packages/ui dialog, alert-dialog, sheet,
+  drawer, responsive-dialog) and standalone viewport panes marked
+  data-overscroll-pane; such a pane gates the containment on that mark
+  (data-[overscroll-pane]:overscroll-contain), not on a second condition, so the
+  mark and the containment never disagree. Horizontal overscroll-x-contain is
+  always fine. Enforced by G11 (docs/design/shell-rules.md § Shell rules).
 - No page View Transitions, named route snapshots or AnimatePresence around
   pages. Pending UI replaces Outlet and uses layout-matching Skeletons; action
   progress indicators are separate. Theme changes disable transitions. Preserve

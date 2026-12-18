@@ -208,7 +208,9 @@ function AuthorizedCommandOutputView({
             aria-label={t("operations:output.region")}
             data-output=""
             className={cn(
-              "max-h-[60svh] min-w-0 overflow-x-auto overflow-y-auto overscroll-contain rounded-md border bg-muted/30 p-3 font-mono text-xs leading-relaxed",
+              // Vertical scroll chains to the page scroller: only the horizontal
+              // strip keeps containment (docs/design/shell-rules.md § Shell rules).
+              "max-h-[60svh] min-w-0 overflow-x-auto overflow-y-auto overscroll-x-contain rounded-md border bg-muted/30 p-3 font-mono text-xs leading-relaxed",
               wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre",
             )}
           >
