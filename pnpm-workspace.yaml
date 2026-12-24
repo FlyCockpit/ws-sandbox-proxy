@@ -100,21 +100,21 @@ catalog:
   "@better-auth/mcp": 1.7.30
   "@better-auth/cimd": 1.7.30
   "@better-auth/oauth-provider": 1.7.30
-  "@modelcontextprotocol/server": 2.5.0
-  "@modelcontextprotocol/client": 2.5.0
-  "@better-auth/utils": 0.5.2
+  "@modelcontextprotocol/server": 2.6.0
+  "@modelcontextprotocol/client": 2.6.0
+  "@better-auth/utils": 0.5.3
   pg: ^8.23.1
-  "@babel/parser": 8.1.6
+  "@babel/parser": 8.1.8
   dotenv: ^18.0.10
   zod: ^4.6.7
   "@types/node": ^26.6.12
   "@types/ws": ^8.18.2
   hono: ^4.13.17
-  "@orpc/server": ^1.17.3
-  "@orpc/openapi": ^1.17.3
-  "@orpc/zod": ^1.17.3
+  "@orpc/server": ^1.17.4
+  "@orpc/openapi": ^1.17.4
+  "@orpc/zod": ^1.17.4
   better-auth: 1.7.30
-  lucide-react: ^1.89.0
+  lucide-react: ^1.94.0
   next-themes: ^0.4.6
   react: ^19.3.1
   react-dom: ^19.3.1
@@ -122,45 +122,45 @@ catalog:
   "@prisma/client": ^7.10.1
   # Keep the Prisma CLI and client on the same stable release.
   prisma: ^7.10.1
-  "@orpc/client": ^1.17.3
-  "@orpc/tanstack-query": ^1.17.3
-  "@types/react": ^19.3.0
+  "@orpc/client": ^1.17.4
+  "@orpc/tanstack-query": ^1.17.4
+  "@types/react": ^19.3.4
   "@types/react-dom": ^19.3.0
   tailwindcss: ^4.3.5
   typescript: ^7.0.2
-  vite: 8.4.2
+  vite: 8.4.4
   "@vitejs/plugin-react": ^6.3.1
-  postcss: ^8.5.32
+  postcss: ^8.5.35
   "@tanstack/react-form": ^1.33.5
-  "@tanstack/react-query": ^5.108.7
-  "@tanstack/react-query-devtools": ^5.108.7
+  "@tanstack/react-query": ^5.108.8
+  "@tanstack/react-query-devtools": ^5.108.8
   "@tanstack/react-router": 1.171.0
   "@tanstack/react-router-devtools": ^1.167.5
   "@tanstack/react-router-ssr-query": ^1.167.3
   "@tanstack/react-start": 1.170.1
-  tsx: ^4.23.15
+  tsx: ^4.23.16
   vitest: ^5.1.0
-  ws: ^8.23.2
+  ws: ^8.23.3
   vitest-mock-extended: ^6.0.0
   "@testing-library/react": 16.3.3
   "@testing-library/user-event": 14.6.15
-  jsdom: 31.1.0
-  rate-limiter-flexible: ^11.7.1
-  nodemailer: ^10.6.6
+  jsdom: 31.3.0
+  rate-limiter-flexible: ^11.8.0
+  nodemailer: ^10.6.7
   "@types/nodemailer": ^8.0.2
-  bullmq: ^6.7.13
-  ioredis: ^6.1.1
+  bullmq: ^6.7.15
+  ioredis: ^6.2.0
   # tsdown 0.23.10 moves to rolldown ~1.5.0; stay on the rolldown vite 8.4.2 uses.
-  tsdown: 0.23.9
-  "@aws-sdk/client-s3": ^3.1188.0
-  "@aws-sdk/s3-request-presigner": ~3.1188.0
-  i18next: ^27.2.11
+  tsdown: 0.23.10
+  "@aws-sdk/client-s3": ^3.1192.0
+  "@aws-sdk/s3-request-presigner": ~3.1192.0
+  i18next: ^27.2.13
   react-i18next: ^18.0.1
   i18next-browser-languagedetector: ^8.3.0
-  openai: ^7.72.0
-  "@anthropic-ai/sdk": ^1.20.0
+  openai: ^7.77.0
+  "@anthropic-ai/sdk": ^1.22.0
   qrcode.react: ^4.2.0
-  "@fontsource-variable/inter": ^5.3.1
+  "@fontsource-variable/inter": ^5.3.2
   tailwind-merge: ^3.7.3
   # Browser terminal: lazy-loaded on explicit attach only.
   "@xterm/xterm": 6.0.0
