@@ -989,8 +989,81 @@ describe("onDrain", () => {
   });
 });
 
+describe("onAfterHttpDrain", () => {
+  it("runs after the HTTP server finishes draining and before Prisma disconnects", async () => {
+    vi.useFakeTimers();
+    state.events.length = 0;
+    let finishHttpClose!: () => void;
+    let finishPostHttpDrain!: () => void;
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.onAfterHttpDrain(
+      () =>
+        new Promise<void>((resolve) => {
+          state.events.push("after-http-drain-started");
+          finishPostHttpDrain = () => {
+            state.events.push("after-http-drain-finished");
+            resolve();
+          };
+        }),
+    );
+    await lifecycle.start(() => ({
+      close: (done) => {
+        state.events.push("http-close-started");
+        finishHttpClose = () => {
+          state.events.push("http-close-finished");
+          done();
+        };
+      },
+    }));
+
+    listeners.get("SIGTERM")!();
+    await vi.advanceTimersByTimeAsync(5000);
+    // HTTP close is still in progress: post-HTTP drain must not have started yet.
+    expect(state.events).toContain("http-close-started");
+    expect(state.events).not.toContain("after-http-drain-started");
+    expect(state.disconnectDb).not.toHaveBeenCalled();
+
+    finishHttpClose();
+    await vi.waitFor(() => expect(state.events).toContain("after-http-drain-started"));
+    // Post-HTTP drain is still running: Prisma must remain connected.
+    expect(state.disconnectDb).not.toHaveBeenCalled();
+    expect(state.disconnectAuditDb).not.toHaveBeenCalled();
+
+    finishPostHttpDrain();
+    await vi.waitFor(() => expect(state.disconnectDb).toHaveBeenCalledOnce());
+    expect(state.events.indexOf("http-close-finished")).toBeLessThan(
+      state.events.indexOf("after-http-drain-started"),
+    );
+    expect(state.events.indexOf("after-http-drain-finished")).toBeLessThan(
+      state.events.indexOf("db-disconnect"),
+    );
+    expect(process.exit).toHaveBeenCalledWith(0);
+  });
+
+  it("does not let a failing post-HTTP drain step skip Prisma disconnect", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.onAfterHttpDrain(() => Promise.reject(new Error("post-http drain blew up")));
+    await lifecycle.start(() => ({ close: (done) => done() }));
+    listeners.get("SIGTERM")!();
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.waitFor(() => expect(state.disconnectDb).toHaveBeenCalledOnce());
+    expect(process.exit).toHaveBeenCalledWith(0);
+    expect(errorLog).toHaveBeenCalledWith(
+      "[server] Post-HTTP drain step failed:",
+      expect.objectContaining({
+        code: "server_after_http_drain_step_failed",
+        errorClass: "Error",
+      }),
+    );
+    errorLog.mockRestore();
+  });
+});
+
 describe("the real entrypoint wires the pre-listen step", () => {
-  it("moves the database-backed boot work into beforeListen and registers the email drain", () => {
+  it("moves the database-backed boot work into beforeListen and registers the post-HTTP email drain", () => {
     const source = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
     // The boot work is awaited inside the pre-listen step, not at top level:
     // the old entrypoint opened a top-level `try {` right before the await.
@@ -998,11 +1071,11 @@ describe("the real entrypoint wires the pre-listen step", () => {
     expect(source).not.toMatch(/^try \{\n {2}await syncPasswordPepper/m);
     expect(source).toContain("await syncPasswordPepper(prisma, passwordPepper)");
     expect(source).toContain("await issueBootstrapTokenIfNeeded({");
-    // The step (and the email drain) are wired before the server starts.
+    // The step (and the post-HTTP email drain) are wired before the server starts.
     expect(source.indexOf("lifecycle.beforeListen(")).toBeLessThan(
       source.indexOf("await lifecycle.start("),
     );
-    expect(source).toContain("lifecycle.onDrain(() => drainAuthEmails())");
+    expect(source).toContain("lifecycle.onAfterHttpDrain(() => drainAuthEmails())");
     expect(source).toContain("await lifecycle.start(");
   });
 });

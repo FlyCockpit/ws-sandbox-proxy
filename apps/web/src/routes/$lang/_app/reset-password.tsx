@@ -65,10 +65,15 @@ function ResetPasswordPage() {
   // /forgot-password only bounces back to sign-in, so do not offer it.
   const canRequestLink = configData?.emailEnabled === true;
   // Better-Auth redirects here with `?error=INVALID_TOKEN` for a bad token; a
-  // token that validates on request but is rejected at reset time flips this.
-  const [rejectedToken, setRejectedToken] = useState<string>();
+  // token that validates on request but is rejected at reset/claim time flips
+  // this (keyed to the token so navigating to a fresh link clears it).
+  const [rejection, setRejection] = useState<{
+    token: string;
+    reason: "invalid" | "emailTaken";
+  } | null>(null);
 
-  const isInvalid = !token || !!error || token === rejectedToken;
+  const tokenRejection: "invalid" | "emailTaken" | null =
+    rejection && rejection.token === token ? rejection.reason : null;
 
   return (
     <AuthConfigGate
@@ -77,7 +82,7 @@ function ResetPasswordPage() {
       onRetry={() => refetchConfig()}
       fields={2}
     >
-      {isInvalid ? (
+      {!token || error || tokenRejection === "invalid" ? (
         mode !== "reset" ? (
           <AuthCard
             title={t(`auth:resetPassword.${mode}.invalidTitle`)}
@@ -124,6 +129,20 @@ function ResetPasswordPage() {
             </Link>
           </AuthCard>
         )
+      ) : tokenRejection === "emailTaken" ? (
+        <AuthCard
+          title={t("auth:resetPassword.setup.emailTakenTitle")}
+          description={t("auth:resetPassword.setup.emailTakenDescription")}
+        >
+          <Link
+            to="/$lang/login"
+            params={{ lang }}
+            search={{ redirectTo: undefined }}
+            className={cn(buttonVariants({ variant: "outline" }), "min-h-[44px] w-full")}
+          >
+            {t("auth:forgotPassword.backToLogin")}
+          </Link>
+        </AuthCard>
       ) : (
         <AuthCard
           title={t(
@@ -155,7 +174,7 @@ function ResetPasswordPage() {
             token={token}
             key={token}
             mode={mode}
-            onTokenRejected={() => setRejectedToken(token)}
+            onTokenRejected={(reason) => setRejection({ token, reason })}
           />
         </AuthCard>
       )}
@@ -172,7 +191,7 @@ function ResetPasswordForm({
   lang: string;
   token: string;
   mode: "reset" | "setup" | "invite";
-  onTokenRejected: () => void;
+  onTokenRejected: (reason: "invalid" | "emailTaken") => void;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -193,13 +212,14 @@ function ResetPasswordForm({
     } catch (err) {
       if (isSetupLinkInvalid(err)) {
         toast.error(t("auth:resetPassword.setup.invalidTitle"));
-        onTokenRejected();
+        onTokenRejected("invalid");
         return false;
       }
-      // The address an account already uses: the link stays spendable, so keep
-      // the form (no onTokenRejected) and say so instead of blaming the link.
+      // The email baked into this setup link already belongs to an account:
+      // this password-only form cannot change the email, so replace it with
+      // recovery instructions to mint a link for an unused address.
       if (errorCodeOf(err) === "SETUP_EMAIL_TAKEN") {
-        setRetryableError(t("auth:bootstrapSetup.emailTaken"));
+        onTokenRejected("emailTaken");
         return false;
       }
       setRetryableError(friendly(err));
@@ -241,7 +261,7 @@ function ResetPasswordForm({
           return;
         }
         if (result.error.code === "INVALID_TOKEN") {
-          onTokenRejected();
+          onTokenRejected("invalid");
           return;
         }
         // A pre-sweep 503 leaves the password and link usable. Keep the

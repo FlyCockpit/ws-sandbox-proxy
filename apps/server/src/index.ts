@@ -32,9 +32,10 @@ deploymentEgressBlocklist();
 
 const lifecycle = createServerLifecycle();
 lifecycle.onShutdown(() => stopBootstrapNoticeReminder());
-// Background auth emails (password resets, address verification) must settle
-// — or give up, bounded — before the shared Prisma/Redis clients disconnect.
-lifecycle.onDrain(() => drainAuthEmails());
+// Background auth emails (password resets, address verification) may still be
+// enqueued by in-flight HTTP requests during the readiness grace period, so
+// drain them after the HTTP server closes and before Prisma/Redis disconnect.
+lifecycle.onAfterHttpDrain(() => drainAuthEmails());
 export const app = await createApp(lifecycle);
 
 const sandboxRelayWebsocket = {

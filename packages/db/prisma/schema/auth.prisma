@@ -180,8 +180,10 @@ model Verification {
   @@index([identifier])
   // Better Auth resolves a verification challenge by its token (`value`) on
   // sign-in / email-verification paths (e.g. password-sign-in-fence.ts,
-  // password-reset-adapter.ts filter by `value`).
-  @@index([value])
+  // password-reset-adapter.ts filter by `value`). Hash (not B-tree) because
+  // Better-Auth OAuth authorization-query JSON stored in `value` can exceed
+  // PostgreSQL's ~2704-byte B-tree key limit and lookups are equality-only.
+  @@index([value], type: Hash)
   @@index([expiresAt])
   @@map("verification")
 }

@@ -90,6 +90,10 @@ export function createServerLifecycle() {
   // Drain steps run inside the shutdown Promise.all so they finish before
   // shared clients (Prisma, Redis) are disconnected.
   const drainSteps: (() => Promise<void> | void)[] = [];
+  // Post-HTTP drain steps run after server.close() finishes — so in-flight
+  // HTTP requests can no longer enqueue new work — and before Prisma/Redis
+  // disconnect.
+  const afterHttpDrainSteps: (() => Promise<void> | void)[] = [];
   startup.signal.addEventListener("abort", () => clearTimeout(readinessTimer), { once: true });
 
   function requireRunning() {
@@ -222,6 +226,20 @@ export function createServerLifecycle() {
             });
           });
         }
+        if (afterHttpDrainSteps.length > 0) {
+          await Promise.all(
+            afterHttpDrainSteps.map((step) =>
+              Promise.resolve()
+                .then(step)
+                .catch((error: unknown) => {
+                  console.error(
+                    "[server] Post-HTTP drain step failed:",
+                    safeErrorLog(error, "server_after_http_drain_step_failed"),
+                  );
+                }),
+            ),
+          );
+        }
         if (!(await jobResult)) {
           process.exit(1);
           return;
@@ -269,12 +287,19 @@ export function createServerLifecycle() {
       beforeListenStep = step;
     },
     /**
-     * Register a drain step (e.g. background auth-email dispatch): it is
-     * awaited inside shutdown's drain Promise.all, so in-flight work settles
-     * (bounded by the step itself) before Prisma/Redis disconnect.
+     * Register a drain step that runs in parallel with shutdown's background
+     * drains, before Prisma/Redis disconnect.
      */
     onDrain(step: () => Promise<void> | void) {
       drainSteps.push(step);
+    },
+    /**
+     * Register a drain step that runs AFTER the HTTP server has finished
+     * draining (so in-flight HTTP handlers can no longer enqueue background
+     * work such as auth emails) and BEFORE Prisma/Redis disconnect.
+     */
+    onAfterHttpDrain(step: () => Promise<void> | void) {
+      afterHttpDrainSteps.push(step);
     },
     isShuttingDown: () => startup.signal.aborted,
     isWorkerReady: () => !startup.signal.aborted && (runtime?.isReady() ?? false),

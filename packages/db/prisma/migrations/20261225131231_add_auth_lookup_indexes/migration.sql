@@ -9,7 +9,7 @@ DO $wssp$ BEGIN PERFORM set_config('wssp.history', coalesce(to_regclass('_prisma
 CREATE INDEX "session_impersonatedBy_idx" ON "session"("impersonatedBy");
 
 -- CreateIndex
-CREATE INDEX "verification_value_idx" ON "verification"("value");
+CREATE INDEX "verification_value_idx" ON "verification" USING HASH ("value");
 
 -- wssp:commit-marker (lets the runner prove this transaction committed; keep it last)
 DO $wssp$ DECLARE history text := current_setting('wssp.history', true); BEGIN IF history <> '' THEN EXECUTE format('UPDATE %s SET "logs" = %L WHERE "id" = (SELECT "id" FROM %s WHERE "finished_at" IS NULL AND "rolled_back_at" IS NULL ORDER BY "started_at" DESC LIMIT 1)', history::oid::regclass, 'wssp:committed', history::oid::regclass); END IF; END $wssp$;

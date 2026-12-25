@@ -298,17 +298,25 @@ describe.each([
     expect(fx.navigate).not.toHaveBeenCalled();
     expect(fx.invalidate).not.toHaveBeenCalled();
   });
-  it("keeps the setup form and says the email is taken instead of killing the link", async () => {
+  it("replaces the setup form with recovery guidance when the setup email is already taken", async () => {
     fx.setup = true;
     fx.claim.mockRejectedValueOnce(
       Object.assign(new Error("conflict"), { code: "SETUP_EMAIL_TAKEN" }),
     );
     render(<Page />);
     submit(messages, messages.resetPassword.setup.submit);
-    expect((await screen.findByRole("alert")).textContent).toBe(messages.bootstrapSetup.emailTaken);
-    // The link is still spendable: no dead-link card, no rejection of the token.
+    expect(await screen.findByText(messages.resetPassword.setup.emailTakenTitle)).toBeTruthy();
+    expect(screen.getByText(messages.resetPassword.setup.emailTakenDescription)).toBeTruthy();
+    expect(messages.resetPassword.setup.emailTakenDescription).toContain(
+      "pnpm deploy:generate-admin",
+    );
+    // The password-only form is removed; the operator gets recovery guidance and back-to-login.
+    expect(screen.queryByLabelText(messages.resetPassword.newPasswordLabel)).toBeNull();
+    expect(screen.queryByRole("button", { name: messages.resetPassword.setup.submit })).toBeNull();
     expect(screen.queryByText(messages.resetPassword.setup.invalidTitle)).toBeNull();
-    expect(screen.getByLabelText(messages.resetPassword.newPasswordLabel)).toBeTruthy();
+    expect(screen.getByText(messages.forgotPassword.backToLogin).closest("a")?.dataset.to).toBe(
+      "/$lang/login",
+    );
     expect(fx.navigate).not.toHaveBeenCalled();
     expect(fx.invalidate).not.toHaveBeenCalled();
     expect(fx.toastError).not.toHaveBeenCalled();

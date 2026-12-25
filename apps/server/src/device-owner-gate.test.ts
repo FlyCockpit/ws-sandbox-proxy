@@ -60,6 +60,7 @@ vi.mock("./lifecycle.js", () => ({
     onShutdown: vi.fn(),
     beforeListen: vi.fn(),
     onDrain: vi.fn(),
+    onAfterHttpDrain: vi.fn(),
     signal: new AbortController().signal,
   }),
   withTimeout: vi.fn(),
