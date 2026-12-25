@@ -26,7 +26,7 @@ model TunnelServerConfig {
   /// Finite limit across an account's sandboxes, also used by older servers.
   maxTunnelsPerOwner   Int       @default(10)
   /// True when the admin disables the local account cap. Null keeps the finite limit.
-  unlimitedPerOwner   Boolean?
+  unlimitedPerOwner    Boolean?
   /// Turning off: set by the admin; the integration is off for callers while
   /// the controller deletes every tunnel with this credential, then removes
   /// this row.

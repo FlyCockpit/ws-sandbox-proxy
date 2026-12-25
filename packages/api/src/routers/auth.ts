@@ -20,7 +20,7 @@ function passwordCapabilities({ hasPasswordCredential }: { hasPasswordCredential
  * handshakes per hour) to 30.
  *
  * Fail-CLOSED, per the procedure-budget contract: fail-open is "never for
- * spend, mail, or unbounded writes", and each point here opens a real
+ * spend, mail, or unbounded writes", and each uncached point here opens a real
  * outbound SMTP connection and confirms to an anonymous caller that email is
  * configured. Apply the doc's ten-minute test: losing this bucket for ten
  * minutes during a Redis blip would hand an anonymous client exactly the
@@ -58,6 +58,59 @@ export function verifyEmailTransportBudgetKey(clientIp: string | undefined): str
   return "ip:unknown";
 }
 
+/**
+ * Process-local verdict cache for the SMTP probe. Every
+ * `verifyEmailTransport` call used to pay a full SMTP handshake against the
+ * app's own configured host, so the login page's preflight could be turned
+ * into a steady stream of outbound connections by anyone who can reach the
+ * public procedure (the per-IP budget caps that, but a fleet of IPs or a
+ * NAT-heavy network still multiplied handshakes). One probe now answers for
+ * the whole process for 60 s — long enough to collapse bursts, short enough
+ * that a fixed-or-broken SMTP config is reflected within a minute.
+ *
+ * `false` verdicts are cached too: an unreachable host would otherwise be
+ * re-probed on every call, which is exactly the traffic this cache exists to
+ * bound. Rejections are NEVER cached — the real `verifyTransport` never
+ * rejects (it reports `false` instead), but a future transport that can
+ * throw must not pin a stale failure (or hide a fresh success) behind the
+ * TTL, and the next caller gets a real retry.
+ */
+const VERIFY_TRANSPORT_CACHE_MS = 60_000;
+
+let verifyTransportCache: { ok: boolean; expiresAt: number } | undefined;
+let verifyTransportInflight: PromiseLike<boolean> | undefined;
+
+/**
+ * `now` is injectable so tests can walk the clock past the TTL without
+ * fake-timer bookkeeping around the router client.
+ */
+export async function verifyEmailTransportCached(now = Date.now()): Promise<boolean> {
+  const cached = verifyTransportCache;
+  if (cached && now < cached.expiresAt) return cached.ok;
+
+  // Single-flight: concurrent callers arriving while a probe is still running
+  // share its promise, so a burst of logins costs ONE SMTP handshake, not one
+  // per caller. The shared promise is never mutated afterwards, so nobody can
+  // observe another caller's rejection.
+  verifyTransportInflight ??= (async () => {
+    try {
+      const ok = await verifyTransport();
+      verifyTransportCache = { ok, expiresAt: Date.now() + VERIFY_TRANSPORT_CACHE_MS };
+      return ok;
+    } finally {
+      verifyTransportInflight = undefined;
+    }
+  })();
+
+  return verifyTransportInflight;
+}
+
+/** Test hook: the cache is module state, so sequential tests must reset it. */
+export function resetVerifyEmailTransportCacheForTests(): void {
+  verifyTransportCache = undefined;
+  verifyTransportInflight = undefined;
+}
+
 export const authRouter = {
   /**
    * Whether the signed-in user may change a password-bearing credential.
@@ -86,16 +139,18 @@ export const authRouter = {
    * when SMTP is unreachable.
    *
    * Public: the caller is mid-2FA (password verified, but no full session yet),
-   * so a protected procedure can't be used. Each call makes the server open a
-   * real SMTP connection against the app's OWN configured host — and tells an
-   * anonymous caller whether email is configured — so it carries its own
-   * procedure budget (see {@link consumeVerifyEmailTransportBudget}) rather
-   * than relying on the shared `/rpc` limiter. Returns `{ ok }` rather than
-   * throwing so the client can branch cleanly.
+   * so a protected procedure can't be used. Each UNCACHED call makes the server
+   * open a real SMTP connection against the app's OWN configured host — and
+   * tells an anonymous caller whether email is configured — so it carries its
+   * own procedure budget (see {@link consumeVerifyEmailTransportBudget}) rather
+   * than relying on the shared `/rpc` limiter, and the verdict itself is shared
+   * process-wide for 60 s via {@link verifyEmailTransportCached} so bursts cost
+   * one handshake. Returns `{ ok }` rather than throwing so the client can
+   * branch cleanly.
    */
   verifyEmailTransport: publicProcedure.handler(async ({ context }) => {
     await consumeVerifyEmailTransportBudget(verifyEmailTransportBudgetKey(context.clientIp));
-    return { ok: await verifyTransport() };
+    return { ok: await verifyEmailTransportCached() };
   }),
   /**
    * Persist the signed-in user's preferred UI locale. Called silently from

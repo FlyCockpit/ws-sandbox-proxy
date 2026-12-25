@@ -32,6 +32,16 @@ const db = await pgTestDatabase();
 const { auth } = await import("./index");
 const { handlePasswordAuthRequest } = await import("./password-auth-handler");
 const { poolInviteSignup } = await import("./signup-policy");
+const { drainAuthEmails } = await import("./email-dispatch");
+/** The verification URL of the most recent mail, after the background
+ * dispatcher has composed it. Reset/verification mail is dispatched in the
+ * background now (the response must not leak account existence through SMTP
+ * latency), so drain before reading or the last URL may still belong to an
+ * earlier test's mail. */
+const latestVerificationUrl = async () => {
+  await drainAuthEmails();
+  return mail.urls.at(-1);
+};
 afterAll(() => db.close());
 const password = "correct-horse-battery-pool";
 async function invite() {
@@ -87,7 +97,7 @@ it.each(["http", "direct"] as const)(
     });
     expect(await db.inspect.share.count({ where: { poolId: f.row.poolId } })).toBe(0);
     expect((await post({ email: f.email, password }, "/sign-in/email")).status).toBe(403);
-    const verification = mail.urls.at(-1)!;
+    const verification = (await latestVerificationUrl())!;
     const token = new URL(verification).searchParams.get("token")!;
     if (transport === "http") await auth.handler(new Request(verification));
     else await auth.api.verifyEmail({ query: { token } });
@@ -127,7 +137,7 @@ it.each(["revoke", "rotate", "expire"] as const)(
     expect(
       (await post({ email: f.email, name: "Pending", password, poolInviteToken: f.token })).status,
     ).toBe(200);
-    const verification = mail.urls.at(-1)!;
+    const verification = (await latestVerificationUrl())!;
     if (action === "revoke")
       await db.inspect.shareInvite.update({
         where: { id: f.row.id },

@@ -52,6 +52,9 @@
     "./mcp-consent-reasons": {
       "default": "./src/mcp-consent-reasons.ts"
     },
+    "./email-dispatch": {
+      "default": "./src/email-dispatch.ts"
+    },
     "./password-pepper": {
       "default": "./src/password-pepper.ts"
     },

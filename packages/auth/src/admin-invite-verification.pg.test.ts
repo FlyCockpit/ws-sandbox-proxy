@@ -38,9 +38,15 @@ const { handlePasswordAuthRequest } = await import("./password-auth-handler");
 const { adminInviteAcceptUrl } = await import("./test/legacy-admin-invite");
 const { issueAdminInvite } = await import("./admin-invite-verification");
 const { sendEmail } = await import("@wssp/mailer");
-/** Mails Better Auth sent to one address (verification resends, resets). */
-const mailsTo = (email: string) =>
-  vi.mocked(sendEmail).mock.calls.filter(([message]) => message.to === email).length;
+const { drainAuthEmails } = await import("./email-dispatch");
+/** Mails Better Auth sent to one address (verification resends, resets).
+ * Reset/verification mail is dispatched in the background now (the response
+ * must not leak account existence through SMTP latency), so drain the
+ * dispatcher before counting or the mail may not have been composed yet. */
+const mailsTo = async (email: string) => {
+  await drainAuthEmails();
+  return vi.mocked(sendEmail).mock.calls.filter(([message]) => message.to === email).length;
+};
 afterAll(() => db.close());
 
 const SECRET = "admin-invite-pg-test-secret-at-least-32-chars";
@@ -125,7 +131,7 @@ describe("link-only admin invitation acceptance against Better Auth", () => {
     ).not.toBeNull();
     expect((await post("/request-password-reset", { email: invite.email })).status).toBe(200);
     expect(await db.inspect.user.count({ where: { email: invite.email } })).toBe(0);
-    expect(mailsTo(invite.email)).toBe(0);
+    expect(await mailsTo(invite.email)).toBe(0);
     const [first, second] = await Promise.all([redeem(invite.token), redeem(invite.token)]);
     expect([first.status, second.status].sort()).toEqual([200, 400]);
     expect(first.headers.getSetCookie()).toEqual([]);
@@ -140,7 +146,7 @@ describe("link-only admin invitation acceptance against Better Auth", () => {
     expect((await post("/sign-in/email", { email: invite.email, password: CHOSEN })).status).toBe(
       200,
     );
-    expect(mailsTo(invite.email)).toBe(0);
+    expect(await mailsTo(invite.email)).toBe(0);
   });
 
   it("rejects an expired, replaced, revoked or altered link", async () => {
@@ -349,7 +355,7 @@ describe("legacy admin invitation acceptance against the real Better Auth", () =
     expect(await flags(invitee.userId)).toEqual({ emailVerified: false, mustChangePassword: true });
     // That refusal re-sends one verification link (sendOnSignIn): the way in
     // when the invite link was lost or expired.
-    expect(mailsTo(invitee.email)).toBe(1);
+    expect(await mailsTo(invitee.email)).toBe(1);
 
     const accept = new URL(
       await adminInviteAcceptUrl({
@@ -370,7 +376,7 @@ describe("legacy admin invitation acceptance against the real Better Auth", () =
     const signIn = await post("/sign-in/email", { email: invitee.email, password: TEMPORARY });
     expect(signIn.status, await signIn.clone().text()).toBe(200);
     // Accepting and the sign-in after it mail nothing more.
-    expect(mailsTo(invitee.email)).toBe(1);
+    expect(await mailsTo(invitee.email)).toBe(1);
     const cookie = cookiesFrom(signIn);
     const wrong = await post(
       "/change-password",

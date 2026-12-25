@@ -825,3 +825,257 @@ it("invokes onShutdown callbacks once when shutting down and immediately if alre
   await vi.advanceTimersByTimeAsync(5000);
   expect(process.exit).toHaveBeenCalledWith(0);
 });
+
+describe("beforeListen", () => {
+  it("runs the step after Postgres/Redis are ready and before heartbeat, worker and listen", async () => {
+    const events: string[] = [];
+    state.postgres.mockImplementation(async () => {
+      events.push("postgres-ready");
+    });
+    state.redis.mockImplementation(async () => {
+      events.push("redis-ready");
+    });
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.beforeListen(() => {
+      events.push("before-listen");
+    });
+    await lifecycle.start(() => {
+      events.push("listen");
+      return { close: vi.fn(), closeIdleConnections: vi.fn() };
+    });
+    expect(events).toEqual(["postgres-ready", "redis-ready", "before-listen", "listen"]);
+    // The heartbeat and the embedded worker start only after the step ran.
+    expect(instance.start).toHaveBeenCalledOnce();
+    expect(events.indexOf("before-listen")).toBeLessThan(events.indexOf("listen"));
+  });
+
+  it("fails startup at the before_listen step without listening or starting workers", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    const listen = vi.fn(() => ({ close: vi.fn(), closeIdleConnections: vi.fn() }));
+    lifecycle.beforeListen(() => {
+      throw new Error("pepper sync refused");
+    });
+    await lifecycle.start(listen);
+    expect(listen).not.toHaveBeenCalled();
+    expect(state.start).not.toHaveBeenCalled();
+    expect(instance.start).not.toHaveBeenCalled();
+    expect(errorLog).toHaveBeenCalledWith(
+      "[server] Startup failed:",
+      expect.objectContaining({ step: "before_listen" }),
+    );
+    expect(process.exit).toHaveBeenCalledWith(1);
+    errorLog.mockRestore();
+  });
+
+  it("awaits a beforeListen promise before the worker and listener start", async () => {
+    let finish!: () => void;
+    const events: string[] = [];
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.beforeListen(
+      () =>
+        new Promise<void>((resolve) => {
+          events.push("step-started");
+          finish = resolve;
+        }),
+    );
+    const starting = lifecycle.start(() => {
+      events.push("listen");
+      return { close: vi.fn(), closeIdleConnections: vi.fn() };
+    });
+    await vi.waitFor(() => expect(events).toContain("step-started"));
+    expect(state.start).not.toHaveBeenCalled();
+    finish();
+    await starting;
+    expect(state.start).toHaveBeenCalledOnce();
+    expect(events).toContain("listen");
+  });
+
+  it("skips the step when startup is cancelled before dependencies are ready", async () => {
+    let releasePostgres!: () => void;
+    let ran = false;
+    state.postgres.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          releasePostgres = resolve;
+        }),
+    );
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.beforeListen(() => {
+      ran = true;
+    });
+    const listen = vi.fn(() => ({ close: vi.fn(), closeIdleConnections: vi.fn() }));
+    const starting = lifecycle.start(listen);
+    listeners.get("SIGINT")?.();
+    releasePostgres!();
+    await starting;
+    expect(ran).toBe(false);
+    expect(listen).not.toHaveBeenCalled();
+  });
+
+  it("throws on a second registration", async () => {
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.beforeListen(() => {});
+    expect(() => lifecycle.beforeListen(() => {})).toThrow("beforeListen already registered.");
+  });
+});
+
+describe("onDrain", () => {
+  it("awaits drain steps inside shutdown before disconnecting the databases", async () => {
+    vi.useFakeTimers();
+    let drained!: () => void;
+    state.events.length = 0;
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.onDrain(
+      () =>
+        new Promise<void>((resolve) => {
+          state.events.push("drain-started");
+          drained = () => {
+            state.events.push("drain-finished");
+            resolve();
+          };
+        }),
+    );
+    await lifecycle.start(() => ({ close: (done) => done() }));
+    listeners.get("SIGTERM")!();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(state.events).toContain("drain-started");
+    expect(state.disconnectDb).not.toHaveBeenCalled();
+    expect(state.disconnectAuditDb).not.toHaveBeenCalled();
+    drained();
+    await vi.waitFor(() => expect(state.disconnectDb).toHaveBeenCalledOnce());
+    expect(state.events.indexOf("drain-finished")).toBeLessThan(
+      state.events.indexOf("db-disconnect"),
+    );
+    expect(process.exit).toHaveBeenCalledWith(0);
+  });
+
+  it("does not let a failing drain step skip the remaining teardown", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.onDrain(() => Promise.reject(new Error("email drain blew up")));
+    await lifecycle.start(() => ({ close: (done) => done() }));
+    listeners.get("SIGTERM")!();
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.waitFor(() => expect(state.disconnectDb).toHaveBeenCalledOnce());
+    expect(process.exit).toHaveBeenCalledWith(0);
+    expect(errorLog).toHaveBeenCalledWith(
+      "[server] Drain step failed:",
+      expect.objectContaining({ code: "server_drain_step_failed", errorClass: "Error" }),
+    );
+    errorLog.mockRestore();
+  });
+
+  it("runs every registered drain step", async () => {
+    const first = vi.fn(async () => {});
+    const second = vi.fn(() => {});
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.onDrain(first);
+    lifecycle.onDrain(second);
+    await lifecycle.start(() => ({ close: (done) => done() }));
+    listeners.get("SIGTERM")!();
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.waitFor(() => expect(process.exit).toHaveBeenCalledWith(0));
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).toHaveBeenCalledOnce();
+  });
+});
+
+describe("onAfterHttpDrain", () => {
+  it("runs after the HTTP server finishes draining and before Prisma disconnects", async () => {
+    vi.useFakeTimers();
+    state.events.length = 0;
+    let finishHttpClose!: () => void;
+    let finishPostHttpDrain!: () => void;
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.onAfterHttpDrain(
+      () =>
+        new Promise<void>((resolve) => {
+          state.events.push("after-http-drain-started");
+          finishPostHttpDrain = () => {
+            state.events.push("after-http-drain-finished");
+            resolve();
+          };
+        }),
+    );
+    await lifecycle.start(() => ({
+      close: (done) => {
+        state.events.push("http-close-started");
+        finishHttpClose = () => {
+          state.events.push("http-close-finished");
+          done();
+        };
+      },
+    }));
+
+    listeners.get("SIGTERM")!();
+    await vi.advanceTimersByTimeAsync(5000);
+    // HTTP close is still in progress: post-HTTP drain must not have started yet.
+    expect(state.events).toContain("http-close-started");
+    expect(state.events).not.toContain("after-http-drain-started");
+    expect(state.disconnectDb).not.toHaveBeenCalled();
+
+    finishHttpClose();
+    await vi.waitFor(() => expect(state.events).toContain("after-http-drain-started"));
+    // Post-HTTP drain is still running: Prisma must remain connected.
+    expect(state.disconnectDb).not.toHaveBeenCalled();
+    expect(state.disconnectAuditDb).not.toHaveBeenCalled();
+
+    finishPostHttpDrain();
+    await vi.waitFor(() => expect(state.disconnectDb).toHaveBeenCalledOnce());
+    expect(state.events.indexOf("http-close-finished")).toBeLessThan(
+      state.events.indexOf("after-http-drain-started"),
+    );
+    expect(state.events.indexOf("after-http-drain-finished")).toBeLessThan(
+      state.events.indexOf("db-disconnect"),
+    );
+    expect(process.exit).toHaveBeenCalledWith(0);
+  });
+
+  it("does not let a failing post-HTTP drain step skip Prisma disconnect", async () => {
+    const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { createServerLifecycle } = await import("./lifecycle");
+    const lifecycle = createServerLifecycle();
+    lifecycle.onAfterHttpDrain(() => Promise.reject(new Error("post-http drain blew up")));
+    await lifecycle.start(() => ({ close: (done) => done() }));
+    listeners.get("SIGTERM")!();
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.waitFor(() => expect(state.disconnectDb).toHaveBeenCalledOnce());
+    expect(process.exit).toHaveBeenCalledWith(0);
+    expect(errorLog).toHaveBeenCalledWith(
+      "[server] Post-HTTP drain step failed:",
+      expect.objectContaining({
+        code: "server_after_http_drain_step_failed",
+        errorClass: "Error",
+      }),
+    );
+    errorLog.mockRestore();
+  });
+});
+
+describe("the real entrypoint wires the pre-listen step", () => {
+  it("moves the database-backed boot work into beforeListen and registers the post-HTTP email drain", () => {
+    const source = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+    // The boot work is awaited inside the pre-listen step, not at top level:
+    // the old entrypoint opened a top-level `try {` right before the await.
+    expect(source).toMatch(/lifecycle\.beforeListen\(async \(\) => \{/);
+    expect(source).not.toMatch(/^try \{\n {2}await syncPasswordPepper/m);
+    expect(source).toContain("await syncPasswordPepper(prisma, passwordPepper)");
+    expect(source).toContain("await issueBootstrapTokenIfNeeded({");
+    // The step (and the post-HTTP email drain) are wired before the server starts.
+    expect(source.indexOf("lifecycle.beforeListen(")).toBeLessThan(
+      source.indexOf("await lifecycle.start("),
+    );
+    expect(source).toContain("lifecycle.onAfterHttpDrain(() => drainAuthEmails())");
+    expect(source).toContain("await lifecycle.start(");
+  });
+});

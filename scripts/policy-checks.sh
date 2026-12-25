@@ -279,7 +279,10 @@ filter_destructive_comments() {
         if ($0 ~ /^[[:space:]]*(#|\/\/)/) exit 1
         if (path ~ /\.sql$/ && $0 ~ /^[[:space:]]*--/) exit 1
         if ($0 ~ /^[[:space:]]*--[[:space:]]/) exit 1
-        if ($0 ~ /^[[:space:]]*\*[^/]/) exit 1
+        # Written as a two-condition test (not `\*[^/]`) so the filter also
+        # works with BSD awk, where `[^/]` after `*` cannot be trusted to
+        # backtrack the same way; a closing `*/` line must stay visible.
+        if ($0 ~ /^[[:space:]]*\*./ && $0 !~ /^[[:space:]]*\*\//) exit 1
         if ($0 ~ /^[[:space:]]*\/\*[^*]/) {
           if ($0 !~ /\*\//) exit 1
           remainder = $0
@@ -350,7 +353,7 @@ filter_reviewed_destructive_occurrences() {
   local hits="$1"
   local -A expected=() source_seen=() found_max=()
   local spec path digest count key source_key hit text actual
-  for spec in "${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]}"; do
+  for spec in "${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]+"${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]}"}"; do
     IFS='|' read -r path digest count <<<"$spec"
     key="$path|$digest"
     expected["$key"]="$count"
@@ -396,7 +399,7 @@ filter_reviewed_destructive_occurrences() {
 is_reviewed_destructive_line() {
   local path="$1" text="$2" spec manifest_path digest count
   digest="$(printf '%s' "$text" | line_sha256)" || return 1
-  for spec in "${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]}"; do
+  for spec in "${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]+"${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]}"}"; do
     IFS='|' read -r manifest_path _ count <<<"$spec"
     if [[ "$path" == "$manifest_path" && "$spec" == "$path|$digest|$count" ]]; then
       return 0
@@ -1193,7 +1196,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     "client.user.$structural_delete_many({ where: { id: 'known' } });" \
     >"$structural_path"
   structural_hits="$(node scripts/check-destructive-operations.mjs --scan "$structural_path")"
-  structural_manifest=("${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]}")
+  structural_manifest=("${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]+"${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]}"}")
   REVIEWED_DESTRUCTIVE_OCCURRENCES=() # No reviewed operation exists in this disposable fixture.
   structural_kept="$(filter_destructive_audited "$(filter_reviewed_destructive_occurrences "$(filter_destructive_comments "$structural_hits")")")"
   expected_structural_hits="$(printf '%s\n' \
@@ -1208,7 +1211,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     "$structural_path:11:const first = \`$structural_delete_from users;\`; const second = \`$structural_delete_from audit WHERE id = 1;\`;" \
     "$structural_path:12:client.user.$structural_delete_many(); // destructive:audited — marker cannot bless an operation" \
     '    ^ the marker only covers a MENTION (in a comment or a quoted string) — this line runs the command.')"
-  REVIEWED_DESTRUCTIVE_OCCURRENCES=("${structural_manifest[@]}")
+  REVIEWED_DESTRUCTIVE_OCCURRENCES=("${structural_manifest[@]+"${structural_manifest[@]}"}")
   rm -r "$structural_dir"
   if [[ "$structural_kept" != "$expected_structural_hits" ]]; then
     echo "self-test FAILED: literal destructive operations were not preserved through production filters" >&2
@@ -1224,7 +1227,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
   manifest_line="prisma db ""push $manifest_flag"
   printf '%s\n' "$manifest_line" >"$manifest_dir/known.sh"
   manifest_digest="$(printf '%s' "$manifest_line" | line_sha256)"
-  saved_manifest=("${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]}")
+  saved_manifest=("${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]+"${REVIEWED_DESTRUCTIVE_OCCURRENCES[@]}"}")
   REVIEWED_DESTRUCTIVE_OCCURRENCES=("$manifest_dir/known.sh|$manifest_digest|1")
   manifest_hits="$(run_grep -HInE "$DESTRUCTIVE_RE" "$manifest_dir/known.sh")"
   if [[ -n "$(filter_reviewed_destructive_occurrences "$manifest_hits")" ]]; then
@@ -1247,7 +1250,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     rm -r "$manifest_dir"
     exit 1
   fi
-  REVIEWED_DESTRUCTIVE_OCCURRENCES=("${saved_manifest[@]}")
+  REVIEWED_DESTRUCTIVE_OCCURRENCES=("${saved_manifest[@]+"${saved_manifest[@]}"}")
   rm -r "$manifest_dir"
   echo "ok: reviewed destructive occurrences reject duplicates and appended SQL"
 
@@ -1272,7 +1275,7 @@ if [[ "${1:-}" == "--self-test" ]]; then
     echo "self-test FAILED: appended SQL in actual wrapper path was accepted" >&2
     exit 1
   fi
-  REVIEWED_DESTRUCTIVE_OCCURRENCES=("${saved_manifest[@]}")
+  REVIEWED_DESTRUCTIVE_OCCURRENCES=("${saved_manifest[@]+"${saved_manifest[@]}"}")
   echo "ok: actual wrapper path rejects duplicate occurrence and appended SQL"
 
   inventory_probe="$(mktemp "$ROOT/scripts/.policy-checks-untracked.XXXXXX")"
@@ -2083,6 +2086,24 @@ if [[ "${1:-}" == "--self-test" ]]; then
     echo "self-test FAILED: block-comment prefix hid live same-line SQL" >&2
     exit 1
   fi
+  # Block-comment handling through the production filter (one hit line per
+  # call): a ` * ...` continuation line holding SQL is filtered, but a
+  # closing `*/ ...` line with live SQL after it stays visible — the
+  # BSD-awk-portable two-condition rule; `[^/]` cannot be trusted to keep it.
+  block_comment_dir="$(mktemp -d)"
+  hidden_drop="DROP"" TABLE hidden_fixture"
+  closing_drop_line="DROP"" TABLE closing_fixture"
+  block_cont_hit="probe.ts:1: * $hidden_drop"
+  block_close_hit="probe.ts:2: */ psql -c \"$closing_drop_line\""
+  block_kept="$(filter_destructive_comments "$(printf '%s\n' "$block_cont_hit" "$block_close_hit")")"
+  block_expected="$(printf '%s\n' "$block_close_hit")"
+  if [[ "$block_kept" != "$block_expected" ]]; then
+    echo "self-test FAILED: block-comment continuation/closing lines were not filtered exactly" >&2
+    printf '%s\n' "$block_kept" >&2
+    rm -r "$block_comment_dir"
+    exit 1
+  fi
+  rm -r "$block_comment_dir"
   tailwind_only='className="font-medium truncate"'
   tailwind_plus_sql="$tailwind_only; $same_line_drop"
   if printf '%s\n' "$tailwind_only" | grep -qE "$DESTRUCTIVE_RE"; then
@@ -2409,7 +2430,9 @@ if ((${#find_many_files[@]} > 0)); then
       hits="${hits:+$hits$'\n'}$file_hits"
     fi
   done
-  hits="$(filter_paths "$hits" "${PAGINATION_ALLOWLIST[*]}")"
+  # `:-` keeps this safe under `set -u` when the allowlist is empty (bash 3.2
+  # treats "${ARR[*]}" of an empty array as unbound).
+  hits="$(filter_paths "$hits" "${PAGINATION_ALLOWLIST[*]:-}")"
   report "Unbounded prisma findMany (no \`take:\`). Use cursorPageInput + pageTake()/cursorPage() from packages/api/src/lib/pagination.ts, or add '// pagination:audited — <what bounds it>' above the call." "$hits"
 fi
 

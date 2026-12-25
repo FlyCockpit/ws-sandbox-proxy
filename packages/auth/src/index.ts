@@ -21,6 +21,7 @@ import {
   passwordChangeRevocationTarget,
   revokeCredentialsAfterPasswordChange,
 } from "./credential-revocation.js";
+import { dispatchAuthEmail } from "./email-dispatch.js";
 import {
   DISABLED_BETTER_AUTH_PATHS,
   deviceIssuanceGuard,
@@ -253,7 +254,7 @@ export const auth = betterAuth({
       // Sweep again to catch authority minted while that transaction was open.
       await revokeCredentialsAfterPasswordChange(user.id, { revokeSessions: true });
     },
-    sendResetPassword: async ({ user, url }) => {
+    sendResetPassword: ({ user, url }): Promise<void> => {
       // Same locale-resolution dance as sendVerificationEmail: Better-Auth's
       // callback `user` is typed against the base user shape, so `locale`
       // (an additionalField) isn't on it. Fetch the row via Prisma so the
@@ -264,50 +265,73 @@ export const auth = betterAuth({
       // endpoint, which validates the token and redirects to the `redirectTo`
       // passed by the client (the web /$lang/reset-password page) with
       // `?token=` appended (or `?error=INVALID_TOKEN` on a bad token).
-      const row = await prisma.user.findUnique({
-        where: { id: user.id },
-        select: { locale: true },
+      //
+      // The lookup and SMTP send run on the background dispatcher (below):
+      // response timing must not reveal whether the address has an account.
+      dispatchAuthEmail({
+        label: "password_reset",
+        run: async () => {
+          const row = await prisma.user.findUnique({
+            where: { id: user.id },
+            select: { locale: true },
+          });
+          const { subject, html } = renderResetPassword({
+            url,
+            locale: row?.locale ?? "en-US",
+          });
+          await sendEmail({
+            to: user.email,
+            subject,
+            html,
+          });
+        },
       });
-      const { subject, html } = renderResetPassword({
-        url,
-        locale: row?.locale ?? "en-US",
-      });
-      await sendEmail({
-        to: user.email,
-        subject,
-        html,
-      });
+      // Better-Auth awaits this hook: resolve immediately (the dispatch above
+      // already runs detached) so the response never waits on SMTP.
+      return Promise.resolve();
     },
   },
   emailVerification: {
-    sendVerificationEmail: async ({ user, url }) => {
+    sendVerificationEmail: ({ user, url }): Promise<void> => {
       // Better-Auth's `additionalFields` are present at runtime but the
       // sendVerificationEmail callback's `user` is typed against the base
       // user shape — `locale` isn't on it. Fetch the row via Prisma so the
       // recipient's preferred locale routes through to the renderer (which
       // falls back to en-US for any unsupported / missing value).
-      const row = await prisma.user.findUnique({
-        where: { id: user.id },
-        select: { locale: true },
+      //
+      // The lookup, render and SMTP send run on the background dispatcher
+      // (./email-dispatch.ts): response timing must not reveal whether the
+      // address has an account.
+      dispatchAuthEmail({
+        label: "email_verification",
+        run: async () => {
+          const row = await prisma.user.findUnique({
+            where: { id: user.id },
+            select: { locale: true },
+          });
+          const { subject, html } = renderVerifyEmail({
+            // `url` points at Better-Auth's /api/auth/verify-email endpoint, which
+            // validates the token and then redirects to the `callbackURL` query
+            // param — defaulting to `/` if nobody sets one. Rewrite it here (rather
+            // than at each call site) so every verification email, whatever
+            // triggered it, lands on the web /$lang/verify-email page with either a
+            // confirmation or Better-Auth's `?error=` code.
+            // CORS_ORIGIN is the web app's origin when it is served from a
+            // different host than this API. Passing it makes the callback absolute
+            // so the emailed link lands on the app, not on the API hostname.
+            url: withVerificationCallback(url, row?.locale, env.CORS_ORIGIN),
+            locale: row?.locale ?? "en-US",
+          });
+          await sendEmail({
+            to: user.email,
+            subject,
+            html,
+          });
+        },
       });
-      const { subject, html } = renderVerifyEmail({
-        // `url` points at Better-Auth's /api/auth/verify-email endpoint, which
-        // validates the token and then redirects to the `callbackURL` query
-        // param — defaulting to `/` if nobody sets one. Rewrite it here (rather
-        // than at each call site) so every verification email, whatever
-        // triggered it, lands on the web /$lang/verify-email page with either a
-        // confirmation or Better-Auth's `?error=` code.
-        // CORS_ORIGIN is the web app's origin when it is served from a
-        // different host than this API. Passing it makes the callback absolute
-        // so the emailed link lands on the app, not on the API hostname.
-        url: withVerificationCallback(url, row?.locale, env.CORS_ORIGIN),
-        locale: row?.locale ?? "en-US",
-      });
-      await sendEmail({
-        to: user.email,
-        subject,
-        html,
-      });
+      // Better-Auth awaits this hook: resolve immediately (the dispatch above
+      // already runs detached) so the response never waits on SMTP.
+      return Promise.resolve();
     },
     sendOnSignUp: true,
     // `requireEmailVerification` above rejects a correct password on an

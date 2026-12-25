@@ -20,6 +20,8 @@ export const webVars = {
   VITE_SERVER_URL: originUrl("VITE_SERVER_URL").optional(),
   VITE_DEV_PORT: z.coerce.number().int().min(1).max(65_535).optional(),
   VITE_DEV_SERVER_URL: originUrl("VITE_DEV_SERVER_URL").optional(),
+  /** Opt-in TanStack devtools panels in local dev (`1` enables; ignored in production). */
+  VITE_DEVTOOLS: z.enum(["0", "1"]).optional(),
   /** Base URL of the product docs (the repository's `docs/` directory). Unset: no doc links. */
   VITE_DOCS_URL: httpUrl("VITE_DOCS_URL").optional(),
 };

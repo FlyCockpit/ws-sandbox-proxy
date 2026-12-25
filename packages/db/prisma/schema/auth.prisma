@@ -139,6 +139,9 @@ model Session {
   // Backs the daily expired-token sweep (`reap-expired-auth-tokens`), which
   // selects id pages by `expiresAt < now`. Matches Verification.
   @@index([expiresAt])
+  // Backs impersonation revocation (credential-revocation.ts), which finds and
+  // deletes the sessions an impersonating user opened via `impersonatedBy`.
+  @@index([impersonatedBy])
   @@map("session")
 }
 
@@ -175,6 +178,12 @@ model Verification {
   expiresAt  DateTime
 
   @@index([identifier])
+  // Better Auth resolves a verification challenge by its token (`value`) on
+  // sign-in / email-verification paths (e.g. password-sign-in-fence.ts,
+  // password-reset-adapter.ts filter by `value`). Hash (not B-tree) because
+  // Better-Auth OAuth authorization-query JSON stored in `value` can exceed
+  // PostgreSQL's ~2704-byte B-tree key limit and lookups are equality-only.
+  @@index([value], type: Hash)
   @@index([expiresAt])
   @@map("verification")
 }

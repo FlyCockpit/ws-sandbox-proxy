@@ -1727,6 +1727,18 @@ export const ENV_VARS: EnvVar[] = [
     example: "http://localhost:3000",
   },
   {
+    key: "VITE_DEVTOOLS",
+    group: "web",
+    file: "web",
+    source: "manual",
+    example: "1",
+    choices: [{ value: "1" }, { value: "0" }],
+    comment: [
+      "Opt-in TanStack Router and React Query devtools in local dev (1 enables).",
+      "Off by default and always stripped from production builds.",
+    ],
+  },
+  {
     key: "VITE_DOCS_URL",
     group: "web",
     file: "web",
