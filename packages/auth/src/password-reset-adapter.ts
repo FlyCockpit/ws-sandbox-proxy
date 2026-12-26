@@ -51,7 +51,10 @@ function deleteResetTokens(tx: CredentialTransactionClient, userId: string) {
  * outside transactions. Verification runs in one short transaction following
  * global lock order: admin governance (`490049`, only when activating an
  * unverified admin) -> password-write -> owner row lock; WSSP has no
- * shown-link metadata or IdP activation path.
+ * shown-link metadata or IdP activation path. Password-reset link inserts
+ * (`reset-password:*`) serialize under the owner row lock (never acquiring
+ * password-write) so password changes can snapshot pre-existing link IDs with
+ * an exact linearization cutoff.
  */
 export function createPasswordResetAdapter(database: CredentialTransactionDatabase = prisma) {
   return (options: BetterAuthOptions): Adapter => {
@@ -173,6 +176,29 @@ export function createPasswordResetAdapter(database: CredentialTransactionDataba
             });
             notifyBootstrapTokensInvalidated();
             return created;
+          }
+          if (
+            args.model.toLowerCase() === "verification" &&
+            typeof args.data.identifier === "string" &&
+            args.data.identifier.startsWith(RESET_PREFIX)
+          ) {
+            if (typeof args.data.value !== "string" || args.data.value.length === 0) {
+              throw new Error("Reset password verification requires a non-empty user id");
+            }
+            const userId = args.data.value;
+            // Serialize password-reset link inserts under the owner row lock
+            // (never taking password-write). Password changes snapshot
+            // pre-existing reset-link IDs under this same owner row lock, so
+            // every insert linearizes strictly before or after the snapshot
+            // regardless of clock skew or same-millisecond timestamps.
+            if (tx) {
+              await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${userId} FOR NO KEY UPDATE`;
+              return inner.create<T, R>(args);
+            }
+            return transact(async (client) => {
+              await client.$queryRaw`SELECT id FROM "user" WHERE id = ${userId} FOR NO KEY UPDATE`;
+              return make(client).create<T, R>(args);
+            });
           }
           return inner.create<T, R>(args);
         },

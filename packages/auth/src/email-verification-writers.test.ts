@@ -79,11 +79,11 @@ const reviewed: Record<string, string> = {
   // no longer async and no mailbox proof input, writer or provider is added.
   // Reviewed 12-26 (reset-link-backport): every successful /change-password now also
   // revokes that account's still-unspent mailed reset links (revokePasswordResetLinks,
-  // fenced by the password-write lock's acquisition time); mailbox proof unchanged.
+  // scoped by the exact pre-change owner-lock ID snapshot); mailbox proof unchanged.
   // Reviewed 12-26 (links-sweep isolation): the links sweep's exhaustion no longer
   // starves the main credential sweep — its error is rethrown after both post-commit
   // sweeps and the guard's flag clear have run.
-  "packages/auth/src/index.ts": "da792bc9b0ecb25100513de99f027540dfc6cb80fcc6b4a3b05b7e2abd7e8ab3",
+  "packages/auth/src/index.ts": "53ad3046511f38c62b7b2a7aecc7f03e6f266fb9611e336c1a2eecab7d4e5a02",
   // Refusals only: no Better Auth create with emailVerified=true, no update carrying email,
   // no emailVerified write outside /verify-email. Writes nothing.
   // Activation: only mediates BA verify-email proof writes under PW -> owner,
@@ -91,8 +91,9 @@ const reviewed: Record<string, string> = {
   // Reviewed 12-06 (rel11-wssp): acquires owner fence before Better Auth 1.7.29's duplicate-reset deleteMany; activation/proof unchanged.
   // Reviewed 12-06 (boot-wssp-1206): serializes verified admin create and unverified->verified admin activation under lockAdminGovernance (490049 -> PW -> owner) and purges bootstrap/setup tokens; unverified signup leaves tokens intact; proof policy unchanged.
   // Reviewed 12-07 (flake-wssp-1207): notifies in-process bootstrap reminder listeners after committed admin activation/creation purges tokens; proof policy unchanged.
+  // Reviewed 12-26 (reset-link-insert-lock): serializes reset-password:* verification inserts under the owner row lock (never password-write); mailbox proof unchanged.
   "packages/auth/src/password-reset-adapter.ts":
-    "dfef2dffc4bc66e15d150641c83e1f5e748e8585a1be27f706f40790c1a11979",
+    "3a4885cf4628d3443ca8c269c211feb960ba4a799089e6acf6c3f5863b7b847f",
   "packages/auth/src/mailbox-proof-policy.ts":
     "b0f9738a039840e2abe1b026b768df4cc4d1d54dbaa3df7dd4d55875e9402c25",
   // Admin issuance, rotation and revocation write only Verification records.

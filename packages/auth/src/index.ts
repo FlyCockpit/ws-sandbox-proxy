@@ -45,7 +45,7 @@ import {
   confirmPasswordWriteLocked,
   guardPasswordAccountCreate,
   guardPasswordAccountUpdate,
-  passwordWriteLockAcquiredAt,
+  passwordChangePreExistingResetLinkIds,
 } from "./password-write-lock.js";
 import {
   notifySessionOwners,
@@ -495,14 +495,14 @@ export const auth = betterAuth({
         });
       }
       await terminalHooks.after(ctx);
-      // Every successful password change kills the reset links already mailed
-      // for the account (the change leaves no session for their bearer, but
-      // each link would still reset the password again). A link requested
-      // while this change ran was minted under the NEW password's authority,
-      // so only links from at or before the write lock's grant die. Links run
-      // before the main sweep with their own retry budget: the links still
-      // die when that sweep exhausts its retries. A rejected change (APIError)
-      // never reaches this.
+      // Every successful password change kills the reset links already stored
+      // when `/change-password` completed its owner-lock snapshot transaction
+      // (the change leaves no session for their bearer, but each link would
+      // still reset the password again). A link whose insert acquired the owner
+      // lock after that snapshot is excluded from the exact-ID set and
+      // survives. Links run before the main sweep with their own retry budget:
+      // the links still die when that sweep exhausts its retries. A rejected
+      // change (APIError) never reaches this.
       let linksRevocationError: unknown;
       if (
         ctx.path === "/change-password" &&
@@ -512,7 +512,7 @@ export const auth = betterAuth({
       ) {
         try {
           await revokePasswordResetLinks(ctx.context.returned.user.id, {
-            createdAtLte: passwordWriteLockAcquiredAt(),
+            resetLinkIds: passwordChangePreExistingResetLinkIds(),
           });
         } catch (error) {
           // The links sweep has logged SECURITY and exhausted its own retries.
