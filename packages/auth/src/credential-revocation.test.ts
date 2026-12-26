@@ -8,9 +8,12 @@ vi.mock("@wssp/db", async () => {
 const { default: prisma } = await import("@wssp/db");
 const { authorityTicket, onAuthorityCommitted } = await import("@wssp/db/authority");
 const { onAuthSessionsRevoked } = await import("@wssp/db/session-revocation");
-const { passwordChangeRevocationTarget, revokeCredentialsAfterPasswordChange } = await import(
-  "./credential-revocation"
-);
+const {
+  passwordChangeRevocationTarget,
+  revokeCredentialsAfterPasswordChange,
+  revokePasswordResetLinks,
+  snapshotResetLinkIds,
+} = await import("./credential-revocation");
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -176,6 +179,201 @@ describe("standing credential revocation", () => {
       errorClass: "Error",
     });
     expect(JSON.stringify(log.mock.calls)).not.toContain(error.message);
+  });
+});
+
+describe("reset link snapshot", () => {
+  it("locks the owner row before reading reset-link IDs and returns a frozen list", async () => {
+    vi.mocked(prisma.verification.findMany).mockResolvedValueOnce([
+      { id: "link-a" },
+      { id: "link-b" },
+    ] as never);
+    const ids = await snapshotResetLinkIds("owner");
+    expect(ids).toEqual(["link-a", "link-b"]);
+    expect(Object.isFrozen(ids)).toBe(true);
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+    expect(prisma.$queryRaw).toHaveBeenCalledOnce();
+    expect(
+      (vi.mocked(prisma.$queryRaw).mock.calls[0]?.[0] as TemplateStringsArray | undefined)?.join(
+        "",
+      ),
+    ).toContain("FOR NO KEY UPDATE");
+    expect(prisma.verification.findMany).toHaveBeenCalledExactlyOnceWith({
+      where: { value: "owner", identifier: { startsWith: "reset-password:" } },
+      select: { id: true, identifier: true },
+    });
+    expect(vi.mocked(prisma.$queryRaw).mock.invocationCallOrder[0]!).toBeLessThan(
+      vi.mocked(prisma.verification.findMany).mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("reuses an explicit transaction client without opening a new transaction or taking a slot", async () => {
+    const { tryAcquireSlots, releaseSlots } = await import("./lock-slots");
+    vi.mocked(prisma.verification.findMany).mockResolvedValueOnce([{ id: "link-tx" }] as never);
+    expect(tryAcquireSlots(2)).toBe(true);
+    try {
+      const ids = await snapshotResetLinkIds("owner", prisma as never);
+      expect(ids).toEqual(["link-tx"]);
+      expect(Object.isFrozen(ids)).toBe(true);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    } finally {
+      releaseSlots(2);
+    }
+  });
+
+  it("reuses an active credential transaction scope without nesting", async () => {
+    const { withCredentialTransaction } = await import("./credential-revocation");
+    vi.mocked(prisma.verification.findMany).mockResolvedValueOnce([{ id: "link-scope" }] as never);
+    const before = vi.mocked(prisma.$transaction).mock.calls.length;
+    await withCredentialTransaction(prisma, async () => {
+      const ids = await snapshotResetLinkIds("owner");
+      expect(ids).toEqual(["link-scope"]);
+      expect(vi.mocked(prisma.$transaction).mock.calls.length).toBe(before + 1);
+    });
+  });
+
+  it("waits for shared lock slots when called standalone", async () => {
+    const { tryAcquireSlots, releaseSlots } = await import("./lock-slots");
+    vi.mocked(prisma.verification.findMany).mockResolvedValueOnce([{ id: "link-slot" }] as never);
+    expect(tryAcquireSlots(2)).toBe(true);
+    const pending = snapshotResetLinkIds("owner");
+    await Promise.resolve();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    releaseSlots(2);
+    expect(await pending).toEqual(["link-slot"]);
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+  });
+});
+
+describe("reset link revocation", () => {
+  const linkWhere = (ids?: readonly string[]) => ({
+    value: "owner",
+    identifier: { startsWith: `reset-password:` },
+    ...(ids ? { id: { in: [...ids] } } : {}),
+  });
+
+  it("deletes only the snapshotted owner reset links under the owner lock", async () => {
+    const ids = Object.freeze(["link-1", "link-2"]);
+    await revokePasswordResetLinks("owner", { resetLinkIds: ids });
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+    expect(prisma.$queryRaw).toHaveBeenCalledOnce();
+    expect(vi.mocked(prisma.$queryRaw).mock.invocationCallOrder[0]!).toBeLessThan(
+      vi.mocked(prisma.verification.deleteMany).mock.invocationCallOrder[0]!,
+    );
+    expect(prisma.verification.deleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: linkWhere(ids),
+    });
+    // Links only: no session or standing-credential writes.
+    expect(prisma.session.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.sdkKey.updateMany).not.toHaveBeenCalled();
+    expect(prisma.mcpGrant.updateMany).not.toHaveBeenCalled();
+    expect(prisma.hostToken.updateMany).not.toHaveBeenCalled();
+    expect(prisma.oauthAccessToken.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.deviceCode.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it("skips transaction, locks, writes, and authority invalidation when resetLinkIds is empty", async () => {
+    const { tryAcquireSlots, releaseSlots } = await import("./lock-slots");
+    const ticket = authorityTicket({ ownerId: "owner", credentialId: "key" });
+    const seen = vi.fn();
+    const off = onAuthorityCommitted(seen);
+    expect(tryAcquireSlots(2)).toBe(true);
+    try {
+      await revokePasswordResetLinks("owner", { resetLinkIds: Object.freeze([]) });
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+      expect(prisma.verification.deleteMany).not.toHaveBeenCalled();
+      expect(ticket()).toBe(true);
+      expect(seen).not.toHaveBeenCalled();
+    } finally {
+      releaseSlots(2);
+      off();
+    }
+  });
+
+  it("without resetLinkIds deletes every reset link (unconstrained, like the reset adapter)", async () => {
+    await revokePasswordResetLinks("owner");
+    expect(prisma.verification.deleteMany).toHaveBeenCalledExactlyOnceWith({
+      where: linkWhere(),
+    });
+  });
+
+  it("runs inside an existing credential transaction without nesting another", async () => {
+    const { withCredentialTransaction } = await import("./credential-revocation");
+    const before = vi.mocked(prisma.$transaction).mock.calls.length;
+    await withCredentialTransaction(prisma, async () => {
+      await revokePasswordResetLinks("owner", { resetLinkIds: ["link-1"] });
+      // Exactly the reuse transaction itself: the sweep joined it (ALS scope).
+      expect(vi.mocked(prisma.$transaction).mock.calls.length).toBe(before + 1);
+    });
+  });
+
+  it("retries a transient failure against the exact same resetLinkIds", async () => {
+    const ids = Object.freeze(["link-1", "link-2"]);
+    // The first attempt runs the sweep, then the transaction rejects at commit.
+    vi.mocked(prisma.$transaction).mockImplementationOnce(async (work) => {
+      await (work as (tx: unknown) => Promise<unknown>)(prisma);
+      throw new Error("temporary failure");
+    });
+    const pending = revokePasswordResetLinks("owner", { resetLinkIds: ids });
+    await vi.runAllTimersAsync();
+    await pending;
+    expect(prisma.$transaction).toHaveBeenCalledTimes(2);
+    expect(prisma.verification.deleteMany).toHaveBeenCalledTimes(2);
+    for (const call of vi.mocked(prisma.verification.deleteMany).mock.calls)
+      expect(call[0]?.where).toEqual(linkWhere(ids));
+  });
+
+  it("logs SECURITY without query details and rethrows after three failures", async () => {
+    const error = new Error("private query parameters");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(prisma.$transaction)
+      .mockRejectedValueOnce(error)
+      .mockRejectedValueOnce(error)
+      .mockRejectedValueOnce(error);
+    const pending = expect(
+      revokePasswordResetLinks("owner", { resetLinkIds: ["link-1"] }),
+    ).rejects.toBe(error);
+    await Promise.all([pending, vi.runAllTimersAsync()]);
+    expect(prisma.$transaction).toHaveBeenCalledTimes(3);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("SECURITY"), {
+      userId: "owner",
+      errorClass: "Error",
+    });
+    expect(JSON.stringify(log.mock.calls)).not.toContain(error.message);
+  });
+
+  it("waits for the same shared slots as password writes", async () => {
+    const { tryAcquireSlots, releaseSlots } = await import("./lock-slots");
+    expect(tryAcquireSlots(2)).toBe(true);
+    const pending = revokePasswordResetLinks("owner", { resetLinkIds: ["link-1"] });
+    await Promise.resolve();
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+    releaseSlots(2);
+    await pending;
+    expect(prisma.$transaction).toHaveBeenCalledOnce();
+  });
+
+  it("invalidates the owner's authority tickets and settles them after commit", async () => {
+    const before = authorityTicket({ ownerId: "owner", credentialId: "key" });
+    const seen = vi.fn();
+    const off = onAuthorityCommitted(seen);
+    let inFlight: (() => boolean) | undefined;
+    vi.mocked(prisma.$transaction).mockImplementationOnce(async (work) => {
+      inFlight = authorityTicket({ ownerId: "owner", credentialId: "key" });
+      expect(before()).toBe(false);
+      expect(inFlight()).toBe(false);
+      return typeof work === "function" ? work(prisma) : Promise.all(work);
+    });
+    try {
+      await revokePasswordResetLinks("owner", { resetLinkIds: ["link-1"] });
+      await Promise.resolve();
+      expect(before()).toBe(false);
+      expect(inFlight?.()).toBe(false);
+      expect(seen).toHaveBeenCalledWith({ kind: "scoped", ownerId: "owner" });
+    } finally {
+      off();
+    }
   });
 });
 

@@ -20,6 +20,7 @@ import {
   afterCredentialCommit,
   passwordChangeRevocationTarget,
   revokeCredentialsAfterPasswordChange,
+  revokePasswordResetLinks,
 } from "./credential-revocation.js";
 import { dispatchAuthEmail } from "./email-dispatch.js";
 import {
@@ -44,6 +45,7 @@ import {
   confirmPasswordWriteLocked,
   guardPasswordAccountCreate,
   guardPasswordAccountUpdate,
+  passwordChangePreExistingResetLinkIds,
 } from "./password-write-lock.js";
 import {
   notifySessionOwners,
@@ -493,6 +495,36 @@ export const auth = betterAuth({
         });
       }
       await terminalHooks.after(ctx);
+      // Every successful password change kills the reset links already stored
+      // when `/change-password` completed its owner-lock snapshot transaction
+      // (the change leaves no session for their bearer, but each link would
+      // still reset the password again). A link whose insert acquired the owner
+      // lock after that snapshot is excluded from the exact-ID set and
+      // survives. Links run before the main sweep with their own retry budget:
+      // the links still die when that sweep exhausts its retries. A rejected
+      // change (APIError) never reaches this.
+      let linksRevocationError: unknown;
+      if (
+        ctx.path === "/change-password" &&
+        isRecordContext(ctx.context.returned) &&
+        typeof ctx.context.returned.user?.id === "string" &&
+        ctx.context.returned.user.id.length > 0
+      ) {
+        try {
+          await revokePasswordResetLinks(ctx.context.returned.user.id, {
+            resetLinkIds: passwordChangePreExistingResetLinkIds(),
+          });
+        } catch (error) {
+          // The links sweep has logged SECURITY and exhausted its own retries.
+          // Hold the error and still run the main sweep below: an exhausted
+          // links sweep must never starve the sign-out of other sessions,
+          // machine credentials and OAuth grants (both sweeps share one
+          // independent budget each, in either direction). Rethrown after the
+          // committed change's remaining post-commit work, so the failure
+          // still surfaces.
+          linksRevocationError = error;
+        }
+      }
       const revocationTarget = passwordChangeRevocationTarget({
         path: ctx.path,
         body: ctx.body,
@@ -503,6 +535,7 @@ export const auth = betterAuth({
           keepSessionToken: revocationTarget.keepSessionToken,
         });
       if (ctx.path !== "/reset-password") await passwordChangeGuard.after(ctx);
+      if (linksRevocationError !== undefined) throw linksRevocationError;
       if (
         (ctx.path === "/two-factor/enable" || ctx.path === "/two-factor/get-totp-uri") &&
         ctx.context.returned &&
@@ -672,6 +705,22 @@ export const auth = betterAuth({
 });
 
 export type Session = typeof auth.$Infer.Session;
+
+/**
+ * A successful /change-password's `returned`: `{ user: { id } }`, never an
+ * APIError (the same success shape `passwordChangeRevocationTarget` reads,
+ * without requiring its token or revokeOtherSessions flag).
+ */
+function isRecordContext(returned: unknown): returned is { user: { id?: unknown } } {
+  return (
+    typeof returned === "object" &&
+    returned !== null &&
+    !isAPIError(returned) &&
+    "user" in returned &&
+    typeof (returned as { user: unknown }).user === "object" &&
+    (returned as { user: unknown }).user !== null
+  );
+}
 
 // These endpoints authenticate by mailbox proof, password, challenge, client
 // credentials or bearer token rather than by a browser session.

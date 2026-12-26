@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import prisma from "@wssp/db";
 import { APIError } from "better-auth/api";
-import { quarantineUntrustedPasswordWrite } from "./credential-revocation.js";
+import { quarantineUntrustedPasswordWrite, snapshotResetLinkIds } from "./credential-revocation.js";
 import { LockSlotTimeoutError, withLockSlot } from "./lock-slots.js";
 import { readBodyFields } from "./request-body-field.js";
 
@@ -77,6 +77,18 @@ type HeldLock = {
   path: string;
   held: boolean;
   expiresAt: number;
+  /**
+   * Frozen IDs of password-reset links present when `/change-password`
+   * completed its owner-lock snapshot transaction (right after acquiring
+   * `password-write` and before `session.findFirst` or exposing the lock as
+   * held). Reset-link inserts serialize on the owner row lock (never on
+   * `password-write`), so that snapshot transaction is the single shared
+   * linearization cutoff between pre-existing links (revoked by exact ID) and
+   * post-boundary links (preserved regardless of clock skew or same-ms
+   * timestamps). Retained after the held flag lapses for the rest of the
+   * request; `undefined` on `/reset-password` or outside any lock.
+   */
+  preExistingResetLinkIds: readonly string[] | undefined;
   /** Answers true only while the lock transaction is still open (and so still holds the lock). */
   probe: () => Promise<boolean>;
   /** A password write passed the before hook and its after hook has not confirmed it yet. */
@@ -156,6 +168,7 @@ export async function withPasswordWriteLock(
         path,
         held: false,
         expiresAt: performance.now() + HELD_FOR_MS,
+        preExistingResetLinkIds: undefined,
         probe: async () => false,
         unconfirmedWrites: 0,
         quarantined: false,
@@ -175,6 +188,16 @@ export async function withPasswordWriteLock(
               if (row?.locked) break;
               if (performance.now() >= deadline) return busy();
               await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+            }
+            if (path === CHANGE_PASSWORD_PATH) {
+              // Linearization cutoff for password-reset links: reset-link
+              // inserts serialize on the owner row lock (never on
+              // password-write), so snapshotting pre-existing IDs here — right
+              // after password-write is acquired, before session.findFirst or
+              // exposing the lock as held — partitions pre-existing vs
+              // post-boundary links exactly, then releases the owner lock
+              // immediately.
+              lock.preExistingResetLinkIds = await snapshotResetLinkIds(target.userId);
             }
             if (target.sessionId) {
               const live = await tx.session.findFirst({
@@ -224,6 +247,25 @@ export async function withPasswordWriteLock(
 export function passwordWriteLockHeld(): boolean {
   const lock = heldFor.getStore();
   return lock?.held === true && performance.now() < lock.expiresAt;
+}
+
+/**
+ * Exact IDs of password-reset links that existed for the user when this
+ * `/change-password` request completed its owner-lock snapshot transaction
+ * (immediately after acquiring `password-write` and before `session.findFirst`
+ * or exposing `password-write` as held).
+ *
+ * Reset-link inserts serialize on the owner row lock (never on
+ * `password-write`), so that snapshot transaction is the single shared cutoff
+ * between pre-existing links (which this change must revoke by exact ID) and
+ * post-boundary links (which survive regardless of clock skew or
+ * same-millisecond timestamps). The frozen snapshot survives a held-flag lapse
+ * for the duration of the request. Outside `/change-password`'s lock this
+ * returns `undefined`, which callers treat as "revoke every link" (fail
+ * closed), matching the reset adapter's unconditional sweep.
+ */
+export function passwordChangePreExistingResetLinkIds(): readonly string[] | undefined {
+  return heldFor.getStore()?.preExistingResetLinkIds;
 }
 
 /**

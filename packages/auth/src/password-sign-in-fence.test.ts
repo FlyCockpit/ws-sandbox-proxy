@@ -35,9 +35,16 @@ vi.mock("@wssp/db", () => {
       if (condition === null || typeof condition !== "object" || condition instanceof Date) {
         return value === condition;
       }
-      const c = condition as { in?: unknown[]; startsWith?: string; not?: unknown; gt?: Date };
+      const c = condition as {
+        in?: unknown[];
+        startsWith?: string;
+        not?: unknown;
+        gt?: Date;
+        lte?: Date;
+      };
       if (c.in) return c.in.includes(value);
       if (c.gt) return value instanceof Date && value > c.gt;
+      if (c.lte) return value instanceof Date && value <= c.lte;
       if (c.startsWith !== undefined) return String(value).startsWith(c.startsWith);
       if ("not" in c) return value !== c.not;
       throw new Error(`unsupported condition on ${field}`);
@@ -168,12 +175,13 @@ const { memoryAdapter } = await import("better-auth/adapters/memory");
 const { hashPassword, verifyPassword } = await import("better-auth/crypto");
 const { twoFactor } = await import("better-auth/plugins");
 const { createAuthMiddleware } = await import("better-auth/api");
-const { passwordChangeRevocationTarget, revokeCredentialsAfterPasswordChange } = await import(
-  "./credential-revocation"
-);
+const {
+  passwordChangeRevocationTarget,
+  revokeCredentialsAfterPasswordChange,
+  revokePasswordResetLinks,
+} = await import("./credential-revocation");
 const fence = await import("./password-sign-in-fence");
 const writeLock = await import("./password-write-lock");
-
 const BASE = "https://app.example.test";
 const USER = "u1";
 const EMAIL = "racer@example.test";
@@ -296,6 +304,23 @@ const auth = betterAuth({
       }
     }),
     after: createAuthMiddleware(async (ctx) => {
+      // Index.ts's after-hook: every successful change kills the mailed links
+      // captured by `/change-password`'s pre-change owner-lock snapshot, then
+      // the sign-out sweep may run.
+      if (
+        ctx.path === "/change-password" &&
+        typeof ctx.context.returned === "object" &&
+        ctx.context.returned !== null &&
+        "user" in ctx.context.returned &&
+        typeof (ctx.context.returned as { user: unknown }).user === "object" &&
+        ctx.context.returned !== null &&
+        typeof (ctx.context.returned as { user: { id?: unknown } }).user?.id === "string" &&
+        (ctx.context.returned as { user: { id: string } }).user.id.length > 0
+      ) {
+        await revokePasswordResetLinks((ctx.context.returned as { user: { id: string } }).user.id, {
+          resetLinkIds: writeLock.passwordChangePreExistingResetLinkIds(),
+        });
+      }
       const target = passwordChangeRevocationTarget({
         path: ctx.path,
         body: ctx.body,
@@ -831,6 +856,96 @@ describe("password change vs password reset (real Better-Auth handler)", {
     expect(sessionsOf()).toHaveLength(2);
     expect(await passwordWorks(OLD_PASSWORD)).toBe(false);
     expect(await passwordWorks(ATTACKER_PASSWORD)).toBe(true);
+  });
+
+  it.each([false, undefined, true])(
+    "a successful change deletes exact pre-boundary links (same-ms and future-skewed) and preserves post-boundary links (revokeOtherSessions=%s)",
+    async (revokeOtherSessions) => {
+      const cookie = await signedIn();
+      const baseMs = Date.now();
+      const linksOf = (owner: string) =>
+        (tables.db.verification ?? []).filter(
+          (v) => String(v.identifier).startsWith(`reset-password:`) && v.value === owner,
+        );
+      // Pre-boundary links: same-ms and future-skewed timestamps.
+      tables.db.verification = [
+        ...(tables.db.verification ?? []),
+        {
+          id: "v-pre-same-ms",
+          identifier: `reset-password:pre-same-ms`,
+          value: USER,
+          expiresAt: new Date(baseMs + 3_600_000),
+          createdAt: new Date(baseMs),
+          updatedAt: new Date(baseMs),
+        },
+        {
+          id: "v-pre-future-skew",
+          identifier: `reset-password:pre-future-skew`,
+          value: USER,
+          expiresAt: new Date(baseMs + 3_600_000),
+          createdAt: new Date(baseMs + 60_000),
+          updatedAt: new Date(baseMs + 60_000),
+        },
+      ];
+      // Mint post-boundary links while the change is running (after its
+      // pre-change snapshot completed), with both same-ms and past-skewed timestamps.
+      stage.afterHashVerify = async () => {
+        tables.db.verification = [
+          ...(tables.db.verification ?? []),
+          {
+            id: "v-post-same-ms",
+            identifier: `reset-password:post-same-ms`,
+            value: USER,
+            expiresAt: new Date(baseMs + 3_600_000),
+            createdAt: new Date(baseMs),
+            updatedAt: new Date(baseMs),
+          },
+          {
+            id: "v-post-past-skew",
+            identifier: `reset-password:post-past-skew`,
+            value: USER,
+            expiresAt: new Date(baseMs + 3_600_000),
+            createdAt: new Date(baseMs - 60_000),
+            updatedAt: new Date(baseMs - 60_000),
+          },
+        ];
+      };
+      expect(linksOf(USER)).toHaveLength(2);
+      const body =
+        revokeOtherSessions === undefined
+          ? { currentPassword: OLD_PASSWORD, newPassword: ATTACKER_PASSWORD }
+          : {
+              currentPassword: OLD_PASSWORD,
+              newPassword: ATTACKER_PASSWORD,
+              revokeOtherSessions,
+            };
+      const res = await send("/change-password", body, cookie);
+      expect(res.status).toBe(200);
+      const survivors = linksOf(USER).map((v) => v.id);
+      expect(survivors).toEqual(["v-post-same-ms", "v-post-past-skew"]);
+    },
+  );
+
+  it("a rejected change leaves the mailed links intact", async () => {
+    const cookie = await signedIn();
+    tables.db.verification = [
+      ...(tables.db.verification ?? []),
+      {
+        id: "v-stale",
+        identifier: `reset-password:stale-token`,
+        value: USER,
+        expiresAt: new Date(Date.now() + 3_600_000),
+        createdAt: new Date(Date.now() - 60_000),
+        updatedAt: new Date(Date.now() - 60_000),
+      },
+    ];
+    const res = await send(
+      "/change-password",
+      { currentPassword: "not-the-password", newPassword: ATTACKER_PASSWORD },
+      cookie,
+    );
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect((tables.db.verification ?? []).some((v) => v.id === "v-stale")).toBe(true);
   });
 
   it("a reset that arrives while a change verifies the old password waits, then wins", async () => {

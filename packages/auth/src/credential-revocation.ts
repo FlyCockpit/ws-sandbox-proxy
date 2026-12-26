@@ -45,9 +45,9 @@ export type CredentialTransactionClient = Pick<PrismaTransaction, "$queryRaw" | 
   verification: {
     findMany(args: {
       where: Prisma.VerificationWhereInput;
-      select: { identifier: true };
-      take: number;
-    }): Promise<{ identifier: string }[]>;
+      select: { id: true; identifier: true };
+      take?: number;
+    }): Promise<{ id: string; identifier: string }[]>;
   };
 };
 
@@ -91,6 +91,8 @@ export async function withCredentialTransaction<T>(
 
 const REVOCATION_ATTEMPTS = 3;
 const TWO_FACTOR_CHALLENGE_BATCH = 100;
+/** The verification-row identifier prefix Better-Auth mails password-reset links under. */
+const RESET_LINK_PREFIX = `reset-password:`;
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
@@ -153,7 +155,7 @@ export async function revokeCredentialsAfterPasswordChange(
           for (;;) {
             const challenges = await tx.verification.findMany({
               where: { value: userId, identifier: { startsWith: "2fa-" } },
-              select: { identifier: true },
+              select: { id: true, identifier: true },
               take: TWO_FACTOR_CHALLENGE_BATCH,
             });
             if (challenges.length === 0) break;
@@ -217,6 +219,115 @@ export async function revokeCredentialsAfterPasswordChange(
         }
         // Never log the error object/message: query parameters can hold secrets.
         console.error("[auth] SECURITY: password credential revocation failed", {
+          userId,
+          errorClass: error instanceof Error ? error.constructor.name : typeof error,
+        });
+        throw error;
+      }
+    }
+  };
+  if (scope) await run();
+  else await withAuthorityChange({ ownerId: userId }, run);
+}
+
+/**
+ * Snapshot the exact IDs of still-unspent password-reset links currently stored
+ * for `userId`, serialized under the owner row lock (`"user" FOR NO KEY UPDATE`).
+ *
+ * Reset-link inserts (`password-reset-adapter.ts`) take this same owner row lock
+ * (and never take `password-write`). Running this snapshot transaction inside
+ * `withPasswordWriteLock` right after `password-write` is acquired — and before
+ * `session.findFirst` or exposing `password-write` as held — establishes a
+ * single lock-ordered linearization cutoff: every reset link whose insert
+ * committed before the snapshot is captured by exact ID, and every reset link
+ * whose insert acquires the owner lock after the snapshot survives regardless
+ * of clock skew or same-millisecond timestamps.
+ *
+ * Lock order: password-write (if held by the caller) -> this owner row lock.
+ * When `tx` is omitted and no credential transaction scope is active, this runs
+ * in a short `withLockSlot`-bounded transaction (borrowing
+ * `withPasswordWriteLock`'s reserved nested slot when called from it) and
+ * releases the owner row lock immediately on commit.
+ */
+export async function snapshotResetLinkIds(
+  userId: string,
+  tx?: CredentialTransactionClient,
+): Promise<readonly string[]> {
+  const read = async (client: CredentialTransactionClient): Promise<readonly string[]> => {
+    await client.$queryRaw`SELECT id FROM "user" WHERE id = ${userId} FOR NO KEY UPDATE`;
+    const rows = await client.verification.findMany({
+      where: {
+        value: userId,
+        identifier: { startsWith: RESET_LINK_PREFIX },
+      },
+      select: { id: true, identifier: true },
+    });
+    return Object.freeze(rows.map((row) => row.id));
+  };
+  if (tx) return read(tx);
+  const scope = credentialTransaction.getStore();
+  if (scope) return read(scope.tx);
+  return withLockSlot(() => prisma.$transaction(read));
+}
+
+/**
+ * Delete still-unspent password-reset links mailed to `userId`, on every
+ * successful password change. A change leaves no session for an old link's
+ * bearer to use, but the link itself would still reset the password again —
+ * so it must die with the change, whether or not other sessions end.
+ *
+ * Scoped by `resetLinkIds` (the frozen pre-change snapshot taken by
+ * {@link snapshotResetLinkIds} under the owner row lock in
+ * `password-write-lock.ts`):
+ * - `[]`: nothing predated the snapshot, so skip the write transaction entirely
+ *   (any link minted after the snapshot survives, even in the same microsecond);
+ * - non-empty: delete only `value = userId AND identifier LIKE 'reset-password:%'
+ *   AND id IN (resetLinkIds)` under the owner row lock;
+ * - `undefined` (direct/unlocked call): delete every `reset-password:*` row for
+ *   `userId` (fail closed), matching the reset adapter's unconditional sweep.
+ *
+ * Links-only and separate from {@link revokeCredentialsAfterPasswordChange}:
+ * that sweep always ends sessions, machine credentials and OAuth grants, which
+ * a "keep other sessions" change must not; and its retry budget must stay
+ * independent, so links still die when the main sweep exhausts its retries.
+ * Lock order: password-write (held by the handler) -> this existing owner row
+ * lock. Failure logs SECURITY and rethrows (post-commit, the change stays
+ * successful); the idempotent transaction is retried like the main sweep's.
+ */
+export async function revokePasswordResetLinks(
+  userId: string,
+  { resetLinkIds }: { resetLinkIds?: readonly string[] } = {},
+): Promise<void> {
+  if (resetLinkIds && resetLinkIds.length === 0) return;
+  const scope = credentialTransaction.getStore();
+  if (scope && !scope.holds.has(userId))
+    scope.holds.set(userId, holdAuthorityChange({ ownerId: userId }));
+  const run = async () => {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const sweep = async (tx: CredentialTransactionClient) => {
+          // The owner/credential-setup row lock, taken after the password-write
+          // lock the handler already holds (global order) and before the
+          // write, matching every other credential sweep here.
+          await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${userId} FOR NO KEY UPDATE`;
+          await tx.verification.deleteMany({
+            where: {
+              value: userId,
+              identifier: { startsWith: RESET_LINK_PREFIX },
+              ...(resetLinkIds ? { id: { in: [...resetLinkIds] } } : {}),
+            },
+          });
+        };
+        if (scope) await sweep(scope.tx);
+        else await withLockSlot(() => prisma.$transaction(sweep));
+        return;
+      } catch (error) {
+        if (!scope && attempt + 1 < REVOCATION_ATTEMPTS) {
+          await sleep(attempt === 0 ? 100 : 400);
+          continue;
+        }
+        // Never log the error object/message: query parameters can hold secrets.
+        console.error("[auth] SECURITY: password reset link revocation failed", {
           userId,
           errorClass: error instanceof Error ? error.constructor.name : typeof error,
         });
