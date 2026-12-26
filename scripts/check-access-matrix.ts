@@ -1643,6 +1643,7 @@ const PR_VALIDATION_JOBS = [
   "typecheck",
   "build",
   "test",
+  "test-wire",
   "agent-docs",
   "policy-checks",
   "prisma-validate",

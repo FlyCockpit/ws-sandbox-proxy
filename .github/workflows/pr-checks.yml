@@ -227,7 +227,7 @@ jobs:
           key: workspace-${{ github.sha }}
           fail-on-cache-miss: true
 
-      - name: Set up Rust for cancellation wire tests
+      - name: Set up Rust for leak check
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
         with:
           toolchain: stable
@@ -236,10 +236,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: . -> target
+          add-job-id-key: true
 
-      # The JS unit suite and the wire suites run under the leak check: a
-      # process they start (daemon, ssh, tunnel client, helper) that
-      # outlives them fails the step.
+      # The JS unit suite runs under the leak check: a process it starts
+      # (daemon, ssh, tunnel client, helper) that outlives it fails the step.
       - name: Build the leak check
         run: cargo build -p xtask --locked
 
@@ -263,16 +263,63 @@ jobs:
       - name: Device authorization DOM (Chromium, uncached)
         run: pnpm exec vitest run apps/web/src/components/device-page.test.ts
 
+  test-wire:
+    name: Wire tests (${{ matrix.suite }})
+    needs: setup
+    runs-on: ubuntu-latest
+    # cancel-wire runs its cases one at a time against real timers: about 15 minutes.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [cancel-wire, relay-chaos]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+
+      - name: Restore workspace
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            node_modules
+            apps/*/node_modules
+            packages/*/node_modules
+            packages/db/prisma/generated
+          key: workspace-${{ github.sha }}
+          fail-on-cache-miss: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        with:
+          toolchain: stable
+
+      - name: Restore Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: . -> target
+          add-job-id-key: true
+
+      # The wire suites run under the leak check: a process they start
+      # (daemon, ssh, tunnel client, helper) that outlives them fails the step.
+      - name: Build the leak check
+        run: cargo build -p xtask --locked
+
       - name: Check process leak test wiring
         run: cargo test -p xtask --test ci_leak_wiring --locked
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: "target/debug/xtask leak-check --"
 
-      - name: Cancellation wire contract (builds CLI; local transport double only)
-        run: target/debug/xtask leak-check -- pnpm test:cancel-wire
-
-      - name: Relay chaos PR subset (loopback fault proxy)
-        run: target/debug/xtask leak-check -- pnpm test:relay-chaos
+      # Both suites build the CLI and use only local doubles (transport, fault proxy).
+      - name: Run ${{ matrix.suite }}
+        run: target/debug/xtask leak-check -- pnpm test:${{ matrix.suite }}
 
   # ── Agent docs drift check ─────────────────────────────────────────
 
@@ -751,6 +798,7 @@ jobs:
       - typecheck
       - build
       - test
+      - test-wire
       - agent-docs
       - policy-checks
       - prisma-validate
@@ -771,6 +819,7 @@ jobs:
           TYPECHECK_RESULT: ${{ needs['typecheck'].result }}
           BUILD_RESULT: ${{ needs['build'].result }}
           TEST_RESULT: ${{ needs['test'].result }}
+          TEST_WIRE_RESULT: ${{ needs['test-wire'].result }}
           AGENT_DOCS_RESULT: ${{ needs['agent-docs'].result }}
           POLICY_CHECKS_RESULT: ${{ needs['policy-checks'].result }}
           MIGRATIONS_RESULT: ${{ needs.migrations.result }}
@@ -794,6 +843,7 @@ jobs:
             "$TYPECHECK_RESULT" \
             "$BUILD_RESULT" \
             "$TEST_RESULT" \
+            "$TEST_WIRE_RESULT" \
             "$AGENT_DOCS_RESULT" \
             "$POLICY_CHECKS_RESULT" \
             "$MIGRATIONS_RESULT" \
