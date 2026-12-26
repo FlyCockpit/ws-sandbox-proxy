@@ -264,10 +264,15 @@ jobs:
         run: pnpm exec vitest run apps/web/src/components/device-page.test.ts
 
   test-wire:
-    name: Wire & relay chaos tests
+    name: Wire tests (${{ matrix.suite }})
     needs: setup
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # cancel-wire runs its cases one at a time against real timers: about 15 minutes.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [cancel-wire, relay-chaos]
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -312,11 +317,9 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: "target/debug/xtask leak-check --"
 
-      - name: Cancellation wire contract (builds CLI; local transport double only)
-        run: target/debug/xtask leak-check -- pnpm test:cancel-wire
-
-      - name: Relay chaos PR subset (loopback fault proxy)
-        run: target/debug/xtask leak-check -- pnpm test:relay-chaos
+      # Both suites build the CLI and use only local doubles (transport, fault proxy).
+      - name: Run ${{ matrix.suite }}
+        run: target/debug/xtask leak-check -- pnpm test:${{ matrix.suite }}
 
   # ── Agent docs drift check ─────────────────────────────────────────
 
