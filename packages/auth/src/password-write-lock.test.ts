@@ -8,9 +8,15 @@ const db = vi.hoisted(() => ({
 }));
 
 const quarantine = vi.hoisted(() => vi.fn(async (_userId: string) => {}));
+const snapshotResetLinkIds = vi.hoisted(() =>
+  vi.fn(async (_userId: string): Promise<readonly string[]> => Object.freeze([])),
+);
 
 vi.mock("@wssp/db", () => ({ default: db }));
-vi.mock("./credential-revocation.js", () => ({ quarantineUntrustedPasswordWrite: quarantine }));
+vi.mock("./credential-revocation.js", () => ({
+  quarantineUntrustedPasswordWrite: quarantine,
+  snapshotResetLinkIds,
+}));
 // Pool of 3 → two lock slots: exactly one password write (its lock plus the
 // revocation it runs) at a time.
 vi.mock("@wssp/env/shared", () => ({ env: { DATABASE_POOL_MAX: 3 } }));
@@ -33,6 +39,7 @@ const post = (path: string, body: unknown, query = "") =>
 beforeEach(() => {
   vi.clearAllMocks();
   db.locks.clear();
+  snapshotResetLinkIds.mockReset().mockResolvedValue(Object.freeze([]));
   db.verification.findFirst.mockImplementation(async ({ where }) => ({
     value: where.identifier.endsWith("tk2")
       ? "u2"
@@ -162,7 +169,7 @@ describe("withPasswordWriteLock", () => {
     expect(db.$transaction).not.toHaveBeenCalled();
   });
 
-  it("re-checks a change's session inside the lock and answers 401 without running when it is gone", async () => {
+  it("re-checks a change's session inside the lock after snapshotting reset links and answers 401 without running when it is gone", async () => {
     db.sessionFindFirst.mockResolvedValue(null);
     const run = vi.fn(async () => ok());
     const res = await withPasswordWriteLock("/change-password", post("/change-password", {}), run, {
@@ -170,6 +177,10 @@ describe("withPasswordWriteLock", () => {
     });
     expect(res.status).toBe(401);
     expect(run).not.toHaveBeenCalled();
+    expect(snapshotResetLinkIds).toHaveBeenCalledExactlyOnceWith("u1");
+    expect(snapshotResetLinkIds.mock.invocationCallOrder[0]!).toBeLessThan(
+      db.sessionFindFirst.mock.invocationCallOrder[0]!,
+    );
     expect(db.sessionFindFirst).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
@@ -388,4 +399,124 @@ it("an empty body reset token follows BA's query-token choice under the lock", a
     },
     { getSession: noSession },
   );
+});
+
+describe("passwordChangePreExistingResetLinkIds (exact-ID snapshot)", () => {
+  const userSession = async () => ({ user: { id: "u1" }, session: { id: "s1" } });
+
+  it("is undefined outside any lock and during /reset-password (which does not snapshot)", async () => {
+    const { passwordChangePreExistingResetLinkIds } = await import("./password-write-lock");
+    expect(passwordChangePreExistingResetLinkIds()).toBeUndefined();
+    await withPasswordWriteLock(
+      "/reset-password",
+      post("/reset-password", { token: "tk" }),
+      async () => {
+        expect(passwordChangePreExistingResetLinkIds()).toBeUndefined();
+        return ok();
+      },
+      { getSession: noSession },
+    );
+    expect(snapshotResetLinkIds).not.toHaveBeenCalled();
+    expect(passwordChangePreExistingResetLinkIds()).toBeUndefined();
+  });
+
+  it("snapshots on /change-password after acquiring password-write and before session.findFirst or exposing held", async () => {
+    const { passwordChangePreExistingResetLinkIds } = await import("./password-write-lock");
+    const order: string[] = [];
+    const snap = Object.freeze(["link-1", "link-2"]);
+    snapshotResetLinkIds.mockImplementationOnce(async (uid) => {
+      expect(uid).toBe("u1");
+      // Password-write advisory lock is already acquired, but the lock is NOT
+      // exposed as held yet and session.findFirst has NOT run yet.
+      expect(db.locks.has(passwordWriteLockKey("u1"))).toBe(true);
+      expect(passwordWriteLockHeld()).toBe(false);
+      expect(passwordChangePreExistingResetLinkIds()).toBeUndefined();
+      order.push("snapshot");
+      return snap;
+    });
+    db.sessionFindFirst.mockImplementationOnce(async () => {
+      expect(passwordWriteLockHeld()).toBe(false);
+      order.push("session.findFirst");
+      return { id: "s1" };
+    });
+    await withPasswordWriteLock(
+      "/change-password",
+      post("/change-password", {}),
+      async () => {
+        expect(passwordWriteLockHeld()).toBe(true);
+        const ids = passwordChangePreExistingResetLinkIds();
+        expect(ids).toBe(snap);
+        expect(Object.isFrozen(ids)).toBe(true);
+        order.push("run");
+        return ok();
+      },
+      { getSession: userSession },
+    );
+    expect(order).toEqual(["snapshot", "session.findFirst", "run"]);
+    expect(passwordChangePreExistingResetLinkIds()).toBeUndefined();
+  });
+
+  it("takes a fresh snapshot per /change-password request", async () => {
+    const { passwordChangePreExistingResetLinkIds } = await import("./password-write-lock");
+    db.sessionFindFirst.mockResolvedValue({ id: "s1" });
+    snapshotResetLinkIds
+      .mockResolvedValueOnce(Object.freeze(["first"]))
+      .mockResolvedValueOnce(Object.freeze(["second"]));
+    const seen: (readonly string[] | undefined)[] = [];
+    for (let i = 0; i < 2; i += 1)
+      await withPasswordWriteLock(
+        "/change-password",
+        post("/change-password", {}),
+        async () => {
+          seen.push(passwordChangePreExistingResetLinkIds());
+          return ok();
+        },
+        { getSession: userSession },
+      );
+    expect(seen).toEqual([["first"], ["second"]]);
+  });
+
+  it("is retained after the held flag lapses (26 s) while the transaction stays open", async () => {
+    const { assertPasswordWriteLocked, passwordChangePreExistingResetLinkIds } = await import(
+      "./password-write-lock"
+    );
+    db.sessionFindFirst.mockResolvedValueOnce({ id: "s1" });
+    const snap = Object.freeze(["pre-lapse"]);
+    snapshotResetLinkIds.mockResolvedValueOnce(snap);
+    await withPasswordWriteLock(
+      "/change-password",
+      post("/change-password", {}),
+      async () => {
+        expect(passwordChangePreExistingResetLinkIds()).toBe(snap);
+        expect(() => assertPasswordWriteLocked("u1")).not.toThrow();
+        const clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 26_000);
+        try {
+          // The lapse ends the held window and refuses further writes...
+          expect(passwordWriteLockHeld()).toBe(false);
+          expect(() => assertPasswordWriteLocked("u1")).toThrow(/password-write lock/);
+          // ...but the snapshot survives, so pre-existing links still die.
+          expect(passwordChangePreExistingResetLinkIds()).toBe(snap);
+        } finally {
+          clock.mockRestore();
+        }
+        return ok();
+      },
+      { getSession: userSession },
+    );
+    // The ALS store persists for the whole handler, then the request is done.
+    expect(passwordChangePreExistingResetLinkIds()).toBeUndefined();
+  });
+
+  it("stays undefined when the lock transaction expires before granting", async () => {
+    const { passwordChangePreExistingResetLinkIds } = await import("./password-write-lock");
+    db.$transaction.mockImplementationOnce(async () => {
+      throw new Error("Transaction already closed");
+    });
+    await expect(
+      withPasswordWriteLock("/change-password", post("/change-password", {}), async () => ok(), {
+        getSession: userSession,
+      }),
+    ).rejects.toThrow("Transaction already closed");
+    expect(passwordChangePreExistingResetLinkIds()).toBeUndefined();
+  });
 });

@@ -247,6 +247,8 @@ function matchesWhere(row: Record<string, unknown>, where: unknown): boolean {
       if ("not" in filter) return row[field] !== filter.not;
       if ("gt" in filter && filter.gt instanceof Date)
         return row[field] instanceof Date && row[field] > filter.gt;
+      if ("lte" in filter && filter.lte instanceof Date)
+        return row[field] instanceof Date && row[field] <= filter.lte;
       throw new Error(`Unsupported fixture filter: ${field}`);
     }
     return row[field] === filter;
@@ -764,6 +766,240 @@ describe("password changes and session cache", () => {
     },
   );
 
+  it.each([true, false, undefined])(
+    "deletes exact pre-boundary reset links (same-ms and clock-skewed) while preserving post-boundary links when sign-out is %s",
+    async (revokeOtherSessions) => {
+      const headers = await signIn();
+      const baseMs = Date.now();
+      const baseRow = memory.verification![0]!;
+      // Pre-boundary links: same-ms + future-skewed (plus seeded "recovery").
+      memory.verification!.push(
+        {
+          ...baseRow,
+          id: "pre-same-ms",
+          identifier: `reset-password:pre-same-ms`,
+          value: userId,
+          createdAt: new Date(baseMs),
+        },
+        {
+          ...baseRow,
+          id: "pre-future-skew",
+          identifier: `reset-password:pre-future-skew`,
+          value: userId,
+          createdAt: new Date(baseMs + 3_600_000),
+        },
+      );
+      // Mint post-boundary links during the delayed session.findFirst lookup
+      // (after snapshotResetLinkIds has already committed and released the owner lock),
+      // with both exact same-ms and past-skewed timestamps.
+      const defaultFindFirst = vi.mocked(prisma.session.findFirst).getMockImplementation()!;
+      vi.mocked(prisma.session.findFirst).mockImplementationOnce((args) => {
+        memory.verification!.push(
+          {
+            ...baseRow,
+            id: "post-same-ms",
+            identifier: `reset-password:post-same-ms`,
+            value: userId,
+            createdAt: new Date(baseMs),
+          },
+          {
+            ...baseRow,
+            id: "post-past-skew",
+            identifier: `reset-password:post-past-skew`,
+            value: userId,
+            createdAt: new Date(baseMs - 3_600_000),
+          },
+        );
+        return defaultFindFirst(args);
+      });
+      await auth.api.changePassword({
+        headers,
+        body:
+          revokeOtherSessions === undefined
+            ? { currentPassword: password, newPassword }
+            : { currentPassword: password, newPassword, revokeOtherSessions },
+      });
+      // The success shape `{ user: { id } }` reaches the hook for true, false, and omitted.
+      expect(revokeCredentials).toHaveBeenCalledTimes(revokeOtherSessions === true ? 1 : 0);
+      expect(prisma.verification.deleteMany).toHaveBeenCalledWith({
+        where: {
+          value: userId,
+          identifier: { startsWith: `reset-password:` },
+          id: { in: ["recovery", "pre-same-ms", "pre-future-skew"] },
+        },
+      });
+      expect(memory.verification!.map((row) => row.id)).toEqual(["post-same-ms", "post-past-skew"]);
+    },
+  );
+
+  it("skips reset-link deletion when no reset links existed at snapshot time, preserving links minted during delayed session.findFirst", async () => {
+    const headers = await signIn();
+    const baseRow = memory.verification![0]!;
+    memory.verification = [];
+    const defaultFindFirst = vi.mocked(prisma.session.findFirst).getMockImplementation()!;
+    vi.mocked(prisma.session.findFirst).mockImplementationOnce((args) => {
+      memory.verification!.push({
+        ...baseRow,
+        id: "minted-during-lookup",
+        identifier: `reset-password:minted-during-lookup`,
+        value: userId,
+        createdAt: new Date(Date.now() - 60_000),
+      });
+      return defaultFindFirst(args);
+    });
+    await auth.api.changePassword({
+      headers,
+      body: { currentPassword: password, newPassword },
+    });
+    expect(prisma.verification.deleteMany).not.toHaveBeenCalled();
+    expect(memory.verification!.map((row) => row.id)).toEqual(["minted-during-lookup"]);
+  });
+
+  it("keeps prior reset links when the change is rejected", async () => {
+    const headers = await signIn();
+    memory.verification!.push({
+      ...memory.verification![0]!,
+      id: "prior-link",
+      identifier: `reset-password:prior-link`,
+      value: userId,
+    });
+    const beforeCount = memory.verification!.length;
+    await expect(
+      auth.api.changePassword({
+        headers,
+        body: { currentPassword: "wrong-password", newPassword, revokeOtherSessions: true },
+      }),
+    ).rejects.toMatchObject({ status: "BAD_REQUEST" });
+    expect(revokeCredentials).not.toHaveBeenCalled();
+    expect(prisma.verification.deleteMany).not.toHaveBeenCalled();
+    expect(memory.verification!.length).toBe(beforeCount);
+  });
+
+  it("does not touch another owner's reset links when a change succeeds", async () => {
+    const headers = await signIn();
+    memory.verification!.push({
+      ...memory.verification![0]!,
+      id: "other-owner-link",
+      identifier: `reset-password:other-owner-link`,
+      value: "another-owner",
+    });
+    await auth.api.changePassword({
+      headers,
+      body: { currentPassword: password, newPassword, revokeOtherSessions: false },
+    });
+    expect(memory.verification!.some((row) => row.id === "other-owner-link")).toBe(true);
+  });
+
+  it("deletes prior reset links even when the main sweep later exhausts its retries", async () => {
+    const headers = await signIn();
+    const base = memory.verification![0]!;
+    memory.verification = memory.verification!.filter((row) => row.id !== "recovery");
+    memory.verification!.push({
+      ...base,
+      id: "prior-link",
+      identifier: `reset-password:prior-link`,
+      value: userId,
+    });
+    const { revokeCredentialsAfterPasswordChange: realRevoke } =
+      await vi.importActual<typeof import("./credential-revocation")>("./credential-revocation");
+    const error = new Error("private database details");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    let failures = 3;
+    vi.mocked(prisma.$queryRaw).mockImplementation((strings, id) => {
+      // Fail only the MAIN sweep's row locks: the mocked
+      // revokeCredentialsAfterPasswordChange runs the real sweep, so its owner
+      // locks are counted from the mock's first call onward, while the (real)
+      // links sweep already committed before any mocked call.
+      if (
+        Array.isArray(strings) &&
+        strings.join("").includes("FOR NO KEY UPDATE") &&
+        revokeCredentials.mock.calls.length === 1 &&
+        failures-- > 0
+      )
+        return Object.defineProperty(Promise.reject(error), Symbol.toStringTag, {
+          value: "PrismaPromise",
+        }) as ReturnType<typeof prisma.$queryRaw>;
+      return Promise.resolve(
+        Array.isArray(strings) && strings.join("").includes("FOR NO KEY UPDATE")
+          ? [{ id }]
+          : [{ locked: true }],
+      ) as ReturnType<typeof prisma.$queryRaw>;
+    });
+    revokeCredentials.mockImplementation(realRevoke);
+    // The links sweep (no failures injected for its first transaction) commits
+    // first; the main sweep then exhausts its own three attempts.
+    await expect(
+      auth.api.changePassword({
+        headers,
+        body: { currentPassword: password, newPassword, revokeOtherSessions: true },
+      }),
+    ).rejects.toBe(error);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("SECURITY"), {
+      userId,
+      errorClass: "Error",
+    });
+    expect(memory.verification!.some((row) => row.id === "prior-link")).toBe(false);
+  });
+
+  it("still runs the main sweep when the links sweep exhausts its retries, then surfaces the links error", async () => {
+    const headers = await signIn();
+    memory.verification!.push({
+      ...memory.verification![0]!,
+      id: "prior-link",
+      identifier: `reset-password:prior-link`,
+      value: userId,
+    });
+    const { revokeCredentialsAfterPasswordChange: realRevoke } =
+      await vi.importActual<typeof import("./credential-revocation")>("./credential-revocation");
+    const error = new Error("private database details");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    let failures = 3;
+    vi.mocked(prisma.$queryRaw).mockImplementation((strings, id) => {
+      // Fail only the LINKS sweep's row locks (after the pre-change
+      // snapshotResetLinkIds has already queried verification.findMany and
+      // before revokeCredentials is invoked).
+      if (
+        Array.isArray(strings) &&
+        strings.join("").includes("FOR NO KEY UPDATE") &&
+        vi.mocked(prisma.verification.findMany).mock.calls.length > 0 &&
+        revokeCredentials.mock.calls.length === 0 &&
+        failures-- > 0
+      )
+        return Object.defineProperty(Promise.reject(error), Symbol.toStringTag, {
+          value: "PrismaPromise",
+        }) as ReturnType<typeof prisma.$queryRaw>;
+      return Promise.resolve(
+        Array.isArray(strings) && strings.join("").includes("FOR NO KEY UPDATE")
+          ? [{ id }]
+          : [{ locked: true }],
+      ) as ReturnType<typeof prisma.$queryRaw>;
+    });
+    revokeCredentials.mockImplementation(realRevoke);
+    // The links sweep exhausts its own budget; the isolation in the after hook
+    // must still run the main sweep — the user asked to sign out everywhere —
+    // and surface the links failure afterwards.
+    await expect(
+      auth.api.changePassword({
+        headers,
+        body: { currentPassword: password, newPassword, revokeOtherSessions: true },
+      }),
+    ).rejects.toBe(error);
+    expect(revokeCredentials).toHaveBeenCalledExactlyOnceWith(userId, {
+      keepSessionToken: expect.any(String),
+    });
+    // The main sweep completed its writes: of the owner's sessions only the
+    // one the change kept survives (a change-password sweep never touches a
+    // different owner's session).
+    expect(memory.session!.filter((row) => row.userId === userId)).toHaveLength(1);
+    // The links sweep never succeeded, so its failure is what surfaces, with
+    // SECURITY logged and no error details leaked.
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("reset link revocation failed"), {
+      userId,
+      errorClass: "Error",
+    });
+    expect(JSON.stringify(log.mock.calls)).not.toContain(error.message);
+  });
+
   it("ends the password-changing administrator's impersonations on sign-out", async () => {
     const { revokeCredentialsAfterPasswordChange: realRevoke } =
       await vi.importActual<typeof import("./credential-revocation")>("./credential-revocation");
@@ -817,6 +1053,7 @@ describe("password changes and session cache", () => {
       if (
         Array.isArray(strings) &&
         strings.join("").includes("FOR NO KEY UPDATE") &&
+        vi.mocked(prisma.verification.findMany).mock.calls.length > 0 &&
         failures-- > 0
       )
         return Object.defineProperty(Promise.reject(error), Symbol.toStringTag, {
@@ -841,7 +1078,10 @@ describe("password changes and session cache", () => {
         password: newPassword,
       }),
     ).toBe(true);
-    expect(prisma.$transaction).toHaveBeenCalledTimes(4);
+    // One transaction each for the password-write lock, the pre-change
+    // reset-link snapshot, and the main sweep, plus three failed links-sweep
+    // attempts: neither sweep starves the other.
+    expect(prisma.$transaction).toHaveBeenCalledTimes(6);
     expect(log).toHaveBeenCalledWith(expect.stringContaining("SECURITY"), {
       userId,
       errorClass: "Error",
