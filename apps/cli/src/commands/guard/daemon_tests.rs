@@ -1884,3 +1884,176 @@ fn unreadable_or_corrupt_cleanup_marker_blocks_admission_fail_closed() {
     );
     assert!(rig2.paths.cleanup_pending().exists());
 }
+
+/// Quarantine evidence: the entry log carries the reason, the quarantines
+/// counter and the attached taps, and the status counts quarantines for
+/// `wssp host guard status`.
+/// A cut without a current classification still shows the last applied
+/// attached taps, so it is never miscounted as a portless quarantine.
+#[test]
+fn quarantine_entry_logs_reason_shape_and_counter_and_status_counts_it() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    assert!(status(&rig).ok);
+    assert_eq!(status(&rig).counts.get("quarantines"), Some(&0));
+
+    let (_, logs) = crate::logging::with_subscriber(
+        crate::logging::LogFormat::Text,
+        tracing_subscriber::EnvFilter::new("error,wssp=error"),
+        || {
+            ops.host().snapshot_fails = true;
+            rig.daemon.resync(false);
+            // Holding passes are not new quarantines: the counter must not move.
+            rig.daemon.resync(false);
+        },
+    );
+    let logs = String::from_utf8(logs).unwrap();
+    assert!(
+        logs.contains("guard quarantine: sandbox forwarding cut"),
+        "{logs}"
+    );
+    assert!(logs.contains("reason=classification_failed"), "{logs}");
+    assert!(logs.contains("quarantines_total=1"), "{logs}");
+    assert!(logs.contains("path_established=false"), "{logs}");
+    // The cut shape: the last applied admission's bridges with the taps that
+    // were attached then (`tapa`/`tapb`, derived from the applied anti-spoof
+    // allow set) — a classification_failed cut is attached, not portless.
+    assert!(
+        logs.contains("live_bridges=wsn-000000000a,wsn-000000000b,wsn-000000000c"),
+        "{logs}"
+    );
+    assert!(logs.contains("current_shape=false"), "{logs}");
+    assert!(
+        logs.contains("attached_taps=wsn-000000000a/tapa,wsn-000000000b/tapb"),
+        "{logs}"
+    );
+
+    // Holding passes do not re-enter quarantine (counter stays 1), and the
+    // status counts the quarantine and names it.
+    let s = status(&rig);
+    assert_eq!(s.counts.get("quarantines"), Some(&1));
+    assert_eq!(s.quarantined.as_deref(), Some("classification_failed"));
+
+    // Recovery clears the live quarantine and keeps the counter.
+    let (_, logs) = crate::logging::with_subscriber(
+        crate::logging::LogFormat::Text,
+        tracing_subscriber::EnvFilter::new("info"),
+        || {
+            ops.host().snapshot_fails = false;
+            rig.daemon.resync(true);
+        },
+    );
+    let logs = String::from_utf8(logs).unwrap();
+    assert!(
+        logs.contains("guard recovered: sandbox forwarding restored"),
+        "{logs}"
+    );
+    assert!(logs.contains("quarantines_total=1"), "{logs}");
+
+    let s = status(&rig);
+    assert!(s.ok, "{:?}", s.reasons);
+    assert_eq!(s.counts.get("quarantines"), Some(&1));
+    assert!(s.counts["last_quarantine_ms"] <= s.counts["last_quarantine_ago_ms"]);
+}
+
+/// Correlation proof for the conntrack scope: every delete is bounded to the
+/// sandbox /24s (from live addresses and the last-applied gateways) and never
+/// touches the host's own uplink subnet — no beyond-scope deletion.
+#[test]
+fn conntrack_delete_scope_is_the_sandbox_subnets_only() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    assert!(ops.host().deletes == 0);
+
+    ops.host().snapshot_fails = true;
+    rig.daemon.resync(false);
+    let deletes = ops.host().deletes;
+    assert!(deletes >= 1, "the cleanup ran under the cut");
+    for subnets in &ops.host().deleted_subnets {
+        assert!(!subnets.is_empty());
+        for net in subnets {
+            let [a, b, c, _] = net.address().octets();
+            assert_eq!((a, b), (10, 250), "sandbox subnets only: {net}");
+            assert_ne!((a, b, c), (192, 0, 2), "never the host's own subnet");
+        }
+    }
+
+    // Recovery confirms the delete and clears the obligation.
+    ops.host().snapshot_fails = false;
+    rig.daemon.resync(true);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+    assert!(!rig.daemon.cleanup_pending);
+}
+
+/// A reason change during one continuous cut is evidence, not a new
+/// quarantine: the entry line is re-logged with the new reason while the
+/// episode counter and its start time hold; a quarantine after recovery
+/// counts the next episode.
+#[test]
+fn reason_change_while_quarantined_does_not_count_a_second_quarantine() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    assert!(status(&rig).ok, "{:?}", status(&rig).reasons);
+
+    // Episode 1 enters with a failed classification.
+    let (_, logs) = crate::logging::with_subscriber(
+        crate::logging::LogFormat::Text,
+        tracing_subscriber::EnvFilter::new("error,wssp=error"),
+        || {
+            ops.host().snapshot_fails = true;
+            rig.daemon.resync(false);
+        },
+    );
+    let logs = String::from_utf8(logs).unwrap();
+    assert!(logs.contains("reason=classification_failed"), "{logs}");
+    assert!(logs.contains("quarantines_total=1"), "{logs}");
+    assert_eq!(status(&rig).counts.get("quarantines"), Some(&1));
+
+    // Classification recovers but an unsupported packet path is found while
+    // the cut still holds: a new entry line names the new reason, the counter
+    // stays 1 and the episode clock is not reset.
+    let (_, logs) = crate::logging::with_subscriber(
+        crate::logging::LogFormat::Text,
+        tracing_subscriber::EnvFilter::new("error,wssp=error"),
+        || {
+            ops.host().snapshot_fails = false;
+            ops.host().uplink_clsact = true;
+            rig.daemon.resync(false);
+        },
+    );
+    let logs = String::from_utf8(logs).unwrap();
+    assert!(
+        logs.contains("reason=unsupported_packet_path:tc_clsact:eth0"),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("quarantines_total=1"),
+        "a reason change during one cut is not a second quarantine: {logs}"
+    );
+    assert_eq!(status(&rig).counts.get("quarantines"), Some(&1));
+    // The taps stay on record although the first pass already cut them off.
+    assert!(logs.contains("attached_taps=wsn-000000000a/tapa"), "{logs}");
+
+    // Recovery, then a second cut: the next episode counts.
+    let (_, logs) = crate::logging::with_subscriber(
+        crate::logging::LogFormat::Text,
+        tracing_subscriber::EnvFilter::new("error,wssp=error"),
+        || {
+            ops.host().uplink_clsact = false;
+            rig.daemon.resync(true);
+            ops.host().snapshot_fails = true;
+            rig.daemon.resync(false);
+        },
+    );
+    let logs = String::from_utf8(logs).unwrap();
+    assert!(
+        logs.contains("quarantines_total=2"),
+        "the quarantine after recovery is episode 2: {logs}"
+    );
+    let s = status(&rig);
+    assert_eq!(s.counts.get("quarantines"), Some(&2));
+    assert_eq!(s.quarantined.as_deref(), Some("classification_failed"));
+}

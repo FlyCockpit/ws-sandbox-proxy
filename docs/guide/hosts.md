@@ -825,6 +825,30 @@ guard also takes the sandbox bridges and ports down (see Quarantine). Remove
 the offending configuration, then check `wssp host guard status`. Forwarding
 comes back on its own once the host checks healthy.
 
+### Correlating quarantines (which operation cut networking)
+
+Every quarantine writes one ERROR line to the `wssp-guard` journal: the reason,
+`quarantines_total` since the guard started (a reason that changes during one
+cut writes a new line but is not counted again), the admitted bridges
+(`live_bridges`), every attached tap as `bridge/tap` (`attached_taps`), and the
+excluded bridges with their reasons. With `current_shape=false` the host could
+not be read at that moment, and the bridges and taps are those of the previous
+pass. `guard recovered` gives the length of the cut.
+
+```bash
+journalctl -u wssp-guard -g 'guard quarantine' --output short-iso --reverse
+journalctl -u wssp-guard -g 'guard recovered' --output short-iso
+```
+
+To find the operation behind a cut, compare the time with Incus events
+(`journalctl -u incus`), sandbox creates and deletes in the node daemon log, and
+failure reports from users. A bridge that is excluded while no tap of it is in
+`attached_taps` should not cause a quarantine; send such a line to the
+maintainers.
+
+`wssp host guard status` shows the counters `quarantines`,
+`last_quarantine_ago_ms` and `last_quarantine_ms` (length of the last cut).
+
 ### Foreign rules in the guard table
 
 The guard verifies `inet wssp_guard`, `bridge wssp_guard` (the L2 unadmitted-port
