@@ -64,17 +64,6 @@ fn state_name(state: GuardSourceState) -> &'static str {
     }
 }
 
-/// Human duration for the `last quarantine` line (`850ms`, `1.2s`, `4.5m`).
-fn format_last_quarantine_ago(ms: u64) -> String {
-    if ms < 1_000 {
-        format!("{ms}ms")
-    } else if ms < 60_000 {
-        format!("{:.1}s", ms as f64 / 1e3)
-    } else {
-        format!("{:.1}m", ms as f64 / 60e3)
-    }
-}
-
 pub fn print_text(status: &GuardStatus, source: &str) -> Result<()> {
     match verdict(status) {
         Ok(()) => output::line("guard: ok")?,
@@ -114,23 +103,6 @@ pub fn print_text(status: &GuardStatus, source: &str) -> Result<()> {
             output::line(
                 "  fix: an external process (e.g. NetBird) inserted foreign rules into `inet incus` filter chains, which can bypass Incus sandbox ACLs. For NetBird, set NB_SKIP_NFTABLES_CHECK=true in netbird.service and restart netbird so it removes its injected rules and stops mutating foreign nftables tables. See docs/guide/hosts.md#foreign-rules-in-the-guard-table",
             )?;
-        }
-    }
-    if let Some(last) = &status.last_quarantine
-        && status.quarantined.is_none()
-    {
-        let ago = format_last_quarantine_ago(last.ago_ms);
-        match (last.recovered, last.quarantined_ms) {
-            (true, Some(duration)) => {
-                output::line(format!(
-                    "  last quarantine: {reason} (recovered after {duration_ms}; {ago})",
-                    reason = last.reason,
-                    duration_ms = format_last_quarantine_ago(duration),
-                ))?;
-            }
-            _ => {
-                output::line(format!("  last quarantine: {}", last.reason))?;
-            }
         }
     }
     for reason in &status.reasons {

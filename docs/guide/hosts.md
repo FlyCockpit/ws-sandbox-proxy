@@ -827,46 +827,27 @@ comes back on its own once the host checks healthy.
 
 ### Correlating quarantines (which operation cut networking)
 
-Every quarantine entry is one ERROR log line in the `wssp-guard` journal, with
-the reason, a per-process `quarantines_total` counter (one per quarantine
-episode: a reason change while the same cut holds re-logs the line with the
-new reason but does not count a second quarantine), whether a current
-classification had established the packet path (`path_established`), the
-admitted bridges at the trigger moment (`live_bridges`), which of their taps
-were attached (`tap_attached_ports` — empty means a portless bridge triggered
-it; without a current classification the taps of the last applied admission
-are shown instead), the conntrack delete scope (`sandbox_subnets`), and any
-excluded bridges with their reasons. Each pass that holds a quarantine
-re-logs per-bridge exclusions (`sandbox bridge excluded: bridge=… reason=…`,
-e.g. `missing_incus_acl` during an Incus ACL rebuild); recovery logs
-`guard recovered` with the cut duration. To name the routine operation behind
-each cut, line the quarantine entries up with the host's own activity in the
-same second — Incus events (`journalctl -u incus` / `incus event list`),
-create/teardown and DNS-refresh timestamps in the node daemon log, and any
-user-visible failure reports:
+Every quarantine writes one ERROR line to the `wssp-guard` journal: the reason,
+`quarantines_total` since the guard started (a reason that changes during one
+cut writes a new line but is not counted again), the admitted bridges
+(`live_bridges`), every attached tap as `bridge/tap` (`attached_taps`), and the
+excluded bridges with their reasons. With `current_shape=false` the host could
+not be read at that moment, and the bridges and taps are those of the previous
+pass. `guard recovered` gives the length of the cut.
 
 ```bash
-# Quarantines on this host, newest first, with shape fields.
 journalctl -u wssp-guard -g 'guard quarantine' --output short-iso --reverse
-# Excluded-bridge shapes around a cut (create/teardown/ACL-rebuild races).
-journalctl -u wssp-guard -g 'sandbox bridge excluded' --output short-iso
-# Recovery times (outage duration per cut).
 journalctl -u wssp-guard -g 'guard recovered' --output short-iso
 ```
 
-Count quarantine **episodes** by reason (the counter, not the entry lines —
-one continuous cut can re-log under several reasons) and split them by
-`tap_attached_ports` (attached vs portless at the trigger moment): a portless
-quarantine is unexpected by design and points at a snapshot-skew bug — send
-its exact journal lines (reason plus the `sandbox bridge excluded` lines right
-before it) to the guard maintainers. For cuts without a current
-classification (`path_established=false`, reason `classification_failed` or
-`monitor_failed:*`) the port list comes from the last applied admission, so
-empty there still means the taps were already gone. `wssp host guard status` shows the cumulative
-`quarantines` count and the last quarantine (reason, recovered flag and cut
-duration) without reading the journal. The conntrack cleanup deletes only the
-`sandbox_subnets` listed on the entry line — the sandbox /24s — never the
-host's own subnets; report any delete outside them as a bug.
+To find the operation behind a cut, compare the time with Incus events
+(`journalctl -u incus`), sandbox creates and deletes in the node daemon log, and
+failure reports from users. A bridge that is excluded while no tap of it is in
+`attached_taps` should not cause a quarantine; send such a line to the
+maintainers.
+
+`wssp host guard status` shows the counters `quarantines`,
+`last_quarantine_ago_ms` and `last_quarantine_ms` (length of the last cut).
 
 ### Foreign rules in the guard table
 

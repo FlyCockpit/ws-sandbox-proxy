@@ -89,10 +89,6 @@ struct PersistedSource {
     content: PolicyContent,
 }
 
-/// Last (or current) quarantine, as `wssp host guard status` reports it.
-/// One record, not a log: the journald log carries the per-event detail.
-pub(super) use sandbox_runtime::guard::last_quarantine::LastQuarantine;
-
 struct Published {
     status: GuardStatus,
     policy: PolicyAnswer,
@@ -870,9 +866,6 @@ pub(super) struct Daemon {
     /// When the most recent quarantine began (kept after recovery so the
     /// status can report how long ago the last cut happened).
     quarantine_started_at: Option<Instant>,
-    /// Reason of the most recent quarantine (survives recovery, unlike
-    /// `quarantine_reason`, which is the CURRENT quarantine only).
-    last_quarantine_reason: Option<String>,
     /// True while no quarantine holds (the last one was lifted by a healthy
     /// pass); false from quarantine entry to recovery.
     quarantine_recovered: bool,
@@ -948,7 +941,6 @@ impl Daemon {
             quarantine_reason: None,
             quarantines_total: 0,
             quarantine_started_at: None,
-            last_quarantine_reason: None,
             quarantine_recovered: true,
             quarantine_duration_ms: None,
             cleanup_error: None,
@@ -1112,37 +1104,21 @@ impl Daemon {
                 self.quarantine_recovered = false;
                 self.quarantine_duration_ms = None;
             }
-            self.last_quarantine_reason = Some(reason.clone());
             let started = self.quarantine_started_at.get_or_insert_with(Instant::now);
-            let (live, ports, subnets) = match base.as_ref() {
-                Some(inputs) => (
-                    inputs.live_bridges.clone(),
-                    inputs
-                        .anti_spoof
+            // Without a current classification, the previous pass is the best
+            // evidence there is; `current_shape` tells the two apart.
+            let shape = base.as_ref().or(self.last_applied.as_ref());
+            let live = shape.map(|i| i.live_bridges.join(",")).unwrap_or_default();
+            // Every attached tap, also on an excluded bridge.
+            let taps = shape
+                .map(|i| {
+                    i.anti_spoof
                         .iter()
-                        .filter(|p| p.allow.is_some())
-                        .map(|p| p.port.clone())
-                        .collect::<Vec<_>>(),
-                    subnets_from_inputs(inputs),
-                ),
-                // No current classification: the previous pass's shapes are
-                // the best available evidence of what was cut — the attached
-                // taps exactly as the `Some` branch derives them, so a cut
-                // without a classification is never misread as portless.
-                None => match self.last_applied.as_ref() {
-                    Some(applied) => (
-                        applied.live_bridges.clone(),
-                        applied
-                            .anti_spoof
-                            .iter()
-                            .filter(|p| p.allow.is_some())
-                            .map(|p| p.port.clone())
-                            .collect::<Vec<_>>(),
-                        subnets_from_inputs(applied),
-                    ),
-                    None => (Vec::new(), Vec::new(), Vec::new()),
-                },
-            };
+                        .map(|p| format!("{}/{}", p.bridge, p.port))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
             let current_report = report.or(self.last_good_report.as_ref());
             let excluded = current_report
                 .map(|r| r.excluded.clone())
@@ -1155,9 +1131,9 @@ impl Daemon {
                 quarantines_total = self.quarantines_total,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 path_established,
-                live_bridges = %live.join(","),
-                tap_attached_ports = %ports.join(","),
-                sandbox_subnets = %subnets.iter().map(ToString::to_string).collect::<Vec<_>>().join(","),
+                current_shape = base.is_some(),
+                live_bridges = %live,
+                attached_taps = %taps,
                 excluded_bridges = %excluded
                     .iter()
                     .map(|e| format!("{}:{}", e.bridge, e.reason))
@@ -2016,19 +1992,14 @@ impl Daemon {
                 .map(|e| format!("excluded_bridge:{}:{}", e.bridge, e.reason)),
         );
         let fits = domain_union_fits(&self.root, deployment);
-        let last_quarantine = self.quarantine_started_at.map(|started| {
-            let elapsed = started.elapsed().as_millis() as u64;
-            LastQuarantine {
-                reason: self.last_quarantine_reason.clone().unwrap_or_default(),
-                ago_ms: elapsed,
-                recovered: self.quarantine_recovered,
-                quarantined_ms: if self.quarantine_recovered {
-                    self.quarantine_duration_ms
-                } else {
-                    Some(elapsed)
-                },
-            }
-        });
+        // Counters, not a new status field: older readers refuse unknown
+        // fields and would treat this guard as unreachable.
+        let ago_ms = self
+            .quarantine_started_at
+            .map(|started| started.elapsed().as_millis() as usize);
+        let last_ms = self
+            .quarantine_duration_ms
+            .map_or(ago_ms.unwrap_or_default(), |ms| ms as usize);
         let counts = [
             ("protected4", applied.protected4.len()),
             ("scope4", applied.scope4.len()),
@@ -2044,6 +2015,8 @@ impl Daemon {
                 self.foreign_rule_repairs_total as usize,
             ),
             ("quarantines", self.quarantines_total as usize),
+            ("last_quarantine_ago_ms", ago_ms.unwrap_or_default()),
+            ("last_quarantine_ms", last_ms),
             ("fenced_links", self.fenced.len()),
         ]
         .into_iter()
@@ -2061,7 +2034,6 @@ impl Daemon {
                 && fits
                 && host_firewall.is_empty(),
             quarantined,
-            last_quarantine,
             reasons,
             sources: GuardSources {
                 root: source_status(&self.root),
@@ -2309,7 +2281,6 @@ fn placeholder_status(instance_id: &str, boot_id: &str) -> GuardStatus {
         generation: 0,
         ok: false,
         quarantined: None,
-        last_quarantine: None,
         reasons: vec!["starting".into()],
         sources: GuardSources {
             root: unknown.clone(),
