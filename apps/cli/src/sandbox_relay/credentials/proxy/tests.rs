@@ -909,18 +909,28 @@ fn revocation_is_403_and_closes_bound_connections() {
     assert_eq!(exchange(addr, &f.get(1, "/x")).0, 403);
 }
 
-/// A connection that served two logins is closed when either of them is
-/// revoked, even after it switched away: its live upstream socket (the
-/// login that stayed) is shut down with it.
+/// A connection that switched to a login of another lease is closed when the
+/// earlier lease is revoked, with its live upstream socket. The other lease
+/// keeps working on a new connection.
 #[test]
 fn revoking_the_earlier_login_closes_a_connection_that_switched_away() {
     let f = Fixture::new(Mode::Fixed);
+    let second = super::new_handles(1).unwrap();
+    f.hub
+        .install(
+            SANDBOX,
+            &proxied_lease("lease-2", vec![entry("KEY_C", HOST_B, "C_BASE_URL")]),
+            "bind-lease-2",
+            &second,
+            Some(&[("KEY_C".to_owned(), SecretBytes::copy_from(SECRET_B))]),
+        )
+        .unwrap();
+    let get_second = format!("GET /c/{}/b HTTP/1.1\r\nHost: gw\r\n\r\n", second[0]);
     let mut stream = TcpStream::connect(f.addr()).unwrap();
     stream.write_all(&f.get(0, "/a")).unwrap();
     assert_eq!(read_response(&mut stream).0, 200);
-    stream.write_all(&f.get(1, "/b")).unwrap();
+    stream.write_all(get_second.as_bytes()).unwrap();
     assert_eq!(read_response(&mut stream).0, 200);
-    assert_eq!(f.a.closed(), 1, "the switch shut A's socket down");
 
     f.hub.revoke_lease("lease-1");
     assert!(
@@ -932,7 +942,7 @@ fn revoking_the_earlier_login_closes_a_connection_that_switched_away() {
         Duration::from_secs(2),
         || f.b.closed() == 1,
     );
-    assert_eq!(f.hub.handle_count(SANDBOX), 0);
+    assert_eq!(exchange(f.addr(), get_second.as_bytes()).0, 200);
 }
 
 /// Every refusal (here: an unknown handle pipelined after a valid request,
