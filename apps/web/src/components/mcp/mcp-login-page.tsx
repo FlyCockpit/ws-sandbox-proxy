@@ -7,7 +7,9 @@ import { MCP_CARD_CLASS, McpStateCard } from "@/components/mcp/mcp-state-card";
 import { useAuthSession } from "@/hooks/use-auth-session";
 import { useMcpContinue } from "@/hooks/use-mcp-continue";
 import { useMcpReauthenticate } from "@/hooks/use-mcp-reauthenticate";
+import { useRawMcpSearch } from "@/hooks/use-raw-mcp-search";
 import { parseMcpRequest } from "@/lib/mcp-oauth";
+
 export function McpLoginPage({ lang, search }: { lang: string; search: Record<string, unknown> }) {
   return <LoginTransaction key={JSON.stringify(search)} lang={lang} search={search} />;
 }
@@ -16,6 +18,7 @@ function LoginTransaction({ lang, search }: { lang: string; search: Record<strin
   const { state, actions } = useAuthSession();
   const { status, proceed } = useMcpContinue();
   const reauth = useMcpReauthenticate(lang);
+  const rawSearch = useRawMcpSearch();
   const actionInFlight = useRef(false);
   const info = parseMcpRequest(search);
   if (!info.usable)
@@ -96,12 +99,10 @@ function LoginTransaction({ lang, search }: { lang: string; search: Record<strin
           className={buttonVariants({ size: "touch" })}
           to="/$lang/login"
           params={{ lang }}
-          search={{
-            redirectTo:
-              typeof window === "undefined"
-                ? undefined
-                : `/${lang}/mcp-login${window.location.search}`,
-          }}
+          // Until the address bar's query resolves, an undefined
+          // search.redirectTo leaves the login route's default in place —
+          // the outcome a server render already produced for everyone.
+          search={{ redirectTo: rawSearch && `/${lang}/mcp-login${rawSearch}` }}
         >
           {t("login.signIn")}
         </Link>

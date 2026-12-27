@@ -4,6 +4,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -221,9 +222,15 @@ function HoldModifierKey({
   const onGridRef = useRef(onGrid);
   const onTapRef = useRef(onTap);
   const onSendRef = useRef(onSend);
-  onGridRef.current = onGrid;
-  onTapRef.current = onTap;
-  onSendRef.current = onSend;
+  // Synced after every commit, before paint or input: a pointerdown or tap
+  // landing between a prop-changing commit and the passive-effect flush still
+  // reaches the new callbacks (a render-time write is one React compiler
+  // violation; a plain effect would leave the old ones readable).
+  useLayoutEffect(() => {
+    onGridRef.current = onGrid;
+    onTapRef.current = onTap;
+    onSendRef.current = onSend;
+  });
   const [gesture] = useState(
     () =>
       new HoldGesture({
