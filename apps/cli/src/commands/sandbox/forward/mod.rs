@@ -1197,12 +1197,12 @@ fn pump(
             forward.admit(connection, now)?;
         }
         loop {
-            released.extend(forward.later.drain(..));
+            released.append(&mut forward.later);
             while let Some(event) = released.pop_front() {
                 forward.on_event(lines, event, now)?;
             }
             forward.local_io(connection, &mut released)?;
-            released.extend(forward.later.drain(..));
+            released.append(&mut forward.later);
             if released.is_empty() {
                 break;
             }
