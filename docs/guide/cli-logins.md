@@ -578,10 +578,14 @@ The proxy is deliberately strict:
 - Bodies are decoded and re-framed; request trailers are dropped. Hop-by-hop
   headers, `Proxy-*`, `Forwarded`, `X-Forwarded-*`, `Via` and every guest copy
   of the configured header are removed before the header is added.
-- The first request on a connection binds it, and its single upstream
-  connection, to that handle. A later request on the same connection that
-  names a different handle gets `400` and the connection closes, so one
-  entry's value is never sent on another entry's upstream connection.
+- Each request's handle is looked up on its own, so a client may hold one
+  keep-alive connection to the shared gateway address for all its logins
+  (Stripe and Mux, say) and alternate between them: every request reaches
+  its own login's upstream connection with its own header, and one login's
+  value is never sent on another login's upstream connection — on a switch
+  the previous login's upstream connection is closed and a fresh one is
+  opened for the new login, one at a time. A login whose lease is revoked
+  closes the connection even after the client switched away from it.
 - The upstream name is resolved on the host, IPv4 only, on a bounded resolver
   pool (a saturated pool refuses at once). Proxy sockets obey the host's
   **egress ceiling**, the same one the egress guard enforces for guest
