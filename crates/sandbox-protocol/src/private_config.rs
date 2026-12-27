@@ -154,6 +154,40 @@ impl PrivateConfigRefused {
     }
 }
 
+/// Durable private-config/receipt/lease identity before any workload Effect.
+/// Host custody confers no creator authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkloadBindingV11 {
+    pub server: String,
+    pub host_owner_id: String,
+    pub host_id: String,
+    pub sandbox_owner_id: String,
+    pub sandbox_id: String,
+    pub generation: u32,
+}
+impl WorkloadBindingV11 {
+    pub fn transport(&self) -> crate::TransportBindingV11 {
+        crate::TransportBindingV11 {
+            server: self.server.clone(),
+            host_owner_id: self.host_owner_id.clone(),
+            host_id: self.host_id.clone(),
+        }
+    }
+    pub fn is_valid(&self) -> bool {
+        crate::TransportBindingV11 {
+            server: self.server.clone(),
+            host_owner_id: self.host_owner_id.clone(),
+            host_id: self.host_id.clone(),
+        }
+        .is_valid()
+            && crate::valid_terminal_id(&self.sandbox_owner_id)
+            && crate::valid_terminal_id(&self.sandbox_id)
+            && self.generation > 0
+            && self.generation <= i32::MAX as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,39 +317,5 @@ mod tests {
             DaemonControlMessage::PrivateConfigAck(_)
         ));
         assert!(parse_daemon_control(&wire.replace("\"configId\"", "\"checksum\"")).is_err());
-    }
-}
-
-/// Durable private-config/receipt/lease identity before any workload Effect.
-/// Host custody confers no creator authority.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorkloadBindingV11 {
-    pub server: String,
-    pub host_owner_id: String,
-    pub host_id: String,
-    pub sandbox_owner_id: String,
-    pub sandbox_id: String,
-    pub generation: u32,
-}
-impl WorkloadBindingV11 {
-    pub fn transport(&self) -> crate::TransportBindingV11 {
-        crate::TransportBindingV11 {
-            server: self.server.clone(),
-            host_owner_id: self.host_owner_id.clone(),
-            host_id: self.host_id.clone(),
-        }
-    }
-    pub fn is_valid(&self) -> bool {
-        crate::TransportBindingV11 {
-            server: self.server.clone(),
-            host_owner_id: self.host_owner_id.clone(),
-            host_id: self.host_id.clone(),
-        }
-        .is_valid()
-            && crate::valid_terminal_id(&self.sandbox_owner_id)
-            && crate::valid_terminal_id(&self.sandbox_id)
-            && self.generation > 0
-            && self.generation <= i32::MAX as u32
     }
 }

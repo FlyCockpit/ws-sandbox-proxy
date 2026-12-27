@@ -190,237 +190,6 @@ pub fn parse_terminal_frame(
     })())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fence() -> TerminalFence {
-        TerminalFence {
-            session_id: "term-1".into(),
-            operation_id: "termop-1".into(),
-            host_id: "host-1".into(),
-            target: crate::TerminalTargetV11::Sandbox {
-                sandbox_id: "sbx-1".into(),
-                generation: 2,
-            },
-            epoch: 7,
-        }
-    }
-
-    #[test]
-    fn limits_match_the_shared_manifest() {
-        let raw = include_str!("../../../packages/config/src/sandbox-terminal-limits.json");
-        let json: serde_json::Value = serde_json::from_str(raw).unwrap();
-        let n = |key: &str| json[key].as_u64().unwrap();
-        assert_eq!(json["protocolVersion"], TERMINAL_PROTOCOL_VERSION);
-        assert_eq!(
-            n("maxActiveSessionsPerSandbox"),
-            TERMINAL_MAX_ACTIVE_SESSIONS_PER_SANDBOX as u64
-        );
-        assert_eq!(
-            n("maxLiveSessionsPerSandbox"),
-            TERMINAL_MAX_LIVE_SESSIONS_PER_SANDBOX as u64
-        );
-        assert_eq!(
-            n("maxSessionsPerHost"),
-            TERMINAL_MAX_SESSIONS_PER_HOST as u64
-        );
-        assert_eq!(
-            n("opensPerMinutePerHost"),
-            TERMINAL_OPENS_PER_MINUTE_PER_HOST as u64
-        );
-        assert_eq!(n("dataMaxBytes"), TERMINAL_DATA_MAX_BYTES as u64);
-        assert_eq!(n("outputWindowFrames"), TERMINAL_OUTPUT_WINDOW_FRAMES);
-        assert_eq!(n("inputWindowFrames"), TERMINAL_INPUT_WINDOW_FRAMES);
-        assert_eq!(
-            n("inputQueueMaxBytes"),
-            TERMINAL_INPUT_QUEUE_MAX_BYTES as u64
-        );
-        assert_eq!(
-            n("attachmentBufferedMaxBytes"),
-            TERMINAL_ATTACHMENT_BUFFERED_MAX_BYTES as u64
-        );
-        assert_eq!(
-            n("fenceViolationLimit"),
-            u64::from(TERMINAL_FENCE_VIOLATION_LIMIT)
-        );
-        assert_eq!(n("openTimeoutMs"), TERMINAL_OPEN_TIMEOUT_MS);
-        assert_eq!(
-            n("endedSessionTombstones"),
-            TERMINAL_ENDED_SESSION_TOMBSTONES as u64
-        );
-        assert_eq!(n("closeCode"), u64::from(TERMINAL_CLOSE_CODE));
-        assert_eq!(n("maxRows"), u64::from(TERMINAL_MAX_ROWS));
-        assert_eq!(n("maxCols"), u64::from(TERMINAL_MAX_COLS));
-        for (key, expected) in [
-            (
-                "reservedHostSessions",
-                TERMINAL_RESERVED_HOST_SESSIONS as u64,
-            ),
-            (
-                "maxGuestSessionsPerHost",
-                TERMINAL_MAX_GUEST_SESSIONS_PER_HOST as u64,
-            ),
-            (
-                "maxSessionsPerGuestCreator",
-                TERMINAL_MAX_SESSIONS_PER_GUEST_CREATOR as u64,
-            ),
-            (
-                "reservedHostOpensPerMinute",
-                TERMINAL_RESERVED_HOST_OPENS_PER_MINUTE as u64,
-            ),
-            (
-                "opensPerMinutePerGuestCreator",
-                TERMINAL_OPENS_PER_MINUTE_PER_GUEST_CREATOR as u64,
-            ),
-            ("hostInputIdleMs", TERMINAL_HOST_INPUT_IDLE_MS),
-            ("hostMaxLifetimeMs", TERMINAL_HOST_MAX_LIFETIME_MS),
-            ("guestMaxLifetimeMs", TERMINAL_GUEST_MAX_LIFETIME_MS),
-            ("resumeGraceDefaultMs", TERMINAL_RESUME_GRACE_DEFAULT_MS),
-            ("resumeGraceMaxMs", TERMINAL_RESUME_GRACE_MAX_MS),
-        ] {
-            assert_eq!(n(key), expected, "{key}");
-        }
-        assert_eq!(json.as_object().unwrap().len(), 26, "unchecked limit key");
-    }
-
-    #[test]
-    fn terminal_frames_round_trip_and_stream_frames_are_not_terminal() {
-        let metadata = TerminalDataMetadata {
-            r#type: TerminalDataKind::Data,
-            fence: fence(),
-            sequence: 3,
-        };
-        let encoded = encode_terminal_frame(&metadata, b"ls\r").unwrap();
-        let (parsed, body) = parse_terminal_frame(&encoded).unwrap().unwrap();
-        assert_eq!(parsed, metadata);
-        assert_eq!(body, b"ls\r");
-        let stream = crate::encode_binary_frame(
-            &crate::StreamBinaryMetadata {
-                r#type: crate::StreamKind::Chunk,
-                stream_id: "s".into(),
-                operation_id: "op".into(),
-                generation: 1,
-                attempt: 1,
-                sequence: 0,
-                offset: None,
-                gap_start: None,
-                flags: None,
-                final_chunk: None,
-            },
-            b"x",
-        )
-        .unwrap();
-        assert!(parse_terminal_frame(&stream).is_none());
-    }
-
-    #[test]
-    fn terminal_encoding_matches_a_separately_serialized_prefix() {
-        let metadata = TerminalDataMetadata {
-            r#type: TerminalDataKind::Data,
-            fence: fence(),
-            sequence: 5,
-        };
-        let json = serde_json::to_vec(&metadata).unwrap();
-        let mut expected = (json.len() as u32).to_be_bytes().to_vec();
-        expected.extend_from_slice(&json);
-        expected.extend_from_slice(b"ls\r");
-        assert_eq!(encode_terminal_frame(&metadata, b"ls\r").unwrap(), expected);
-    }
-
-    #[test]
-    fn the_type_peek_reads_escaped_missing_and_null_types() {
-        let metadata = TerminalDataMetadata {
-            r#type: TerminalDataKind::Data,
-            fence: fence(),
-            sequence: 0,
-        };
-        let frame_with = |meta: &[u8]| {
-            let mut frame = (meta.len() as u32).to_be_bytes().to_vec();
-            frame.extend_from_slice(meta);
-            frame.push(b'x');
-            frame
-        };
-        let json = serde_json::to_string(&metadata).unwrap();
-        // An escaped type is still the terminal type.
-        let escaped = json.replacen("terminal.data", "terminal\\u002edata", 1);
-        assert_ne!(escaped, json);
-        let (parsed, _) = parse_terminal_frame(&frame_with(escaped.as_bytes()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(parsed, metadata);
-        // A missing, null or non-string type is not a terminal frame.
-        assert!(parse_terminal_frame(&frame_with(br#"{"streamId":"s"}"#)).is_none());
-        assert!(parse_terminal_frame(&frame_with(br#"{"type":null}"#)).is_none());
-        assert!(parse_terminal_frame(&frame_with(br#"{"type":1}"#)).is_none());
-    }
-
-    #[test]
-    fn oversized_empty_and_unfenced_terminal_frames_are_refused() {
-        let metadata = TerminalDataMetadata {
-            r#type: TerminalDataKind::Data,
-            fence: fence(),
-            sequence: 0,
-        };
-        assert!(encode_terminal_frame(&metadata, &[0; TERMINAL_DATA_MAX_BYTES + 1]).is_err());
-        assert!(encode_terminal_frame(&metadata, &[]).is_err());
-        let ok = encode_terminal_frame(&metadata, &[1; TERMINAL_DATA_MAX_BYTES]).unwrap();
-        let mut oversized = ok.clone();
-        oversized.push(0);
-        assert!(parse_terminal_frame(&oversized).unwrap().is_err());
-        let meta_len = u32::from_be_bytes(ok[..4].try_into().unwrap()) as usize;
-        assert!(parse_terminal_frame(&ok[..4 + meta_len]).unwrap().is_err());
-        for bad in [
-            TerminalFence {
-                session_id: "../x".into(),
-                ..fence()
-            },
-            TerminalFence {
-                target: TerminalTargetV11::Sandbox {
-                    sandbox_id: "sbx-1".into(),
-                    generation: 0,
-                },
-                ..fence()
-            },
-            TerminalFence {
-                host_id: String::new(),
-                ..fence()
-            },
-        ] {
-            let meta = serde_json::to_vec(&TerminalDataMetadata {
-                fence: bad,
-                ..metadata.clone()
-            })
-            .unwrap();
-            let mut frame = (meta.len() as u32).to_be_bytes().to_vec();
-            frame.extend_from_slice(&meta);
-            frame.push(b'x');
-            assert!(parse_terminal_frame(&frame).unwrap().is_err());
-        }
-        // Unknown metadata fields are refused, not ignored.
-        let mut value = serde_json::to_value(&metadata).unwrap();
-        value["extra"] = serde_json::json!(1);
-        let meta = serde_json::to_vec(&value).unwrap();
-        let mut frame = (meta.len() as u32).to_be_bytes().to_vec();
-        frame.extend_from_slice(&meta);
-        frame.push(b'x');
-        assert!(parse_terminal_frame(&frame).unwrap().is_err());
-    }
-
-    #[test]
-    fn sizes_and_ids_follow_the_runtime_grammar() {
-        assert!(valid_terminal_size(1, 1));
-        assert!(valid_terminal_size(512, 1024));
-        assert!(!valid_terminal_size(0, 80));
-        assert!(!valid_terminal_size(513, 80));
-        assert!(!valid_terminal_size(24, 1025));
-        assert!(valid_terminal_id("a-b_C9"));
-        assert!(!valid_terminal_id("-a"));
-        assert!(!valid_terminal_id(&"a".repeat(129)));
-        assert!(!valid_terminal_id("a b"));
-    }
-}
-
 /// Final integrated 1.0 target contract. No flat/default/combined variant.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(
@@ -746,4 +515,235 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fence() -> TerminalFence {
+        TerminalFence {
+            session_id: "term-1".into(),
+            operation_id: "termop-1".into(),
+            host_id: "host-1".into(),
+            target: crate::TerminalTargetV11::Sandbox {
+                sandbox_id: "sbx-1".into(),
+                generation: 2,
+            },
+            epoch: 7,
+        }
+    }
+
+    #[test]
+    fn limits_match_the_shared_manifest() {
+        let raw = include_str!("../../../packages/config/src/sandbox-terminal-limits.json");
+        let json: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let n = |key: &str| json[key].as_u64().unwrap();
+        assert_eq!(json["protocolVersion"], TERMINAL_PROTOCOL_VERSION);
+        assert_eq!(
+            n("maxActiveSessionsPerSandbox"),
+            TERMINAL_MAX_ACTIVE_SESSIONS_PER_SANDBOX as u64
+        );
+        assert_eq!(
+            n("maxLiveSessionsPerSandbox"),
+            TERMINAL_MAX_LIVE_SESSIONS_PER_SANDBOX as u64
+        );
+        assert_eq!(
+            n("maxSessionsPerHost"),
+            TERMINAL_MAX_SESSIONS_PER_HOST as u64
+        );
+        assert_eq!(
+            n("opensPerMinutePerHost"),
+            TERMINAL_OPENS_PER_MINUTE_PER_HOST as u64
+        );
+        assert_eq!(n("dataMaxBytes"), TERMINAL_DATA_MAX_BYTES as u64);
+        assert_eq!(n("outputWindowFrames"), TERMINAL_OUTPUT_WINDOW_FRAMES);
+        assert_eq!(n("inputWindowFrames"), TERMINAL_INPUT_WINDOW_FRAMES);
+        assert_eq!(
+            n("inputQueueMaxBytes"),
+            TERMINAL_INPUT_QUEUE_MAX_BYTES as u64
+        );
+        assert_eq!(
+            n("attachmentBufferedMaxBytes"),
+            TERMINAL_ATTACHMENT_BUFFERED_MAX_BYTES as u64
+        );
+        assert_eq!(
+            n("fenceViolationLimit"),
+            u64::from(TERMINAL_FENCE_VIOLATION_LIMIT)
+        );
+        assert_eq!(n("openTimeoutMs"), TERMINAL_OPEN_TIMEOUT_MS);
+        assert_eq!(
+            n("endedSessionTombstones"),
+            TERMINAL_ENDED_SESSION_TOMBSTONES as u64
+        );
+        assert_eq!(n("closeCode"), u64::from(TERMINAL_CLOSE_CODE));
+        assert_eq!(n("maxRows"), u64::from(TERMINAL_MAX_ROWS));
+        assert_eq!(n("maxCols"), u64::from(TERMINAL_MAX_COLS));
+        for (key, expected) in [
+            (
+                "reservedHostSessions",
+                TERMINAL_RESERVED_HOST_SESSIONS as u64,
+            ),
+            (
+                "maxGuestSessionsPerHost",
+                TERMINAL_MAX_GUEST_SESSIONS_PER_HOST as u64,
+            ),
+            (
+                "maxSessionsPerGuestCreator",
+                TERMINAL_MAX_SESSIONS_PER_GUEST_CREATOR as u64,
+            ),
+            (
+                "reservedHostOpensPerMinute",
+                TERMINAL_RESERVED_HOST_OPENS_PER_MINUTE as u64,
+            ),
+            (
+                "opensPerMinutePerGuestCreator",
+                TERMINAL_OPENS_PER_MINUTE_PER_GUEST_CREATOR as u64,
+            ),
+            ("hostInputIdleMs", TERMINAL_HOST_INPUT_IDLE_MS),
+            ("hostMaxLifetimeMs", TERMINAL_HOST_MAX_LIFETIME_MS),
+            ("guestMaxLifetimeMs", TERMINAL_GUEST_MAX_LIFETIME_MS),
+            ("resumeGraceDefaultMs", TERMINAL_RESUME_GRACE_DEFAULT_MS),
+            ("resumeGraceMaxMs", TERMINAL_RESUME_GRACE_MAX_MS),
+        ] {
+            assert_eq!(n(key), expected, "{key}");
+        }
+        assert_eq!(json.as_object().unwrap().len(), 26, "unchecked limit key");
+    }
+
+    #[test]
+    fn terminal_frames_round_trip_and_stream_frames_are_not_terminal() {
+        let metadata = TerminalDataMetadata {
+            r#type: TerminalDataKind::Data,
+            fence: fence(),
+            sequence: 3,
+        };
+        let encoded = encode_terminal_frame(&metadata, b"ls\r").unwrap();
+        let (parsed, body) = parse_terminal_frame(&encoded).unwrap().unwrap();
+        assert_eq!(parsed, metadata);
+        assert_eq!(body, b"ls\r");
+        let stream = crate::encode_binary_frame(
+            &crate::StreamBinaryMetadata {
+                r#type: crate::StreamKind::Chunk,
+                stream_id: "s".into(),
+                operation_id: "op".into(),
+                generation: 1,
+                attempt: 1,
+                sequence: 0,
+                offset: None,
+                gap_start: None,
+                flags: None,
+                final_chunk: None,
+            },
+            b"x",
+        )
+        .unwrap();
+        assert!(parse_terminal_frame(&stream).is_none());
+    }
+
+    #[test]
+    fn terminal_encoding_matches_a_separately_serialized_prefix() {
+        let metadata = TerminalDataMetadata {
+            r#type: TerminalDataKind::Data,
+            fence: fence(),
+            sequence: 5,
+        };
+        let json = serde_json::to_vec(&metadata).unwrap();
+        let mut expected = (json.len() as u32).to_be_bytes().to_vec();
+        expected.extend_from_slice(&json);
+        expected.extend_from_slice(b"ls\r");
+        assert_eq!(encode_terminal_frame(&metadata, b"ls\r").unwrap(), expected);
+    }
+
+    #[test]
+    fn the_type_peek_reads_escaped_missing_and_null_types() {
+        let metadata = TerminalDataMetadata {
+            r#type: TerminalDataKind::Data,
+            fence: fence(),
+            sequence: 0,
+        };
+        let frame_with = |meta: &[u8]| {
+            let mut frame = (meta.len() as u32).to_be_bytes().to_vec();
+            frame.extend_from_slice(meta);
+            frame.push(b'x');
+            frame
+        };
+        let json = serde_json::to_string(&metadata).unwrap();
+        // An escaped type is still the terminal type.
+        let escaped = json.replacen("terminal.data", "terminal\\u002edata", 1);
+        assert_ne!(escaped, json);
+        let (parsed, _) = parse_terminal_frame(&frame_with(escaped.as_bytes()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed, metadata);
+        // A missing, null or non-string type is not a terminal frame.
+        assert!(parse_terminal_frame(&frame_with(br#"{"streamId":"s"}"#)).is_none());
+        assert!(parse_terminal_frame(&frame_with(br#"{"type":null}"#)).is_none());
+        assert!(parse_terminal_frame(&frame_with(br#"{"type":1}"#)).is_none());
+    }
+
+    #[test]
+    fn oversized_empty_and_unfenced_terminal_frames_are_refused() {
+        let metadata = TerminalDataMetadata {
+            r#type: TerminalDataKind::Data,
+            fence: fence(),
+            sequence: 0,
+        };
+        assert!(encode_terminal_frame(&metadata, &[0; TERMINAL_DATA_MAX_BYTES + 1]).is_err());
+        assert!(encode_terminal_frame(&metadata, &[]).is_err());
+        let ok = encode_terminal_frame(&metadata, &[1; TERMINAL_DATA_MAX_BYTES]).unwrap();
+        let mut oversized = ok.clone();
+        oversized.push(0);
+        assert!(parse_terminal_frame(&oversized).unwrap().is_err());
+        let meta_len = u32::from_be_bytes(ok[..4].try_into().unwrap()) as usize;
+        assert!(parse_terminal_frame(&ok[..4 + meta_len]).unwrap().is_err());
+        for bad in [
+            TerminalFence {
+                session_id: "../x".into(),
+                ..fence()
+            },
+            TerminalFence {
+                target: TerminalTargetV11::Sandbox {
+                    sandbox_id: "sbx-1".into(),
+                    generation: 0,
+                },
+                ..fence()
+            },
+            TerminalFence {
+                host_id: String::new(),
+                ..fence()
+            },
+        ] {
+            let meta = serde_json::to_vec(&TerminalDataMetadata {
+                fence: bad,
+                ..metadata.clone()
+            })
+            .unwrap();
+            let mut frame = (meta.len() as u32).to_be_bytes().to_vec();
+            frame.extend_from_slice(&meta);
+            frame.push(b'x');
+            assert!(parse_terminal_frame(&frame).unwrap().is_err());
+        }
+        // Unknown metadata fields are refused, not ignored.
+        let mut value = serde_json::to_value(&metadata).unwrap();
+        value["extra"] = serde_json::json!(1);
+        let meta = serde_json::to_vec(&value).unwrap();
+        let mut frame = (meta.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(&meta);
+        frame.push(b'x');
+        assert!(parse_terminal_frame(&frame).unwrap().is_err());
+    }
+
+    #[test]
+    fn sizes_and_ids_follow_the_runtime_grammar() {
+        assert!(valid_terminal_size(1, 1));
+        assert!(valid_terminal_size(512, 1024));
+        assert!(!valid_terminal_size(0, 80));
+        assert!(!valid_terminal_size(513, 80));
+        assert!(!valid_terminal_size(24, 1025));
+        assert!(valid_terminal_id("a-b_C9"));
+        assert!(!valid_terminal_id("-a"));
+        assert!(!valid_terminal_id(&"a".repeat(129)));
+        assert!(!valid_terminal_id("a b"));
+    }
 }

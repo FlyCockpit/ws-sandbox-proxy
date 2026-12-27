@@ -35,6 +35,24 @@ impl JournalKeyInstall {
     }
 }
 
+/// One enrolled transport, shared by all its workload creators. Never guessed
+/// from a workload owner. This is also the host-derived journal-key scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TransportBindingV11 {
+    pub server: String,
+    pub host_owner_id: String,
+    pub host_id: String,
+}
+impl TransportBindingV11 {
+    pub fn is_valid(&self) -> bool {
+        !self.server.is_empty()
+            && self.server.len() <= 2048
+            && crate::valid_terminal_id(&self.host_owner_id)
+            && crate::valid_terminal_id(&self.host_id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,23 +82,5 @@ mod tests {
             let error = parse_server_control(&raw).unwrap_err();
             assert!(!format!("{error:?} {error}").contains(&key.key_hex));
         }
-    }
-}
-
-/// One enrolled transport, shared by all its workload creators. Never guessed
-/// from a workload owner. This is also the host-derived journal-key scope.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TransportBindingV11 {
-    pub server: String,
-    pub host_owner_id: String,
-    pub host_id: String,
-}
-impl TransportBindingV11 {
-    pub fn is_valid(&self) -> bool {
-        !self.server.is_empty()
-            && self.server.len() <= 2048
-            && crate::valid_terminal_id(&self.host_owner_id)
-            && crate::valid_terminal_id(&self.host_id)
     }
 }
