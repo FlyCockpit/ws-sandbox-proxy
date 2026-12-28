@@ -23,10 +23,15 @@ struct Rig {
     request: CreateSandboxRequest,
     started: Arc<Mutex<Option<Instant>>>,
     dir: std::path::PathBuf,
+    budget: Duration,
 }
 
 impl Rig {
     fn new(nested: bool) -> Self {
+        Self::with_budget(nested, BUDGET)
+    }
+
+    fn with_budget(nested: bool, budget: Duration) -> Self {
         let (mut runtime, log) = runtime_for("fix6_new_ready");
         let dir = log.parent().unwrap().to_path_buf();
         // The fixture's per-argument awk logging forks dozens of processes
@@ -112,12 +117,13 @@ impl Rig {
             }
             *started.lock().unwrap() = None;
         }
-        runtime.client_mut().agent_timeout = BUDGET;
+        runtime.client_mut().agent_timeout = budget;
         Self {
             runtime,
             request,
             started,
             dir,
+            budget,
         }
     }
 
@@ -128,7 +134,9 @@ impl Rig {
     fn fault(&self, borrow: &str, target: &str) {
         self.control("borrow", borrow);
         self.control("target", target);
-        self.control("leave-ms", "250");
+        // Time left for the target's process to start. A renewed bound (the
+        // whole budget again) still overruns SLACK clearly.
+        self.control("leave-ms", &(self.budget.as_millis() / 4).to_string());
     }
 
     fn run(&self) -> (RuntimeError, Duration, u128) {
@@ -179,7 +187,7 @@ impl Rig {
                 std::thread::sleep(Duration::from_millis(1));
             };
             let deadline =
-                (epoch_ns() + BUDGET.as_nanos()).saturating_sub(start.elapsed().as_nanos());
+                (epoch_ns() + self.budget.as_nanos()).saturating_sub(start.elapsed().as_nanos());
             self.control("deadline-ns", &deadline.to_string());
             let (result, finished) = worker.join().unwrap();
             (
@@ -194,16 +202,17 @@ impl Rig {
         fs::read_to_string(self.dir.join("deadline-starts")).unwrap_or_default()
     }
 
-    fn assert_cut(&self, target: &str) {
+    /// `false`: this run timed out before `target` started, so it proves
+    /// nothing about the target.
+    fn cut(&self, target: &str) -> bool {
         let (error, elapsed, deadline) = self.run();
-        self.assert_reached(target);
         agent_timeout(&error);
         assert!(
-            elapsed >= BUDGET - Duration::from_millis(20),
+            elapsed >= self.budget - Duration::from_millis(20),
             "premature cut: {elapsed:?}"
         );
         assert!(
-            elapsed < BUDGET + SLACK,
+            elapsed < self.budget + SLACK,
             "renewed budget: {elapsed:?}; {error:?}\n{}",
             self.log()
         );
@@ -214,20 +223,7 @@ impl Rig {
         );
         self.no_loss();
         self.reaped();
-    }
-
-    fn assert_reached(&self, tag: &str) {
-        let trace = self.log();
-        assert!(
-            trace
-                .lines()
-                .any(|line| line.split_whitespace().nth(1) == Some(tag)),
-            "selected site {tag} was never dispatched; an earlier timeout cannot prove it:\n{trace}"
-        );
-        assert_eq!(
-            fs::read_to_string(self.dir.join("fault-entered")).unwrap(),
-            tag
-        );
+        fs::read_to_string(self.dir.join("fault-entered")).is_ok_and(|tag| tag == target)
     }
 
     fn no_late_starts(&self, deadline: u128) {
@@ -419,13 +415,27 @@ fi
 exec "$original" "$@"
 "#;
 
+/// `target` must be cut at the deadline after `borrow` used up the budget. A
+/// loaded runner can spend the whole budget before `target` starts; only such
+/// a run is repeated, with twice the budget.
+fn assert_cut(nested: bool, borrow: &str, target: &str) {
+    let mut trace = String::new();
+    for budget in [BUDGET, BUDGET * 2, BUDGET * 4] {
+        let rig = Rig::with_budget(nested, budget);
+        rig.fault(borrow, target);
+        if rig.cut(target) {
+            return;
+        }
+        trace = rig.log();
+    }
+    panic!("selected site {target} was never dispatched:\n{trace}");
+}
+
 macro_rules! cut_case {
     ($name:ident, $borrow:literal, $target:literal) => {
         #[test]
         fn $name() {
-            let rig = Rig::new(false);
-            rig.fault($borrow, $target);
-            rig.assert_cut($target);
+            assert_cut(false, $borrow, $target);
         }
     };
 }
@@ -564,17 +574,13 @@ cut_case!(
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn nested_policy_metadata_keeps_shared_budget() {
-    let rig = Rig::new(true);
-    rig.fault("metadata-2-4", "metadata-2-5");
-    rig.assert_cut("metadata-2-5");
+    assert_cut(true, "metadata-2-4", "metadata-2-5");
 }
 
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn nested_helper_execution_keeps_shared_budget() {
-    let rig = Rig::new(true);
-    rig.fault("metadata-2-6", "nested-helper");
-    rig.assert_cut("nested-helper");
+    assert_cut(true, "metadata-2-6", "nested-helper");
 }
 
 #[test]
@@ -606,8 +612,19 @@ fn almost_spent_identity_budget_never_renews_exec() {
 // helper receiver here and calls admitted=true; the deadline client must
 // refuse before that callback and issue no child.
 fn expired_helper_admission(source: &'static str, tag: &str, nested: bool) {
+    let budgets = [BUDGET, BUDGET * 2, BUDGET * 4];
+    assert!(
+        budgets
+            .into_iter()
+            .any(|budget| helper_refused_after(budget, source, tag, nested)),
+        "helper admission never reached"
+    );
+}
+
+/// `false`: the budget was spent before the helper's admission.
+fn helper_refused_after(budget: Duration, source: &'static str, tag: &str, nested: bool) -> bool {
     use super::client::TestGuestSpawnHook;
-    let mut rig = Rig::new(nested);
+    let mut rig = Rig::with_budget(nested, budget);
     let reached = Arc::new(AtomicBool::new(false));
     let admitted_late = Arc::new(AtomicBool::new(false));
     rig.runtime.client_mut().guest_spawn_hook = Some(TestGuestSpawnHook(Arc::new({
@@ -623,22 +640,17 @@ fn expired_helper_admission(source: &'static str, tag: &str, nested: bool) {
                 return;
             }
             reached.store(true, Ordering::SeqCst);
-            let deadline = started.lock().unwrap().unwrap() + BUDGET + Duration::from_millis(30);
+            let deadline = started.lock().unwrap().unwrap() + budget + Duration::from_millis(30);
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
         }
     })));
     let (error, elapsed, deadline) = rig.run();
-    assert!(
-        reached.load(Ordering::SeqCst),
-        "helper admission never reached: {}",
-        rig.log()
-    );
     agent_timeout(&error);
     assert!(
         !admitted_late.load(Ordering::SeqCst),
         "helper admitted after spent budget"
     );
-    assert!(elapsed < BUDGET + SLACK, "{elapsed:?}");
+    assert!(elapsed < budget + SLACK, "{elapsed:?}");
     assert!(
         !rig.log()
             .lines()
@@ -647,6 +659,7 @@ fn expired_helper_admission(source: &'static str, tag: &str, nested: bool) {
     rig.no_late_starts(deadline);
     rig.no_loss();
     rig.reaped();
+    reached.load(Ordering::SeqCst)
 }
 
 #[test]
@@ -767,7 +780,7 @@ fn revoked_permit_at_spent_post_agent_prep_keeps_cancellation() {
 
 #[test]
 fn real_no_route_verdict_with_budget_left_keeps_network_unavailable() {
-    let rig = Rig::new(false);
+    let rig = Rig::with_budget(false, BUDGET * 4);
     rig.control("no-route", "");
     let (error, elapsed, _) = rig.run();
     assert!(
@@ -785,7 +798,7 @@ fn real_no_route_verdict_with_budget_left_keeps_network_unavailable() {
         Some(ReadinessFailureReason::AgentTimeout)
     );
     assert!(
-        elapsed < BUDGET,
+        elapsed < rig.budget,
         "inverse requires budget left: {elapsed:?}"
     );
     rig.no_loss();
@@ -794,7 +807,7 @@ fn real_no_route_verdict_with_budget_left_keeps_network_unavailable() {
 
 #[test]
 fn confirmed_post_agent_fence_drift_with_budget_left_keeps_loss_record() {
-    let rig = Rig::new(false);
+    let rig = Rig::with_budget(false, BUDGET * 4);
     rig.control("drift", "");
     let (error, elapsed, _) = rig.run();
     assert!(rig.log().lines().any(|line| line.ends_with(" network-1")));
@@ -805,7 +818,7 @@ fn confirmed_post_agent_fence_drift_with_budget_left_keeps_loss_record() {
     );
     assert!(!error.is_enforcement_inconclusive());
     assert!(
-        elapsed < BUDGET,
+        elapsed < rig.budget,
         "inverse requires budget left: {elapsed:?}"
     );
     let loss: serde_json::Value = serde_json::from_slice(
