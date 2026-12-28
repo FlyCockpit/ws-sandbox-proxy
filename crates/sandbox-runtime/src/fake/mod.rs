@@ -662,23 +662,9 @@ impl FakeState {
             .get(&(request.sandbox_id.clone(), request.path.clone()))
             .ok_or_else(|| crate::metadata::fs_error(SandboxErrorCode::FsNotFound))?;
         // Like a real guest read: a fresh, charged host capture of guest disk.
-        // No `RuntimePermit` reaches this call site (the fake's cancel fence
-        // is `check_cancelled`), so the bounded capture wait cannot be
-        // cancelled here; `staged_copy` waits rather than refusing, and logs
-        // the wait.
-        let capture_started = std::time::Instant::now();
-        let bytes = stored.staged_copy(&request.sandbox_owner_id)?;
-        if capture_started.elapsed().as_millis() > 0 {
-            crate::diagnostic::warn(format_args!(
-                "file capture operation {} waited_ms {} for creator {}",
-                request.operation_id,
-                capture_started.elapsed().as_millis(),
-                request.sandbox_owner_id,
-            ));
-        }
         let response = ReadFileResponse {
             path: request.path.clone(),
-            bytes,
+            bytes: stored.staged_copy(&request.sandbox_owner_id)?,
         };
         Ok(response)
     }
@@ -4045,8 +4031,8 @@ mod tests {
                 })
                 .expect("write");
         }
-        // Six stored files, and all four active slots are still available.
-        let active: Vec<_> = (0..4)
+        // Six stored files, and every active slot is still available.
+        let active: Vec<_> = (0..16)
             .map(|i| {
                 crate::FileStaging::for_creator(1, &format!("creator-{i}"))
                     .expect("active slot free")

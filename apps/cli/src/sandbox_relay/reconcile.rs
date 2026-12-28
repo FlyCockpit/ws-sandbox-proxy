@@ -1662,24 +1662,18 @@ fn publish_inventory(
 }
 
 /// Journaled receipts retain their precise error code.
-pub(super) fn send_receipt<S>(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<S>>,
+pub(super) fn send_receipt(
+    socket: &mut RelaySocket,
     receipt: super::journal::HostReceipt,
-) -> Result<()>
-where
-    S: std::io::Read + std::io::Write,
-{
+) -> Result<()> {
     send_receipt_frame(socket, receipt, None)
 }
 
-fn send_receipt_frame<S>(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<S>>,
+fn send_receipt_frame(
+    socket: &mut RelaySocket,
     receipt: super::journal::HostReceipt,
     output_cursor: Option<bool>,
-) -> Result<()>
-where
-    S: std::io::Read + std::io::Write,
-{
+) -> Result<()> {
     if receipt.digest_pruned {
         socket.send(tungstenite::Message::Text(
             super::plain_frame(&DaemonControlMessage::OperationReceiptPruned {

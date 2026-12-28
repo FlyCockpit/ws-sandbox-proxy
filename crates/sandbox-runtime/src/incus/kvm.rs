@@ -1221,12 +1221,8 @@ impl SandboxRuntime for IncusKvmRuntime {
             None,
         )?;
         require_running(&bound)?;
-        let bytes = client.file_pull_for_creator(
-            &bound,
-            &request.path,
-            &request.sandbox_owner_id,
-            &request.operation_id,
-        )?;
+        let bytes =
+            client.file_pull_for_creator(&bound, &request.path, &request.sandbox_owner_id)?;
         let response = ReadFileResponse {
             path: request.path.clone(),
             bytes,

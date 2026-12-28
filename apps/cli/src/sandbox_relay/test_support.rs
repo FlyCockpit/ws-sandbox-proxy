@@ -3,7 +3,7 @@
 use std::sync::{Mutex, MutexGuard};
 
 /// `sandbox_runtime` charges every transfer capture against one process-wide
-/// quota of four active slots, and libtest runs tests on parallel threads. A
+/// quota of active slots, and libtest runs tests on parallel threads. A
 /// test that creates charged captures (directly, or by driving uploads and
 /// guest reads through the relay) holds this guard for its whole body so
 /// concurrent tests cannot exhaust its slots.

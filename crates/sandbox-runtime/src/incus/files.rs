@@ -13,11 +13,6 @@ use std::time::{Duration, Instant};
 pub(super) const HELPER: &str = include_str!("file-helper.py");
 /// Upper bound for a refused fence to be confirmed by the guest helper.
 const FENCE_REFUSAL_GRACE: Duration = Duration::from_secs(5);
-/// How long a capture waits for a free staging place before its pull is
-/// refused. The wait parks on the staging ledger's condvar, which every
-/// release wakes, so it never outlives a freed place by more than a slice and
-/// never blocks the relay loop (it runs on this operation's worker thread).
-const CAPTURE_WAIT: Duration = crate::files::TRANSFER_WAIT;
 fn error(_message: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::new(
         SandboxErrorCode::UnknownOutcome,
@@ -376,15 +371,8 @@ impl IncusClient {
         input: Option<FileContent>,
         creator: &str,
     ) -> Result<(Option<FileContent>, IncusCommandOutput), RuntimeError> {
-        // A capture that finds no place waits briefly for one (bounded;
-        // cancelled through this client's host permit, which falls back to
-        // the inspection permit so an inspection-scoped read still ends on
-        // its own cancel) instead of refusing at once. The wait logs itself
-        // once (creator, reserved bytes, deciding limit on a refusal).
         let capture = (limit > 0)
-            .then(|| {
-                FileStaging::for_creator_waiting(limit, creator, self.host_permit(), CAPTURE_WAIT)
-            })
+            .then(|| FileStaging::for_creator(limit, creator))
             .transpose()?;
         if input.is_some() {
             command.stdin(Stdio::piped());
@@ -696,19 +684,17 @@ impl IncusClient {
         bound: &BoundInstance,
         path: &str,
     ) -> Result<FileContent, RuntimeError> {
-        self.file_pull_for_creator(bound, path, "local", "local")
+        self.file_pull_for_creator(bound, path, "local")
     }
     pub(crate) fn file_pull_for_creator(
         &self,
         bound: &BoundInstance,
         path: &str,
         creator: &str,
-        operation_id: &str,
     ) -> Result<FileContent, RuntimeError> {
         let token = super::client::random_nonce()?;
         let token = format!("{token}{token}");
         let command = self.file_command(bound, "read", path, &token, FILE_MAX_BYTES, "")?;
-        let waited_started = Instant::now();
         let (bytes, out) = self
             .file_io(bound, command, FILE_MAX_BYTES, None, creator)
             .map_err(read_only)?;
@@ -727,14 +713,7 @@ impl IncusClient {
                     .unwrap_or_else(|| self.observation_plane_failure(bound)),
             ));
         }
-        let bytes = bytes.ok_or_else(|| read_only(error("missing capture")))?;
-        let waited_ms = waited_started.elapsed().as_millis();
-        if waited_ms > 0 {
-            crate::diagnostic::warn(format_args!(
-                "file capture operation {operation_id} waited_ms {waited_ms} for creator {creator}"
-            ));
-        }
-        Ok(bytes)
+        bytes.ok_or_else(|| read_only(error("missing capture")))
     }
     /// Recovery never needs the lost host process: the staging name is derived
     /// from the attempt and removing it makes that attempt's rename impossible.
@@ -1548,7 +1527,7 @@ mod fence_tests {
         let bound = client.local_test_bound();
         let errors = [
             client
-                .file_pull_for_creator(&bound, "/tmp/file", "owner", "op-read")
+                .file_pull_for_creator(&bound, "/tmp/file", "owner")
                 .unwrap_err(),
             client.guest_stat(&bound, "/tmp/file").unwrap_err(),
             client

@@ -45,7 +45,6 @@ pub(crate) mod tunnel;
 #[path = "tunnel_stub.rs"]
 pub(crate) mod tunnel;
 pub(crate) mod tunnel_ports;
-mod waiting_puts;
 
 /// Encode a control frame for the current protocol.
 pub(crate) fn plain_frame(

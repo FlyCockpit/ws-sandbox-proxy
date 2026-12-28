@@ -133,8 +133,6 @@ impl Rig {
             &self.relay,
             &None,
             &mut HashMap::new(),
-            &mut waiting_puts::WaitingPuts::new(),
-            &mut HashSet::new(),
             &d,
         )
         .unwrap();

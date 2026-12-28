@@ -312,32 +312,16 @@ fn expiry_closes_upload_download_and_stdin_before_timer_cleanup() {
         ),
     );
     assert!(
-        settle_transfers(
-            Instant::now(),
-            &mut puts,
-            &mut waiting_puts::WaitingPuts::new(),
-            &mut HashSet::new(),
-            &mut downloads,
-            &authority,
-            &j,
-        )
-        .unwrap()
-        .is_empty()
+        settle_transfers(Instant::now(), &mut puts, &mut downloads, &authority, &j)
+            .unwrap()
+            .is_empty()
     );
     assert_eq!((puts.len(), downloads.len()), (1, 1));
     source.elapsed.store(1001, Ordering::SeqCst);
     assert!(
-        settle_transfers(
-            Instant::now(),
-            &mut puts,
-            &mut waiting_puts::WaitingPuts::new(),
-            &mut HashSet::new(),
-            &mut downloads,
-            &authority,
-            &j,
-        )
-        .unwrap()
-        .is_empty()
+        settle_transfers(Instant::now(), &mut puts, &mut downloads, &authority, &j)
+            .unwrap()
+            .is_empty()
     );
     assert!(puts.is_empty() && downloads.is_empty());
     assert_eq!(
