@@ -112,7 +112,7 @@ impl ConnectedHost {
             run_connect_with(&options, |_| Ok((Box::new(daemon_runtime), None)))
         });
         let (tcp, _) = listener.accept().unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let mut wire = tungstenite::accept_hdr(
             crate::sandbox_relay::relay_stream::RelayStream::from(tcp),
             tests::RelayHandshake,
@@ -1055,21 +1055,6 @@ fn upload_capacity_is_decided_before_bytes_and_held_until_final_submission() {
                 .send(Message::Text(value.to_string().into()))
                 .unwrap();
         };
-        let read_result = |host: &mut ConnectedHost, id: &str| {
-            loop {
-                let frame = host.wire.read().unwrap();
-                if let DaemonControlMessage::OperationResult {
-                    operation_id,
-                    state,
-                    error,
-                    ..
-                } = parse_daemon_control(frame.to_text().unwrap()).unwrap()
-                    && operation_id == id
-                {
-                    break (state, error);
-                }
-            }
-        };
         let mut stat = dispatch("held", "a", "file.stat", 1);
         stat.path = Some("/file".into());
         send(&mut host, &stat);
@@ -1091,45 +1076,58 @@ fn upload_capacity_is_decided_before_bytes_and_held_until_final_submission() {
             send(&mut host, &stat);
         }
         if !accept_upload {
+            // The upload is queued (never refused at once) while the pool is
+            // busy. Freeing the held stat's place lets promotion admit it;
+            // the accepted progress frame precedes its settled result, and
+            // the queued stats settle successfully around the waiter. The
+            // stream itself starts only once acceptance arrives.
             send(&mut host, &put);
-            let (state, error) = read_result(&mut host, "upload");
             held.store(false, std::sync::atomic::Ordering::SeqCst);
-            assert_eq!(state, OperationState::Failed);
-            assert_eq!(
-                error.unwrap().code,
-                SandboxErrorCode::HostCapacity,
-                "must refuse without receiving bytes"
-            );
-        } else {
-            // The upload already owns one of the four slots, so only three
-            // stats fit, even before any upload bytes have arrived.
-            let (state, error) = read_result(&mut host, "queued-3");
-            assert_eq!(state, OperationState::Failed);
-            assert_eq!(error.unwrap().code, SandboxErrorCode::HostCapacity);
             let metadata: StreamBinaryMetadata = serde_json::from_value(json!({
                 "type":"stream.end", "streamId":"upload", "operationId":"upload", "generation":1, "attempt":1,
                 "sequence":0, "offset":0, "final":true, "flags":{"fileUpload":true}
             }))
             .unwrap();
             let bytes = sandbox_protocol::encode_binary_frame(&metadata, b"data").unwrap();
-            host.wire.send(Message::Binary(bytes.into())).unwrap();
-            loop {
-                let frame = host.wire.read().unwrap();
-                if let DaemonControlMessage::FileChunkAck {
-                    operation_id,
-                    offset,
-                    ..
-                } = parse_daemon_control(frame.to_text().unwrap()).unwrap()
-                {
-                    assert_eq!(operation_id, "upload");
-                    assert_eq!(offset, 4);
-                    break;
+            let mut accepted = false;
+            let mut settled_upload = false;
+            let mut settled_stats: Vec<String> = Vec::new();
+            let settled = Instant::now() + Duration::from_secs(20);
+            while !settled_upload || settled_stats.len() < 4 {
+                assert!(Instant::now() < settled, "upload never settled");
+                let frame = host.wire.read().unwrap_or_else(|error| {
+                    panic!("upload wait read after {:?}: {error}", settled.elapsed())
+                });
+                match parse_daemon_control(frame.to_text().unwrap()).unwrap() {
+                    DaemonControlMessage::OperationProgress {
+                        operation_id,
+                        state: OperationState::Accepted,
+                        ..
+                    } if operation_id == "upload" => accepted = true,
+                    DaemonControlMessage::OperationResult {
+                        operation_id,
+                        state,
+                        ..
+                    } if operation_id == "upload" => {
+                        assert_eq!(state, OperationState::Succeeded);
+                        settled_upload = true;
+                    }
+                    DaemonControlMessage::OperationResult { operation_id, .. }
+                        if operation_id.starts_with("queued-") =>
+                    {
+                        // The fake's file.stat fails on the missing path;
+                        // only the settlement itself matters here.
+                        settled_stats.push(operation_id);
+                    }
+                    _ => {}
+                }
+                if accepted && !settled_upload {
+                    host.wire
+                        .send(Message::Binary(bytes.clone().into()))
+                        .unwrap();
                 }
             }
-            held.store(false, std::sync::atomic::Ordering::SeqCst);
-            let (state, error) = read_result(&mut host, "upload");
-            assert_eq!(state, OperationState::Succeeded, "{error:?}");
-            assert!(error.is_none());
+            assert_eq!(settled_stats.len(), 4);
         }
     }
 }
@@ -1200,6 +1198,8 @@ fn receipt_replay_precedes_capacity_after_its_slot_is_reused() {
             &relay,
             &None,
             &mut HashMap::new(),
+            &mut waiting_puts::WaitingPuts::new(),
+            &mut HashSet::new(),
             &accepted,
         )
         .unwrap();

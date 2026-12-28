@@ -22,6 +22,22 @@ pub(crate) fn warn(message: std::fmt::Arguments<'_>) {
             clippy::print_stderr,
             reason = "no log is installed: stderr, escaped, is the only sink"
         )]
-        None => eprintln!("{}", message.escape_debug()),
+        // Escaped only when the message carries a character needing it: the
+        // constant limit labels stay readable on plain stderr.
+        None => {
+            if needs_escape(&message) {
+                eprintln!("{}", message.escape_debug());
+            } else {
+                eprintln!("{message}");
+            }
+        }
     }
+}
+
+/// Whether any character would change under `escape_debug` (control
+/// characters, quotes, backslashes, non-printables).
+fn needs_escape(message: &str) -> bool {
+    message.chars().any(|c| {
+        c.is_control() || matches!(c, '"' | '\'' | '\\') || c.escape_debug().take(2).count() > 1
+    })
 }

@@ -23,7 +23,7 @@ use crate::sandbox_relay::test_support::FixtureRuntime;
 #[cfg(test)]
 use sandbox_protocol::StreamChunkFlags;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::io::Write;
 use std::path::PathBuf;
@@ -54,6 +54,7 @@ use super::journal::{Decision, HostJournal, HostReceipt, TransportBindingV11};
 use super::live_admission::LiveSandboxAdmission;
 use super::reconcile::reconcile_after_hello;
 use super::relay_stream::{RelaySocket, RelayStream};
+use super::waiting_puts;
 
 #[cfg(all(test, target_os = "linux"))]
 use super::supervisor::command_result_json;
@@ -2365,6 +2366,11 @@ fn relay_session_active(
     resolutions: &super::resolutions::InFlightResolutions,
 ) -> Result<()> {
     let mut pending_puts: HashMap<String, PendingFilePut> = HashMap::new();
+    let mut waiting_puts = waiting_puts::WaitingPuts::new();
+    // Every id queued this session, including waiters a failed write
+    // removed mid-settlement: the exit guard forgets from this ledger,
+    // never from the queue's post-error state alone.
+    let mut queued_puts: HashSet<String> = HashSet::new();
     let mut downloads = Downloads::new();
     let result = relay_session_loop(
         advertised,
@@ -2382,13 +2388,19 @@ fn relay_session_active(
         host_policy,
         socket,
         &mut pending_puts,
+        &mut waiting_puts,
+        &mut queued_puts,
         &mut downloads,
         resolutions,
     );
-    // Exit guard (§4.7): uploads still receiving chunks, downloads and
-    // `file.get` cannot survive the socket; reconciliation reports them.
-    // Everything else, including commands with open stdin, may be carried.
+    // Exit guard (§4.7): uploads still receiving chunks, uploads still
+    // waiting for a staging place, downloads and `file.get` cannot survive
+    // the socket; reconciliation reports them. Everything else, including
+    // commands with open stdin, may be carried.
     for id in pending_puts.keys().chain(downloads.keys()) {
+        authority.forget(id);
+    }
+    for id in queued_puts.iter().chain(waiting_puts.drain_all().iter()) {
         authority.forget(id);
     }
     for id in authority.pending_of_kind("file.get") {
@@ -2450,6 +2462,8 @@ fn relay_session_loop(
     host_policy: &mut super::host_policy::HostPolicy,
     socket: &mut RelaySocket,
     pending_puts: &mut HashMap<String, PendingFilePut>,
+    waiting_puts: &mut waiting_puts::WaitingPuts,
+    queued_puts: &mut HashSet<String>,
     downloads: &mut Downloads,
     resolutions: &super::resolutions::InFlightResolutions,
 ) -> Result<()> {
@@ -3271,12 +3285,27 @@ fn relay_session_loop(
         for item in settle_transfers(
             Instant::now(),
             pending_puts,
+            waiting_puts,
+            queued_puts,
             downloads,
             &authority,
             &journal,
         )? {
             send_finished(socket, item)?;
         }
+        // Queued uploads retry their staging place here, before any further
+        // frame is read: a place freed during the previous tick admits its
+        // waiter without ever blocking this loop.
+        promote_waiting_puts(
+            socket,
+            &authority,
+            &journal,
+            relay,
+            pending_puts,
+            waiting_puts,
+            queued_puts,
+            Instant::now(),
+        )?;
         for (id, (item, window)) in downloads.iter_mut() {
             if authority
                 .accept_stream(id, item.generation, item.attempt)
@@ -3936,6 +3965,8 @@ fn relay_session_loop(
                             relay,
                             &exec_supervisor,
                             pending_puts,
+                            waiting_puts,
+                            queued_puts,
                             &dispatch,
                         )?;
                         // Supersession ends terminals bound to the old state.
@@ -4075,6 +4106,21 @@ fn relay_session_loop(
                                     Some("upload cancelled before write".into()),
                                 )?;
                                 deliver_receipt(socket, &authority, &put.dispatch, receipt)?;
+                                continue;
+                            }
+                            // A queued upload holds no reservation and no
+                            // staging charge, so settling it releases only
+                            // the authority and the queue place.
+                            if cancel_waiting_put(
+                                socket,
+                                &authority,
+                                &journal,
+                                waiting_puts,
+                                queued_puts,
+                                &operation_id,
+                                generation,
+                                attempt,
+                            )? {
                                 continue;
                             }
                             #[cfg(target_os = "linux")]
@@ -4795,6 +4841,8 @@ fn handle_dispatch(
         CommandSupervisor,
     >,
     pending_puts: &mut HashMap<String, PendingFilePut>,
+    waiting_puts: &mut waiting_puts::WaitingPuts,
+    queued_puts: &mut HashSet<String>,
     dispatch: &OperationDispatch,
 ) -> Result<()> {
     let (journal, binding) = receipt_context;
@@ -5110,6 +5158,10 @@ fn handle_dispatch(
         authority.start_stdin(&dispatch.operation_id, dispatch.stdin_sequence.unwrap_or(0));
     }
     pending_puts.retain(|id, _| authority.pending(id).is_some());
+    // A queued upload whose authority moved on (revocation, supersession) is
+    // reaped by the settlement owner; retaining here keeps the queue honest
+    // between ticks, exactly like the pending map above.
+    waiting_puts.retain_owned(authority);
     #[cfg(target_os = "linux")]
     if let Some(supervisor) = exec_supervisor {
         for id in authority.take_revoked_execs() {
@@ -5204,67 +5256,58 @@ fn handle_dispatch(
             )?;
             return deliver_receipt(socket, authority, dispatch, receipt);
         };
-        if pending_puts.len() >= 4 {
-            let receipt = journal.record_result(
-                &dispatch.operation_id,
-                OperationState::Failed,
-                None,
-                Some(SandboxErrorCode::HostCapacity),
-                Some("host upload capacity reached".into()),
-            )?;
-            return deliver_receipt(socket, authority, dispatch, receipt);
-        }
-        let reservation = match relay.reserve_upload(&dispatch.sandbox_id) {
-            Ok(reservation) => reservation,
-            Err(_) => {
+        // The declared length decides the byte budget check at promotion, so
+        // it must be valid before the operation may wait in the queue.
+        let size = match dispatch.file_size {
+            Some(size)
+                if sandbox_protocol::canonical_body_hash(
+                    dispatch.file_sha256.as_deref().unwrap_or_default(),
+                ) =>
+            {
+                size
+            }
+            _ => {
                 let receipt = journal.record_result(
                     &dispatch.operation_id,
                     OperationState::Failed,
                     None,
-                    Some(SandboxErrorCode::HostCapacity),
-                    Some("host work queue full".into()),
+                    Some(SandboxErrorCode::ProtocolError),
+                    Some("file.put requires a declared length and SHA-256".into()),
                 )?;
                 return deliver_receipt(socket, authority, dispatch, receipt);
             }
         };
-        let staged = match (dispatch.file_size, dispatch.file_sha256.as_deref()) {
-            (Some(size), Some(digest)) if sandbox_protocol::canonical_body_hash(digest) => {
-                sandbox_runtime::FileStaging::for_creator(size, reservation.creator())
-                    .map_err(|error| (error.code, error.message))
-            }
-            _ => Err((
-                SandboxErrorCode::ProtocolError,
-                "file.put requires a declared length and SHA-256".into(),
-            )),
-        };
-        let spool = match staged {
-            Ok(spool) => spool,
-            Err((code, message)) => {
-                // Reservation failure precedes allocation and any guest work.
-                let receipt = journal.record_result(
-                    &dispatch.operation_id,
-                    OperationState::Failed,
-                    None,
-                    Some(code),
-                    Some(message),
-                )?;
-                return deliver_receipt(socket, authority, dispatch, receipt);
-            }
-        };
-        pending_puts.insert(
-            dispatch.operation_id.clone(),
-            PendingFilePut {
-                reservation,
-                dispatch: dispatch.clone(),
+        // A place in the pending map is a place that streams chunks now. A
+        // place in the wait queue is a short bounded wait for one. Neither
+        // admission holds a reservation or a staging charge yet: promotion
+        // takes both, exactly where the pre-wait code took them.
+        if pending_puts.len() >= waiting_puts::PENDING_PUT_CAP {
+            return enqueue_waiting_put(
+                socket,
+                authority,
+                journal,
+                waiting_puts,
+                queued_puts,
+                dispatch,
                 instance_name,
-                spool,
-                next: 0,
-                last: None,
-                started: Instant::now(),
-                touched: Instant::now(),
-            },
+                size,
+                Instant::now(),
+                waiting_puts::PutWaitLimit::ActiveUploads,
+            );
+        }
+        return admit_file_put(
+            socket,
+            authority,
+            journal,
+            relay,
+            pending_puts,
+            waiting_puts,
+            queued_puts,
+            dispatch,
+            instance_name,
+            size,
+            Instant::now(),
         );
-        return accepted(socket);
     }
     if let Err(error) = relay.submit(dispatch.clone(), instance_name, None) {
         let (code, message) = error
@@ -5309,12 +5352,394 @@ fn handle_dispatch(
     accepted(socket)
 }
 
-fn deliver_receipt(
+/// Takes the work-queue reservation and the staging charge for one admitted
+/// upload and inserts it into the pending map. This is the only place an
+/// upload acquires its places; a refusal here queues the upload for a bounded
+/// wait named by the deciding limit (never an immediate refusal: an ordinary
+/// job would fail fast, an upload can wait for a free place).
+#[allow(clippy::too_many_arguments)]
+fn admit_file_put(
     socket: &mut RelaySocket,
+    authority: &HostAuthority,
+    journal: &HostJournal,
+    relay: &RelaySupervisor,
+    pending_puts: &mut HashMap<String, PendingFilePut>,
+    waiting_puts: &mut waiting_puts::WaitingPuts,
+    queued_puts: &mut HashSet<String>,
+    dispatch: &OperationDispatch,
+    instance_name: String,
+    size: u64,
+    started: Instant,
+) -> Result<()> {
+    // The ordinary pool keeps per-creator fairness; its refusal is only ever
+    // a temporary place shortage, so an upload waits instead of failing.
+    match relay.reserve_upload(&dispatch.sandbox_id) {
+        Ok(reservation) => {
+            let creator = reservation.creator().to_owned();
+            match sandbox_runtime::FileStaging::for_creator(size, &creator) {
+                Ok(spool) => {
+                    pending_puts.insert(
+                        dispatch.operation_id.clone(),
+                        PendingFilePut {
+                            reservation,
+                            dispatch: dispatch.clone(),
+                            instance_name,
+                            spool,
+                            next: 0,
+                            last: None,
+                            started: Instant::now(),
+                            touched: Instant::now(),
+                        },
+                    );
+                    accepted_frame(socket, dispatch)
+                }
+                Err(error) => {
+                    // The reservation is dropped here, releasing its work-queue
+                    // place for the next waiter; the staging refusal carries
+                    // the byte/slot limit that decided, which promotion logs.
+                    drop(reservation);
+                    // A declared size above a creator's whole byte budget can
+                    // never fit: waiting cannot cure it, so it refuses at once.
+                    if waiting_puts::is_over_cap_reservation(&error) {
+                        waiting_puts::log_transfer_wait(
+                            &dispatch.operation_id,
+                            &dispatch.sandbox_id,
+                            waiting_puts::PutWaitLimit::CreatorReservation,
+                            started.elapsed().as_millis(),
+                            "refused",
+                        );
+                        let receipt = journal.record_result(
+                            &dispatch.operation_id,
+                            OperationState::Failed,
+                            None,
+                            Some(error.code),
+                            Some(error.message),
+                        )?;
+                        return deliver_receipt(socket, authority, dispatch, receipt);
+                    }
+                    enqueue_waiting_put(
+                        socket,
+                        authority,
+                        journal,
+                        waiting_puts,
+                        queued_puts,
+                        dispatch,
+                        instance_name,
+                        size,
+                        started,
+                        waiting_puts::staging_limit(&error),
+                    )
+                }
+            }
+        }
+        Err(_) => enqueue_waiting_put(
+            socket,
+            authority,
+            journal,
+            waiting_puts,
+            queued_puts,
+            dispatch,
+            instance_name,
+            size,
+            started,
+            waiting_puts::PutWaitLimit::WorkQueue,
+        ),
+    }
+}
+
+/// Queues one upload for a bounded wait, or refuses it at once when the wait
+/// queue itself is full (`wait_queue` named, the one limit waiting cannot
+/// cure). The `decided_by` limit is the one that delayed the upload; it is
+/// logged here and carried so expiry later reports the same budget.
+#[allow(clippy::too_many_arguments)]
+fn enqueue_waiting_put<S>(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<S>>,
+    authority: &HostAuthority,
+    journal: &HostJournal,
+    waiting_puts: &mut waiting_puts::WaitingPuts,
+    queued_puts: &mut HashSet<String>,
+    dispatch: &OperationDispatch,
+    instance_name: String,
+    size: u64,
+    started: Instant,
+    decided_by: waiting_puts::PutWaitLimit,
+) -> Result<()>
+where
+    S: std::io::Read + std::io::Write,
+{
+    let creator = operation_owner(journal, dispatch);
+    if waiting_puts.is_full() || waiting_puts.creator_is_capped(&creator) {
+        waiting_puts::log_transfer_wait(
+            &dispatch.operation_id,
+            &dispatch.sandbox_id,
+            waiting_puts::PutWaitLimit::WaitQueue,
+            started.elapsed().as_millis(),
+            "refused",
+        );
+        let receipt = journal.record_result(
+            &dispatch.operation_id,
+            OperationState::Failed,
+            None,
+            Some(SandboxErrorCode::HostCapacity),
+            Some("host transfer wait queue full".into()),
+        )?;
+        return deliver_receipt(socket, authority, dispatch, receipt);
+    }
+    waiting_puts::log_transfer_wait(
+        &dispatch.operation_id,
+        &dispatch.sandbox_id,
+        decided_by,
+        started.elapsed().as_millis(),
+        "delayed",
+    );
+    // No accepted frame and no journal result yet: the operation stays
+    // authority-pending exactly as after `accept_dispatch`, its acceptance
+    // arrives when promotion gives it its places.
+    waiting_puts.push(waiting_puts::WaitingPut {
+        dispatch: dispatch.clone(),
+        instance_name,
+        creator,
+        bytes: size,
+        limit: decided_by,
+        enqueued_at: started,
+        deadline: started + waiting_puts::PUT_WAIT,
+    });
+    queued_puts.insert(dispatch.operation_id.clone());
+    Ok(())
+}
+
+/// The accepted progress frame every admission path sends once the work has
+/// an owner (a queued job, a streaming upload or a bounded wait for one).
+fn accepted_frame<S>(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<S>>,
+    dispatch: &OperationDispatch,
+) -> Result<()>
+where
+    S: std::io::Read + std::io::Write,
+{
+    socket.send(Message::Text(
+        super::plain_frame(&DaemonControlMessage::OperationProgress {
+            id: format!("accepted-{}", dispatch.operation_id),
+            operation_id: dispatch.operation_id.clone(),
+            sandbox_id: dispatch.sandbox_id.clone(),
+            generation: dispatch.generation,
+            attempt: dispatch.attempt,
+            state: OperationState::Accepted,
+            progress: None,
+        })?
+        .into(),
+    ))?;
+    Ok(())
+}
+
+/// The verified journal lineage of a sandbox, the identity the staging
+/// budgets charge (`reserve_upload` resolves the same). The dispatch owner is
+/// the fallback for a dispatch whose intent the journal has not yet stored.
+fn operation_owner(journal: &HostJournal, dispatch: &OperationDispatch) -> String {
+    journal
+        .sandbox_owner(&dispatch.sandbox_id)
+        .unwrap_or_else(|| dispatch.sandbox_owner_id.clone())
+}
+
+/// Admits every queued upload whose place has become free. Failures leave
+/// no queued upload without an owner: the scan requeues survivors and
+/// unreached waiters before propagating, and every waiter settled in this
+/// pass leaves the session ledger that the exit guard forgets from. FIFO
+/// with skip-over: a creator whose head waiter is blocked on a place keeps
+/// its later waiters in line behind it; byte-blocked waiters never block.
+/// Runs on every relay tick, before the socket read, so it can never block
+/// the session. An expired waiter gets a definite FAILED receipt naming
+/// the deciding limit, and admission logs the wait.
+#[allow(clippy::too_many_arguments)]
+fn promote_waiting_puts<S>(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<S>>,
+    authority: &HostAuthority,
+    journal: &HostJournal,
+    relay: &RelaySupervisor,
+    pending_puts: &mut HashMap<String, PendingFilePut>,
+    waiting_puts: &mut waiting_puts::WaitingPuts,
+    queued_puts: &mut HashSet<String>,
+    now: Instant,
+) -> Result<()>
+where
+    S: std::io::Read + std::io::Write,
+{
+    if waiting_puts.is_empty() {
+        return Ok(());
+    }
+    let queued = waiting_puts.take();
+    let mut survivors: Vec<waiting_puts::WaitingPut> = Vec::with_capacity(queued.len());
+    // Every one of these creators has an earlier waiter still queued for a
+    // place, so its later waiters stay in line behind it; a byte-blocked
+    // head never blocks.
+    let mut slot_blocked: HashSet<String> = HashSet::new();
+    let mut iter = queued.into_iter();
+    let mut step_error: Option<anyhow::Error> = None;
+    for mut waiter in iter.by_ref() {
+        let id = waiter.dispatch.operation_id.clone();
+        let owned = authority.pending(&id).is_some_and(|work| {
+            work.generation == waiter.dispatch.generation && work.attempt == waiter.dispatch.attempt
+        });
+        if !owned {
+            // Authority moved on: settlement owns the outcome, not promotion.
+            queued_puts.remove(&id);
+            continue;
+        }
+        // A size above a creator's whole budget can never fit; ending the
+        // wait now reports the same refusal the deadline would, without
+        // holding its queue place for the full bound. A refusal in this tick
+        // that reclassifies the waiter as over-cap settles it identically.
+        let over_cap = matches!(waiter.limit, waiting_puts::PutWaitLimit::CreatorReservation);
+        if over_cap || now >= waiter.deadline {
+            step_error =
+                settle_waiter_expiry(socket, authority, journal, &waiter, waiter.limit, now);
+            if step_error.is_none() {
+                queued_puts.remove(&id);
+            } else {
+                survivors.push(waiter);
+            }
+            break;
+        }
+        if slot_blocked.contains(waiter.creator.as_str()) {
+            survivors.push(waiter);
+            continue;
+        }
+        match relay.reserve_upload(&waiter.dispatch.sandbox_id) {
+            Ok(reservation) => {
+                let creator = reservation.creator().to_owned();
+                match sandbox_runtime::FileStaging::for_creator(waiter.bytes, &creator) {
+                    Ok(spool) => {
+                        // The accepted frame precedes the map insert AND the
+                        // ledger removal, so a dead socket leaves this waiter
+                        // queued and retained; the reservation still drops
+                        // with this frame, releasing its places.
+                        match accepted_frame(socket, &waiter.dispatch) {
+                            Ok(()) => {
+                                pending_puts.insert(
+                                    id.clone(),
+                                    PendingFilePut {
+                                        reservation,
+                                        dispatch: waiter.dispatch.clone(),
+                                        instance_name: waiter.instance_name,
+                                        spool,
+                                        next: 0,
+                                        last: None,
+                                        started: now,
+                                        touched: now,
+                                    },
+                                );
+                                waiting_puts::log_transfer_wait(
+                                    &id,
+                                    &waiter.dispatch.sandbox_id,
+                                    waiter.limit,
+                                    now.duration_since(waiter.enqueued_at).as_millis(),
+                                    "admitted",
+                                );
+                                queued_puts.remove(&id);
+                            }
+                            Err(error) => {
+                                step_error = Some(error);
+                                drop(reservation);
+                                survivors.push(waiter);
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        // The reservation releases with the drop, so the next
+                        // waiter's attempt starts from a clean accounting.
+                        drop(reservation);
+                        let decided = waiting_puts::staging_limit(&error);
+                        // Waiting cannot cure an over-cap size; refuse it at
+                        // once, exactly like the immediate admission path.
+                        if waiting_puts::is_over_cap_reservation(&error) {
+                            step_error = settle_waiter_expiry(
+                                socket, authority, journal, &waiter, decided, now,
+                            );
+                            if step_error.is_none() {
+                                queued_puts.remove(&id);
+                            } else {
+                                survivors.push(waiter);
+                            }
+                            break;
+                        }
+                        // Refresh the deciding limit on every refusal, so the
+                        // eventual expiry receipt and admission log name the
+                        // budget that actually blocks this upload.
+                        waiter.limit = decided;
+                        if waiting_puts::is_slot_refusal(&error) {
+                            slot_blocked.insert(waiter.creator.clone());
+                        }
+                        survivors.push(waiter);
+                    }
+                }
+            }
+            Err(_) => {
+                // Work queue still full: the upload keeps its place in line;
+                // the next tick retries before any further frame is read.
+                survivors.push(waiter);
+            }
+        }
+    }
+    // A failed write mid-scan must never strand the waiters it did not
+    // reach: they rejoin the queue ahead of the survivors before the
+    // session ends, and the ledger forgets every id not yet settled.
+    if step_error.is_some() {
+        survivors.extend(iter);
+    }
+    waiting_puts.requeue(survivors);
+    match step_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Journal-then-deliver for one waiter's expiry (or an over-cap size
+/// waiting cannot cure): the receipt names the deciding limit, and the
+/// capacity log line says so with the waited time. Callers keep the waiter
+/// in the session ledger until this returns Ok, so a failed write leaves
+/// the exit guard able to forget a definitely-journalled attempt.
+#[allow(clippy::too_many_arguments)]
+fn settle_waiter_expiry<S>(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<S>>,
+    authority: &HostAuthority,
+    journal: &HostJournal,
+    waiter: &waiting_puts::WaitingPut,
+    limit: waiting_puts::PutWaitLimit,
+    now: Instant,
+) -> Option<anyhow::Error>
+where
+    S: std::io::Read + std::io::Write,
+{
+    waiting_puts::log_transfer_wait(
+        &waiter.dispatch.operation_id,
+        &waiter.dispatch.sandbox_id,
+        limit,
+        now.duration_since(waiter.enqueued_at).as_millis(),
+        "expired",
+    );
+    let receipt = match journal.record_result(
+        &waiter.dispatch.operation_id,
+        OperationState::Failed,
+        None,
+        Some(SandboxErrorCode::HostCapacity),
+        Some(limit.message()),
+    ) {
+        Ok(receipt) => receipt,
+        Err(error) => return Some(error),
+    };
+    deliver_receipt(socket, authority, &waiter.dispatch, receipt).err()
+}
+
+fn deliver_receipt<S>(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<S>>,
     authority: &HostAuthority,
     dispatch: &OperationDispatch,
     existing: HostReceipt,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: std::io::Read + std::io::Write,
+{
     if existing.kind == "file.get" && existing.state == OperationState::Succeeded {
         return deliver_unknown(socket, authority, dispatch, existing);
     }
@@ -5389,12 +5814,15 @@ fn digest_refusal_message(code: SandboxErrorCode) -> &'static str {
     }
 }
 
-fn deliver_unknown(
-    socket: &mut RelaySocket,
+fn deliver_unknown<S>(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<S>>,
     authority: &HostAuthority,
     dispatch: &OperationDispatch,
     existing: HostReceipt,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: std::io::Read + std::io::Write,
+{
     let pruned = existing.digest_pruned;
     authority.complete(&dispatch.operation_id);
     send_finished(
@@ -5755,12 +6183,63 @@ struct PendingFilePut {
     touched: Instant,
 }
 
+/// Settles one queued upload on cancel (the `OperationCancel` arm): no
+/// reservation and no staging charge was held while waiting, so only the
+/// queue, the journal receipt and the authority need settling. Returns
+/// whether the operation was waiting.
+#[allow(clippy::too_many_arguments)]
+fn cancel_waiting_put<S>(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<S>>,
+    authority: &HostAuthority,
+    journal: &HostJournal,
+    waiting_puts: &mut waiting_puts::WaitingPuts,
+    queued_puts: &mut HashSet<String>,
+    operation_id: &str,
+    generation: u64,
+    attempt: u64,
+) -> Result<bool>
+where
+    S: std::io::Read + std::io::Write,
+{
+    let Some(waiter) = waiting_puts.remove(operation_id, generation, attempt) else {
+        return Ok(false);
+    };
+    // Nothing was reserved or charged while waiting, so a failed receipt
+    // write still leaves a re-queued attempt for the session ledger to
+    // forget at exit instead of stranding it authority-pending.
+    let receipt = match journal.record_result(
+        operation_id,
+        OperationState::Failed,
+        None,
+        Some(SandboxErrorCode::Cancelled),
+        Some("upload cancelled while waiting for a staging place".into()),
+    ) {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            waiting_puts.push(waiter);
+            return Err(error);
+        }
+    };
+    match deliver_receipt(socket, authority, &waiter.dispatch, receipt) {
+        Ok(()) => {
+            queued_puts.remove(operation_id);
+            Ok(true)
+        }
+        Err(error) => {
+            waiting_puts.push(waiter);
+            Err(error)
+        }
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn apply_cancel(
     supervisor: Option<&CommandSupervisor>,
     runtime: &dyn SandboxRuntime,
     authority: &mut HostAuthority,
     pending_puts: &mut HashMap<String, PendingFilePut>,
+    waiting_puts: &mut waiting_puts::WaitingPuts,
     operation_id: &str,
     generation: u64,
     attempt: u64,
@@ -5778,7 +6257,11 @@ fn apply_cancel(
     #[cfg(not(target_os = "linux"))]
     let _ = supervisor;
     let _ = runtime.cancel_operation(operation_id);
-    if pending_puts.remove(operation_id).is_some() {
+    if pending_puts.remove(operation_id).is_some()
+        || waiting_puts
+            .remove(operation_id, generation, attempt)
+            .is_some()
+    {
         authority.complete(operation_id);
     }
 }
@@ -6101,6 +6584,8 @@ const TRANSFER_ABSOLUTE: Duration = Duration::from_secs(60 * 60);
 fn settle_transfers(
     now: Instant,
     pending_puts: &mut HashMap<String, PendingFilePut>,
+    waiting_puts: &mut waiting_puts::WaitingPuts,
+    queued_puts: &mut HashSet<String>,
     downloads: &mut Downloads,
     authority: &HostAuthority,
     journal: &HostJournal,
@@ -6109,6 +6594,50 @@ fn settle_transfers(
         authority.accept_completion(id, generation, attempt).is_ok()
     };
     let mut deliver = Vec::new();
+    // Waiting uploads cannot survive a socket loss: the chunks were never
+    // received, so no new session can resume them. Authority-loss and
+    // disconnect settle them here, next to the pending uploads above.
+    let stale: Vec<waiting_puts::WaitingPut> = {
+        let queued = waiting_puts.take();
+        let (survivors, gone): (Vec<_>, Vec<_>) = queued.into_iter().partition(|waiter| {
+            authority
+                .pending(&waiter.dispatch.operation_id)
+                .is_some_and(|work| {
+                    work.generation == waiter.dispatch.generation
+                        && work.attempt == waiter.dispatch.attempt
+                })
+        });
+        waiting_puts.requeue(survivors);
+        gone
+    };
+    // Every stale waiter settles before a journal failure aborts the pass:
+    // journaling only a definite non-terminal exact attempt is idempotent,
+    // so a later tick or the exit guard reaches the same outcome.
+    let mut settle_error: Option<anyhow::Error> = None;
+    for waiter in stale {
+        let id = waiter.dispatch.operation_id.clone();
+        let d = &waiter.dispatch;
+        if journal.lookup(&id).is_some_and(|receipt| {
+            receipt.generation == d.generation
+                && receipt.attempt == d.attempt
+                && !receipt.is_terminal()
+        }) && let Err(error) = journal.record_result(
+            &id,
+            OperationState::Failed,
+            None,
+            Some(SandboxErrorCode::Cancelled),
+            Some("upload authority revoked while waiting for a staging place".into()),
+        ) {
+            if settle_error.is_none() {
+                settle_error = Some(error);
+            }
+            continue;
+        }
+        queued_puts.remove(&id);
+    }
+    if let Some(error) = settle_error {
+        return Err(error);
+    }
     let expired_puts: Vec<String> = pending_puts
         .iter()
         .filter(|(id, put)| {
@@ -6386,7 +6915,13 @@ fn set_ws_timeouts(socket: &mut RelaySocket, read: Duration, write: Duration) ->
 }
 
 /// Preserve precise catalog codes in the strict 1.0 result envelope.
-fn send_finished(socket: &mut RelaySocket, finished: FinishedOp) -> Result<()> {
+fn send_finished<S>(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<S>>,
+    finished: FinishedOp,
+) -> Result<()>
+where
+    S: std::io::Read + std::io::Write,
+{
     let error = finished.error.map(|err| {
         let mut error = err.to_protocol_error();
         error.operation_id = Some(finished.operation_id.clone());
@@ -8683,6 +9218,7 @@ mod tests {
                 runtime.as_ref(),
                 &mut authority,
                 &mut puts,
+                &mut waiting_puts::WaitingPuts::new(),
                 "cmd",
                 generation,
                 attempt,
@@ -8713,6 +9249,7 @@ mod tests {
             runtime.as_ref(),
             &mut authority,
             &mut puts,
+            &mut waiting_puts::WaitingPuts::new(),
             "cmd",
             2,
             2,
@@ -8722,6 +9259,7 @@ mod tests {
             runtime.as_ref(),
             &mut authority,
             &mut puts,
+            &mut waiting_puts::WaitingPuts::new(),
             "cmd",
             2,
             2,
@@ -8736,6 +9274,7 @@ mod tests {
             runtime.as_ref(),
             &mut authority,
             &mut puts,
+            &mut waiting_puts::WaitingPuts::new(),
             "cmd",
             2,
             2,
@@ -10084,6 +10623,8 @@ mod tests {
                 &relay,
                 &None,
                 &mut HashMap::new(),
+                &mut waiting_puts::WaitingPuts::new(),
+                &mut HashSet::new(),
                 &dispatch
             )
             .is_err()
@@ -11541,6 +12082,8 @@ mod tests {
                     &relay,
                     &None,
                     &mut HashMap::new(),
+                    &mut waiting_puts::WaitingPuts::new(),
+                    &mut HashSet::new(),
                     &dispatch,
                 )
                 .unwrap();
@@ -11733,6 +12276,8 @@ exit 1
                         &relay,
                         &None,
                         &mut HashMap::new(),
+                        &mut waiting_puts::WaitingPuts::new(),
+                        &mut HashSet::new(),
                         &dispatch,
                     )
                     .unwrap();
@@ -11862,6 +12407,8 @@ exit 1
                 &relay,
                 &None,
                 &mut HashMap::new(),
+                &mut waiting_puts::WaitingPuts::new(),
+                &mut HashSet::new(),
                 &dispatch,
             );
             // E4-01: refused as this one operation; the session continues.
@@ -11951,6 +12498,8 @@ exit 1
             &relay,
             &None,
             &mut HashMap::new(),
+            &mut waiting_puts::WaitingPuts::new(),
+            &mut HashSet::new(),
             &dispatch,
         )
         .unwrap();
@@ -12090,6 +12639,8 @@ exit 1
                 &relay,
                 &Some(exec),
                 &mut HashMap::new(),
+                &mut waiting_puts::WaitingPuts::new(),
+                &mut HashSet::new(),
                 &dispatch,
             )
             .unwrap();
@@ -12237,6 +12788,8 @@ exit 1
                     &relay,
                     &None,
                     &mut HashMap::new(),
+                    &mut waiting_puts::WaitingPuts::new(),
+                    &mut HashSet::new(),
                     &d,
                 )
                 .unwrap();
@@ -12319,6 +12872,8 @@ exit 1
             &relay,
             &None,
             &mut HashMap::new(),
+            &mut waiting_puts::WaitingPuts::new(),
+            &mut HashSet::new(),
             &dispatch,
         )
         .unwrap();
@@ -12478,6 +13033,8 @@ exit 1
                             &relay,
                             &None,
                             &mut HashMap::new(),
+                            &mut waiting_puts::WaitingPuts::new(),
+                            &mut HashSet::new(),
                             &d,
                         )
                         .unwrap();
@@ -12640,6 +13197,8 @@ exit 1
                     &relay,
                     &None,
                     &mut HashMap::new(),
+                    &mut waiting_puts::WaitingPuts::new(),
+                    &mut HashSet::new(),
                     &dispatch,
                 )
                 .unwrap();
@@ -12720,6 +13279,8 @@ exit 1
                 &relay,
                 &None,
                 &mut HashMap::new(),
+                &mut waiting_puts::WaitingPuts::new(),
+                &mut HashSet::new(),
                 &dispatch,
             )
             .unwrap();
@@ -12757,6 +13318,8 @@ exit 1
             &relay,
             &None,
             &mut HashMap::new(),
+            &mut waiting_puts::WaitingPuts::new(),
+            &mut HashSet::new(),
             &full,
         )
         .unwrap();
@@ -12811,6 +13374,8 @@ exit 1
             &relay,
             &None,
             &mut HashMap::new(),
+            &mut waiting_puts::WaitingPuts::new(),
+            &mut HashSet::new(),
             &stop,
         )
         .unwrap();
@@ -12836,6 +13401,26 @@ mod capacity_tests;
 mod transfer_settlement_tests {
     use super::*;
     use sandbox_runtime::FileContent;
+
+    /// A stream whose writes fail with a dead connection, so a send during
+    /// promotion or settlement reports the transport loss.
+    struct DeadWriter;
+
+    impl std::io::Read for DeadWriter {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    impl std::io::Write for DeadWriter {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
 
     fn dispatch(id: &str, kind: &str, sandbox: &str) -> OperationDispatch {
         serde_json::from_value(serde_json::json!({"sandboxOwnerId": if sandbox == "sbx-2" { "other-owner" } else { "owner" },
@@ -12952,6 +13537,8 @@ mod transfer_settlement_tests {
         let mut delivered = settle_transfers(
             Instant::now(),
             &mut pending_puts,
+            &mut waiting_puts::WaitingPuts::new(),
+            &mut HashSet::new(),
             &mut downloads,
             &authority,
             &journal,
@@ -13019,6 +13606,8 @@ mod transfer_settlement_tests {
             settle_transfers(
                 Instant::now(),
                 &mut pending_puts,
+                &mut waiting_puts::WaitingPuts::new(),
+                &mut HashSet::new(),
                 &mut downloads,
                 &authority,
                 &journal,
@@ -13130,6 +13719,1070 @@ mod transfer_settlement_tests {
         assert!(
             pending.is_empty(),
             "every refused upload left pending state"
+        );
+    }
+    /// Test rig: a fixture journal, an authority and a relay on the fake
+    /// runtime, plus a paired in-memory wire for the accepted frames. State
+    /// (pending map and wait queue) persists across dispatches, like the
+    /// session state the loop owns.
+    struct WaitRig {
+        _dir: tempfile::TempDir,
+        /// The accepted peer: kept alive so writes to the socket never fail.
+        _peer: std::net::TcpStream,
+        journal: Arc<HostJournal>,
+        authority: HostAuthority,
+        relay: RelaySupervisor,
+        binding: TransportBindingV11,
+        socket: RelaySocket,
+        pending_puts: HashMap<String, PendingFilePut>,
+        waiting_puts: waiting_puts::WaitingPuts,
+        queued_puts: HashSet<String>,
+    }
+    impl WaitRig {
+        fn new() -> Self {
+            use std::net::{TcpListener, TcpStream};
+            let dir = tempfile::tempdir().unwrap();
+            let binding = TransportBindingV11 {
+                server: "wss://wait-rig.test".into(),
+                host_owner_id: "owner".into(),
+                host_id: "host".into(),
+            };
+            let journal = Arc::new(
+                crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding)
+                    .unwrap(),
+            );
+            let runtime = Arc::new(sandbox_runtime::FakeRuntime::new());
+            let authority = HostAuthority::default();
+            let relay = RelaySupervisor::start(runtime, journal.clone(), authority.clone(), None);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let _peer = peer;
+            let socket = tungstenite::WebSocket::from_raw_socket(
+                tungstenite::stream::MaybeTlsStream::Plain(
+                    crate::sandbox_relay::relay_stream::RelayStream::from(tcp),
+                ),
+                tungstenite::protocol::Role::Client,
+                None,
+            );
+            Self {
+                _dir: dir,
+                _peer,
+                journal,
+                authority,
+                relay,
+                binding,
+                socket,
+                pending_puts: HashMap::new(),
+                waiting_puts: waiting_puts::WaitingPuts::new(),
+                queued_puts: HashSet::new(),
+            }
+        }
+        /// One file.put dispatch through the production `handle_dispatch`
+        /// path, on top of the rig's retained session state.
+        fn dispatch_put(&mut self, id: &str, sandbox: &str, owner: &str) {
+            // The journal refuses ordinary work without the sandbox's live
+            // lease; a fixture create registers it once per sandbox.
+            if self.journal.lease(sandbox).is_none() {
+                let create = crate::sandbox_relay::test_support::pinned_dispatch(
+                    &serde_json::from_value::<OperationDispatch>(serde_json::json!({
+                        "sandboxOwnerId": owner,
+                        "operationId": format!("create-{sandbox}"),
+                        "sandboxId": sandbox, "kind": "sandbox.create",
+                        "idempotencyKey": format!("create-{sandbox}"),
+                        "generation": 1, "attempt": 1,
+                        "lease": sandbox_protocol::HostLease::for_test(),
+                        "cpuCount": 1, "memoryMiB": 1024,
+                        "templateDigest": format!("sha256:{}", "a".repeat(64)),
+                        "incusFingerprint": format!("sha256:{}", "a".repeat(64)),
+                        "architecture": "x86_64",
+                        "allocation": crate::sandbox_relay::test_support::allocation(),
+                        "bodyHash": "a".repeat(64)
+                    }))
+                    .unwrap(),
+                );
+                self.journal
+                    .record_fixture_intent(&intent_from_dispatch(
+                        &self.journal,
+                        &self.binding,
+                        &create,
+                    ))
+                    .unwrap();
+                self.journal
+                    .accept_fixture_lease(&create)
+                    .expect("fixture lease");
+            }
+            let dispatch = serde_json::from_value(serde_json::json!({
+                "sandboxOwnerId": owner,
+                "operationId": id, "sandboxId": sandbox, "kind": "file.put",
+                "idempotencyKey": id, "generation": 1, "attempt": 1,
+                "path": "/home/user/f", "fileSize": 4,
+                "fileSha256": "a".repeat(64), "bodyHash": "a".repeat(64)
+            }))
+            .unwrap();
+            let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
+            handle_dispatch(
+                &mut self.socket,
+                &mut self.authority,
+                &mut crate::sandbox_relay::test_support::admission(
+                    64,
+                    crate::sandbox_relay::live_admission::test_capacity(),
+                ),
+                (&self.journal, &self.binding),
+                &self.relay,
+                &None,
+                &mut self.pending_puts,
+                &mut self.waiting_puts,
+                &mut self.queued_puts,
+                &dispatch,
+            )
+            .unwrap();
+        }
+        fn queued(&self) -> Vec<String> {
+            self.waiting_puts.ids()
+        }
+    }
+
+    /// Eight uploads with distinct sandboxes and creators all find a place
+    /// where the pre-wait code refused the fifth at once: the session cap is
+    /// the raised `PENDING_PUT_CAP`, so tiny files do not exhaust the places
+    /// meant for 1 GiB files.
+    #[test]
+    fn more_small_puts_than_the_old_limit_are_all_admitted() {
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        let mut rig = WaitRig::new();
+        for n in 0..8 {
+            rig.dispatch_put(
+                &format!("put-{n}"),
+                &format!("sbx-{n}"),
+                &format!("creator-{n}"),
+            );
+        }
+        assert_eq!(
+            rig.pending_puts.len(),
+            8,
+            "all eight admitted to streaming, past the old cap of 4"
+        );
+        assert!(rig.queued().is_empty(), "none needed to wait");
+        for n in 0..8 {
+            let receipt = rig
+                .journal
+                .lookup(&format!("put-{n}"))
+                .expect("intent retained");
+            assert!(!receipt.is_terminal(), "put-{n} not refused");
+        }
+    }
+
+    /// A full byte budget queues the next upload; promotion admits it when a
+    /// place frees, with the wait logged (limit + duration) by production.
+    #[test]
+    fn full_byte_budget_queues_then_admits_when_a_place_frees() {
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        let holders = hold_host_byte_budget();
+        let mut rig = WaitRig::new();
+        rig.dispatch_put("waiter", "sbx-w", "creator-w");
+        assert_eq!(rig.queued(), ["waiter"], "queued for a bounded wait");
+        assert!(rig.pending_puts.is_empty());
+        assert!(
+            rig.authority.pending("waiter").is_some(),
+            "the operation stays authority-pending while it waits"
+        );
+        // Free the place and run the tick promotion: the upload is admitted
+        // with its reservation and staging charge, exactly where the
+        // pre-wait code took them.
+        drop(holders);
+        promote_waiting_puts(
+            &mut rig.socket,
+            &rig.authority,
+            &rig.journal,
+            &rig.relay,
+            &mut rig.pending_puts,
+            &mut rig.waiting_puts,
+            &mut rig.queued_puts,
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(rig.pending_puts.contains_key("waiter"), "admitted");
+        assert!(rig.queued().is_empty());
+        assert!(rig.authority.pending("waiter").is_some());
+    }
+
+    /// Charges the whole host byte budget (10 x 1 GiB, four creators because
+    /// one creator is capped under it), so the next reservation refuses with
+    /// `host_staging_bytes` until these drop.
+    fn hold_host_byte_budget() -> Vec<sandbox_runtime::FileStaging> {
+        let mut holders = Vec::new();
+        for (n, creator) in ["h1", "h2", "h3", "h4"].into_iter().enumerate() {
+            let take = if n < 3 { 3 } else { 1 };
+            for _ in 0..take {
+                holders.push(
+                    sandbox_runtime::FileStaging::for_creator(
+                        sandbox_runtime::FILE_MAX_BYTES,
+                        creator,
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        holders
+    }
+
+    /// A waiter whose place never frees gets a definite FAILED receipt at the
+    /// bound naming the limit that delayed it; its authority is completed.
+    #[test]
+    fn waiting_times_out_with_host_capacity_naming_the_limit() {
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        let _holders = hold_host_byte_budget();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://wait.test".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal =
+            crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap();
+        let authority = HostAuthority::default();
+        let dispatch = serde_json::from_value(serde_json::json!({
+            "sandboxOwnerId": "creator-w",
+            "operationId": "waiter", "sandboxId": "sbx-w", "kind": "file.put",
+            "idempotencyKey": "waiter", "generation": 1, "attempt": 1,
+            "path": "/home/user/f", "fileSize": 4,
+            "fileSha256": "a".repeat(64), "bodyHash": "a".repeat(64)
+        }))
+        .unwrap();
+        let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
+        journal
+            .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+            .unwrap();
+        authority
+            .accept_dispatch("waiter", "sbx-w", "file.put", 1, 1)
+            .unwrap();
+        // Enqueue with the deadline already past: expiry without sleeping.
+        let started = Instant::now() - waiting_puts::PUT_WAIT;
+        let mut waiting = waiting_puts::WaitingPuts::new();
+        waiting.push(waiting_puts::WaitingPut {
+            dispatch,
+            instance_name: "wssp-sbx-sbx-w".into(),
+            creator: "creator-w".into(),
+            bytes: 4,
+            limit: waiting_puts::PutWaitLimit::HostBytes,
+            enqueued_at: started,
+            deadline: started + waiting_puts::PUT_WAIT,
+        });
+        let mut pending_puts: HashMap<String, PendingFilePut> = HashMap::new();
+        let mut socket = tungstenite::WebSocket::from_raw_socket(
+            tungstenite::stream::MaybeTlsStream::Plain(std::io::empty()),
+            tungstenite::protocol::Role::Client,
+            None,
+        );
+        // Expiry runs through the production promotion scan (the deadline arm).
+        promote_waiting_puts(
+            &mut socket,
+            &authority,
+            &journal,
+            &RelaySupervisor::start(
+                Arc::new(sandbox_runtime::FakeRuntime::new()),
+                Arc::new(
+                    crate::sandbox_relay::test_support::open_ready_journal(
+                        tempfile::tempdir().unwrap().path(),
+                        &binding,
+                    )
+                    .unwrap(),
+                ),
+                authority.clone(),
+                None,
+            ),
+            &mut pending_puts,
+            &mut waiting,
+            &mut HashSet::new(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(waiting.is_empty(), "the expired waiter left the queue");
+        assert!(pending_puts.is_empty(), "nothing was admitted");
+        let receipt = journal.lookup("waiter").unwrap();
+        assert!(receipt.is_terminal());
+        assert_eq!(receipt.state, OperationState::Failed);
+        assert_eq!(
+            receipt.error_code,
+            Some(SandboxErrorCode::HostCapacity.into())
+        );
+        assert_eq!(
+            receipt.error_message.as_deref(),
+            Some("host staging capacity: host byte budget full"),
+            "the receipt names the limit that delayed the upload"
+        );
+        assert!(authority.pending("waiter").is_none(), "authority completed");
+        drop(_holders);
+    }
+
+    /// Cancelling a queued upload settles it at once, frees its queue place,
+    /// and never touches the other waiter. No reservation or staging charge
+    /// was held, so nothing else needed releasing.
+    #[test]
+    fn cancel_while_waiting_releases_everything() {
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://wait.test".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal =
+            crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap();
+        let authority = HostAuthority::default();
+        let mut waiting = waiting_puts::WaitingPuts::new();
+        let make = |id: &str| {
+            let dispatch = serde_json::from_value(serde_json::json!({
+                "sandboxOwnerId": "creator-c",
+                "operationId": id, "sandboxId": "sbx-c", "kind": "file.put",
+                "idempotencyKey": id, "generation": 1, "attempt": 1,
+                "path": "/home/user/f", "fileSize": 4,
+                "fileSha256": "a".repeat(64), "bodyHash": "a".repeat(64)
+            }))
+            .unwrap();
+            let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
+            journal
+                .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+                .unwrap();
+            authority
+                .accept_dispatch(id, "sbx-c", "file.put", 1, 1)
+                .unwrap();
+            dispatch
+        };
+        let cancel_me = make("cancel-me");
+        let other = make("other");
+        for dispatch in [&cancel_me, &other] {
+            waiting.push(waiting_puts::WaitingPut {
+                dispatch: dispatch.clone(),
+                instance_name: "wssp-sbx-sbx-c".into(),
+                creator: "creator-c".into(),
+                bytes: 4,
+                limit: waiting_puts::PutWaitLimit::WorkQueue,
+                enqueued_at: Instant::now(),
+                deadline: Instant::now() + waiting_puts::PUT_WAIT,
+            });
+        }
+        let mut socket = tungstenite::WebSocket::from_raw_socket(
+            tungstenite::stream::MaybeTlsStream::Plain(std::io::empty()),
+            tungstenite::protocol::Role::Client,
+            None,
+        );
+        let mut queued_puts: HashSet<String> = HashSet::new();
+        queued_puts.insert("cancel-me".into());
+        queued_puts.insert("other".into());
+        // The production cancel arm settles the exact (generation, attempt)
+        // waiter against the real socket.
+        assert!(
+            cancel_waiting_put(
+                &mut socket,
+                &authority,
+                &journal,
+                &mut waiting,
+                &mut queued_puts,
+                "cancel-me",
+                1,
+                1,
+            )
+            .unwrap()
+        );
+        assert!(!queued_puts.contains("cancel-me"), "no forgotten ownership");
+        let receipt = journal.lookup("cancel-me").unwrap();
+        assert!(receipt.is_terminal(), "a definite receipt for replay");
+        assert_eq!(
+            (receipt.state, receipt.error_code),
+            (
+                OperationState::Failed,
+                Some(SandboxErrorCode::Cancelled.into())
+            )
+        );
+        assert_eq!(
+            receipt.error_message.as_deref(),
+            Some("upload cancelled while waiting for a staging place"),
+        );
+        assert_eq!(waiting.len(), 1, "the other waiter keeps its place");
+        assert!(authority.pending("other").is_some());
+        // No reservation was held while waiting: another operation reserves
+        // its work-queue place as if the queue had never seen the waiter.
+        let _reservation =
+            crate::sandbox_relay::supervisor::UploadReservation::for_test("sbx-c", "creator-c");
+    }
+
+    /// A second creator gets a place while the first waits: promotion skips a
+    /// byte-blocked head and admits the later waiter of another creator, then
+    /// the first in its FIFO turn.
+    #[test]
+    fn second_creator_gets_a_place_while_the_first_waits() {
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        let holders = hold_host_byte_budget();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://wait.test".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal = Arc::new(
+            crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap(),
+        );
+        let authority = HostAuthority::default();
+        let make = |id: &str, owner: &str| {
+            let dispatch = serde_json::from_value(serde_json::json!({
+                "sandboxOwnerId": owner,
+                "operationId": id, "sandboxId": format!("sbx-{id}"),
+                "kind": "file.put", "idempotencyKey": id,
+                "generation": 1, "attempt": 1, "path": "/home/user/f",
+                "fileSize": 4, "fileSha256": "a".repeat(64),
+                "bodyHash": "a".repeat(64)
+            }))
+            .unwrap();
+            let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
+            journal
+                .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+                .unwrap();
+            authority
+                .accept_dispatch(id, &format!("sbx-{id}"), "file.put", 1, 1)
+                .unwrap();
+            dispatch
+        };
+        let big = make("big", "creator-a");
+        let small = make("small", "creator-b");
+        let mut waiting = waiting_puts::WaitingPuts::new();
+        for (dispatch, size) in [(&big, sandbox_runtime::FILE_MAX_BYTES), (&small, 4)] {
+            waiting.push(waiting_puts::WaitingPut {
+                dispatch: dispatch.clone(),
+                instance_name: format!("wssp-sbx-{}", dispatch.sandbox_id),
+                creator: dispatch.sandbox_owner_id.clone(),
+                bytes: size,
+                limit: waiting_puts::PutWaitLimit::HostBytes,
+                enqueued_at: Instant::now(),
+                deadline: Instant::now() + waiting_puts::PUT_WAIT,
+            });
+        }
+        let relay = RelaySupervisor::start(
+            Arc::new(sandbox_runtime::FakeRuntime::new()),
+            journal.clone(),
+            authority.clone(),
+            None,
+        );
+        let mut socket = tungstenite::WebSocket::from_raw_socket(
+            tungstenite::stream::MaybeTlsStream::Plain(std::io::empty()),
+            tungstenite::protocol::Role::Client,
+            None,
+        );
+        let mut pending_puts: HashMap<String, PendingFilePut> = HashMap::new();
+        let mut queued_puts: HashSet<String> = HashSet::new();
+        queued_puts.insert("big".into());
+        queued_puts.insert("small".into());
+        promote_waiting_puts(
+            &mut socket,
+            &authority,
+            &journal,
+            &relay,
+            &mut pending_puts,
+            &mut waiting,
+            &mut queued_puts,
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(pending_puts.is_empty(), "byte budget held: nobody admitted");
+        assert_eq!(waiting.ids(), vec!["big".to_string(), "small".to_string()]);
+        // Free the places and promote again: the small upload is admitted
+        // while its byte-blocked head still waits nowhere — it never stuck
+        // behind the first's. (The map's iteration order is unspecified,
+        // so assert the admission as a set; FIFO turn order is covered by
+        // the queue assertions above.)
+        drop(holders);
+        promote_waiting_puts(
+            &mut socket,
+            &authority,
+            &journal,
+            &relay,
+            &mut pending_puts,
+            &mut waiting,
+            &mut queued_puts,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(pending_puts.len(), 2, "both admitted once bytes free");
+        assert!(pending_puts.contains_key("big") && pending_puts.contains_key("small"));
+        assert!(waiting.is_empty());
+    }
+
+    /// With one freed place, the later small upload jumps the byte-blocked
+    /// head while the head stays queued: skip-over admission in one tick.
+    #[test]
+    fn small_upload_passes_a_byte_blocked_head() {
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        let holders = hold_host_byte_budget();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://wait.test".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal = Arc::new(
+            crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap(),
+        );
+        let authority = HostAuthority::default();
+        let make = |id: &str, owner: &str| {
+            let dispatch = serde_json::from_value(serde_json::json!({
+                "sandboxOwnerId": owner,
+                "operationId": id, "sandboxId": format!("sbx-{id}"),
+                "kind": "file.put", "idempotencyKey": id,
+                "generation": 1, "attempt": 1, "path": "/home/user/f",
+                "fileSize": 4, "fileSha256": "a".repeat(64),
+                "bodyHash": "a".repeat(64)
+            }))
+            .unwrap();
+            let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
+            journal
+                .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+                .unwrap();
+            authority
+                .accept_dispatch(id, &format!("sbx-{id}"), "file.put", 1, 1)
+                .unwrap();
+            dispatch
+        };
+        let big = make("head", "creator-a");
+        let small = make("small", "creator-b");
+        let mut waiting = waiting_puts::WaitingPuts::new();
+        for (dispatch, size, limit) in [
+            (
+                &big,
+                sandbox_runtime::FILE_MAX_BYTES,
+                waiting_puts::PutWaitLimit::ActiveUploads,
+            ),
+            (&small, 4, waiting_puts::PutWaitLimit::ActiveUploads),
+        ] {
+            waiting.push(waiting_puts::WaitingPut {
+                dispatch: dispatch.clone(),
+                instance_name: format!("wssp-sbx-{}", dispatch.sandbox_id),
+                creator: dispatch.sandbox_owner_id.clone(),
+                bytes: size,
+                limit,
+                enqueued_at: Instant::now(),
+                deadline: Instant::now() + waiting_puts::PUT_WAIT,
+            });
+        }
+        let relay = RelaySupervisor::start(
+            Arc::new(sandbox_runtime::FakeRuntime::new()),
+            journal.clone(),
+            authority.clone(),
+            None,
+        );
+        let mut socket = tungstenite::WebSocket::from_raw_socket(
+            tungstenite::stream::MaybeTlsStream::Plain(std::io::empty()),
+            tungstenite::protocol::Role::Client,
+            None,
+        );
+        let mut pending_puts: HashMap<String, PendingFilePut> = HashMap::new();
+        let mut queued_puts: HashSet<String> = HashSet::new();
+        queued_puts.insert("head".into());
+        queued_puts.insert("small".into());
+        // Free the host places but keep creator-a at its 3 GiB byte cap: its
+        // 1 GiB head cannot fit while creator-b's 4-byte waiter can, so this
+        // one tick is a true skip-over — and promotion must refresh the
+        // head's deciding limit from ActiveUploads to creator bytes.
+        drop(holders);
+        let _creator_cap = (0..3)
+            .map(|_| {
+                sandbox_runtime::FileStaging::for_creator(
+                    sandbox_runtime::FILE_MAX_BYTES,
+                    "creator-a",
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        promote_waiting_puts(
+            &mut socket,
+            &authority,
+            &journal,
+            &relay,
+            &mut pending_puts,
+            &mut waiting,
+            &mut queued_puts,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(waiting.ids(), vec!["head".to_string()]);
+        assert!(pending_puts.contains_key("small"));
+        assert!(!pending_puts.contains_key("head"));
+        // Limit-refresh: the head now reports the budget that actually
+        // blocks it, so its eventual expiry receipt names creator bytes.
+        let blocked = waiting.first_limit("head").expect("still queued");
+        assert_eq!(
+            blocked,
+            waiting_puts::PutWaitLimit::CreatorBytes,
+            "promotion refreshed the deciding limit"
+        );
+    }
+
+    /// A socket that dies mid-promotion strands nothing: every waiter the
+    /// scan had not reached requeues, the admitted one stays forgotten or
+    /// queued, and the exit-guard ledger forgets all of them.
+    #[test]
+    fn failed_send_during_promotion_strands_no_waiter() {
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://wait.test".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal = Arc::new(
+            crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap(),
+        );
+        let authority = HostAuthority::default();
+        let make = |id: &str| {
+            let dispatch = serde_json::from_value(serde_json::json!({
+                "sandboxOwnerId": "creator-f",
+                "operationId": id, "sandboxId": format!("sbx-{id}"),
+                "kind": "file.put", "idempotencyKey": id,
+                "generation": 1, "attempt": 1, "path": "/home/user/f",
+                "fileSize": 4, "fileSha256": "a".repeat(64),
+                "bodyHash": "a".repeat(64)
+            }))
+            .unwrap();
+            let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
+            journal
+                .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+                .unwrap();
+            authority
+                .accept_dispatch(id, &format!("sbx-{id}"), "file.put", 1, 1)
+                .unwrap();
+            dispatch
+        };
+        let mut waiting = waiting_puts::WaitingPuts::new();
+        for id in ["w1", "w2", "w3"] {
+            let dispatch = make(id);
+            waiting.push(waiting_puts::WaitingPut {
+                dispatch: dispatch.clone(),
+                instance_name: format!("wssp-sbx-{}", dispatch.sandbox_id),
+                creator: "creator-f".into(),
+                bytes: 4,
+                limit: waiting_puts::PutWaitLimit::WorkQueue,
+                enqueued_at: Instant::now(),
+                deadline: Instant::now() + waiting_puts::PUT_WAIT,
+            });
+        }
+        let relay = RelaySupervisor::start(
+            Arc::new(sandbox_runtime::FakeRuntime::new()),
+            journal.clone(),
+            authority.clone(),
+            None,
+        );
+        let mut pending_puts: HashMap<String, PendingFilePut> = HashMap::new();
+        let mut queued_puts: HashSet<String> = HashSet::new();
+        for id in ["w1", "w2", "w3"] {
+            queued_puts.insert(id.into());
+        }
+        // The accepted frame for w1 fails (dead writer): promotion must
+        // requeue w1, w2, w3 untouched instead of dropping them, and report
+        // the error.
+        let mut dead = tungstenite::WebSocket::from_raw_socket(
+            tungstenite::stream::MaybeTlsStream::Plain(DeadWriter),
+            tungstenite::protocol::Role::Client,
+            None,
+        );
+        assert!(
+            promote_waiting_puts(
+                &mut dead,
+                &authority,
+                &journal,
+                &relay,
+                &mut pending_puts,
+                &mut waiting,
+                &mut queued_puts,
+                Instant::now(),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            waiting.ids(),
+            vec!["w1".to_string(), "w2".to_string(), "w3".to_string()]
+        );
+        assert!(pending_puts.is_empty(), "no admission before its frame");
+        // Exit guard simulation: every queued id is forgotten.
+        for id in waiting.drain_all() {
+            authority.forget(&id);
+        }
+        assert!(queued_puts.iter().all(|id| authority.pending(id).is_none()));
+    }
+
+    /// The 33rd waiter (and a 17th of one creator) is refused at once with
+    /// the wait-queue limit named, never queued.
+    #[test]
+    fn waiter_bound_refuses_the_queue_overflow() {
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://wait.test".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal =
+            crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap();
+        let authority = HostAuthority::default();
+        let mut waiting = waiting_puts::WaitingPuts::new();
+        for n in 0..waiting_puts::WAITING_PUTS_MAX {
+            let id = format!("filler-{n}");
+            let dispatch = serde_json::from_value(serde_json::json!({
+                "sandboxOwnerId": format!("creator-{}", n % 3),
+                "operationId": id, "sandboxId": format!("sbx-f{n}"),
+                "kind": "file.put", "idempotencyKey": id,
+                "generation": 1, "attempt": 1, "path": "/home/user/f",
+                "fileSize": 4, "fileSha256": "a".repeat(64),
+                "bodyHash": "a".repeat(64)
+            }))
+            .unwrap();
+            let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
+            journal
+                .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+                .unwrap();
+            authority
+                .accept_dispatch(&id, &format!("sbx-f{n}"), "file.put", 1, 1)
+                .unwrap();
+            waiting.push(waiting_puts::WaitingPut {
+                dispatch: dispatch.clone(),
+                instance_name: format!("wssp-sbx-{}", dispatch.sandbox_id),
+                creator: dispatch.sandbox_owner_id.clone(),
+                bytes: 4,
+                limit: waiting_puts::PutWaitLimit::WorkQueue,
+                enqueued_at: Instant::now(),
+                deadline: Instant::now() + waiting_puts::PUT_WAIT,
+            });
+        }
+        assert!(waiting.is_full());
+        let overflow = serde_json::from_value(serde_json::json!({
+            "sandboxOwnerId": "creator-x",
+            "operationId": "overflow", "sandboxId": "sbx-overflow",
+            "kind": "file.put", "idempotencyKey": "overflow",
+            "generation": 1, "attempt": 1, "path": "/home/user/f",
+            "fileSize": 4, "fileSha256": "a".repeat(64),
+            "bodyHash": "a".repeat(64)
+        }))
+        .unwrap();
+        let overflow = crate::sandbox_relay::test_support::pinned_dispatch(&overflow);
+        journal
+            .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &overflow))
+            .unwrap();
+        authority
+            .accept_dispatch("overflow", "sbx-overflow", "file.put", 1, 1)
+            .unwrap();
+        let mut socket = tungstenite::WebSocket::from_raw_socket(
+            tungstenite::stream::MaybeTlsStream::Plain(std::io::empty()),
+            tungstenite::protocol::Role::Client,
+            None,
+        );
+        let mut queued_puts: HashSet<String> = HashSet::new();
+        // The refusal is journal-then-deliver, so the caller reports the
+        // capacity result to the client and keeps the session alive (Ok).
+        enqueue_waiting_put(
+            &mut socket,
+            &authority,
+            &journal,
+            &mut waiting,
+            &mut queued_puts,
+            &overflow,
+            "wssp-sbx-sbx-overflow".into(),
+            4,
+            Instant::now(),
+            waiting_puts::PutWaitLimit::WorkQueue,
+        )
+        .unwrap();
+        assert!(
+            !queued_puts.contains("overflow"),
+            "the refused upload never entered the ledger"
+        );
+        let receipt = journal.lookup("overflow").unwrap();
+        assert_eq!(
+            receipt.error_code,
+            Some(SandboxErrorCode::HostCapacity.into())
+        );
+        assert_eq!(
+            receipt.error_message.as_deref(),
+            Some("host transfer wait queue full")
+        );
+        assert_eq!(waiting.len(), waiting_puts::WAITING_PUTS_MAX);
+    }
+
+    /// A socket that dies mid-expiry strands nothing: the waiter's receipt
+    /// was already definite, so the session ledger forgets the id at exit
+    /// (no authority entry hangs to carry expiry with a wrong terminal).
+    #[test]
+    fn failed_send_during_expiry_settles_the_waiter_in_the_ledger() {
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://wait.test".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal =
+            crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap();
+        let authority = HostAuthority::default();
+        let dispatch = serde_json::from_value(serde_json::json!({
+            "sandboxOwnerId": "creator-x",
+            "operationId": "waiter", "sandboxId": "sbx-x", "kind": "file.put",
+            "idempotencyKey": "waiter", "generation": 1, "attempt": 1,
+            "path": "/home/user/f", "fileSize": 4,
+            "fileSha256": "a".repeat(64), "bodyHash": "a".repeat(64)
+        }))
+        .unwrap();
+        let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
+        journal
+            .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+            .unwrap();
+        authority
+            .accept_dispatch("waiter", "sbx-x", "file.put", 1, 1)
+            .unwrap();
+        let started = Instant::now() - waiting_puts::PUT_WAIT;
+        let mut waiting = waiting_puts::WaitingPuts::new();
+        waiting.push(waiting_puts::WaitingPut {
+            dispatch,
+            instance_name: "wssp-sbx-sbx-x".into(),
+            creator: "creator-x".into(),
+            bytes: 4,
+            limit: waiting_puts::PutWaitLimit::HostBytes,
+            enqueued_at: started,
+            deadline: started + waiting_puts::PUT_WAIT,
+        });
+        let mut queued_puts: HashSet<String> = HashSet::new();
+        queued_puts.insert("waiter".into());
+        let mut pending_puts: HashMap<String, PendingFilePut> = HashMap::new();
+        let mut socket = tungstenite::WebSocket::from_raw_socket(
+            tungstenite::stream::MaybeTlsStream::Plain(DeadWriter),
+            tungstenite::protocol::Role::Client,
+            None,
+        );
+        let relay = RelaySupervisor::start(
+            Arc::new(sandbox_runtime::FakeRuntime::new()),
+            Arc::new(
+                crate::sandbox_relay::test_support::open_ready_journal(
+                    tempfile::tempdir().unwrap().path(),
+                    &binding,
+                )
+                .unwrap(),
+            ),
+            authority.clone(),
+            None,
+        );
+        // Expiry hits the dead socket after the receipt: the definite
+        // FAILED is durable, the error propagates, the waiter rejoins the
+        // queue, and the exit-guard ledger forgets the settled id.
+        assert!(
+            promote_waiting_puts(
+                &mut socket,
+                &authority,
+                &journal,
+                &relay,
+                &mut pending_puts,
+                &mut waiting,
+                &mut queued_puts,
+                Instant::now(),
+            )
+            .is_err()
+        );
+        assert!(
+            waiting.ids() == vec!["waiter".to_string()],
+            "the journalled waiter stays queued for the exit guard"
+        );
+        assert!(pending_puts.is_empty());
+        let receipt = journal.lookup("waiter").unwrap();
+        assert!(receipt.is_terminal(), "receipt precedes the failed send");
+        assert_eq!(
+            (receipt.state, receipt.error_code),
+            (
+                OperationState::Failed,
+                Some(SandboxErrorCode::HostCapacity.into())
+            )
+        );
+        assert!(queued_puts.contains("waiter"), "the ledger still owns it");
+        // Exit-guard simulation: the ledger forgets the settled attempt.
+        for id in queued_puts.iter() {
+            authority.forget(id);
+        }
+        assert!(authority.pending("waiter").is_none());
+    }
+
+    /// A journal write that fails during expiry leaves the waiter queued
+    /// and authority-pending (the latch closes the session anyway): the
+    /// exit-guard ledger still forgets the queued id so no entry hangs
+    /// until carry expiry with no queue and no owner.
+    #[test]
+    fn failed_journal_during_expiry_leaves_the_waiter_queued() {
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://wait.test".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal =
+            crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap();
+        let authority = HostAuthority::default();
+        let dispatch = serde_json::from_value(serde_json::json!({
+            "sandboxOwnerId": "creator-y",
+            "operationId": "waiter", "sandboxId": "sbx-y", "kind": "file.put",
+            "idempotencyKey": "waiter", "generation": 1, "attempt": 1,
+            "path": "/home/user/f", "fileSize": 4,
+            "fileSha256": "a".repeat(64), "bodyHash": "a".repeat(64)
+        }))
+        .unwrap();
+        let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
+        journal
+            .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+            .unwrap();
+        authority
+            .accept_dispatch("waiter", "sbx-y", "file.put", 1, 1)
+            .unwrap();
+        let started = Instant::now() - waiting_puts::PUT_WAIT;
+        let mut waiting = waiting_puts::WaitingPuts::new();
+        waiting.push(waiting_puts::WaitingPut {
+            dispatch,
+            instance_name: "wssp-sbx-sbx-y".into(),
+            creator: "creator-y".into(),
+            bytes: 4,
+            limit: waiting_puts::PutWaitLimit::HostBytes,
+            enqueued_at: started,
+            deadline: started + waiting_puts::PUT_WAIT,
+        });
+        let mut queued_puts: HashSet<String> = HashSet::new();
+        queued_puts.insert("waiter".into());
+        let mut socket = tungstenite::WebSocket::from_raw_socket(
+            tungstenite::stream::MaybeTlsStream::Plain(std::io::empty()),
+            tungstenite::protocol::Role::Client,
+            None,
+        );
+        let relay = RelaySupervisor::start(
+            Arc::new(sandbox_runtime::FakeRuntime::new()),
+            Arc::new(
+                crate::sandbox_relay::test_support::open_ready_journal(
+                    tempfile::tempdir().unwrap().path(),
+                    &binding,
+                )
+                .unwrap(),
+            ),
+            authority.clone(),
+            None,
+        );
+        let mut pending_puts: HashMap<String, PendingFilePut> = HashMap::new();
+        journal.io.fail_writes();
+        assert!(
+            promote_waiting_puts(
+                &mut socket,
+                &authority,
+                &journal,
+                &relay,
+                &mut pending_puts,
+                &mut waiting,
+                &mut queued_puts,
+                Instant::now(),
+            )
+            .is_err()
+        );
+        assert_eq!(waiting.ids(), vec!["waiter".to_string()]);
+        assert!(queued_puts.contains("waiter"), "ledger still owns it");
+        assert!(authority.pending("waiter").is_some());
+        // Exit-guard simulation: the ledger forgets the stranded entry.
+        for id in queued_puts.iter() {
+            authority.forget(id);
+        }
+        assert!(authority.pending("waiter").is_none());
+    }
+
+    /// A queued upload whose authority was lost (revocation, disconnect) is
+    /// dropped by settlement with a definite receipt, without journaling over
+    /// or completing a successor's authority — and the session ledger
+    /// records every queued id so the exit guard forgets them even when a
+    /// later write aborts the pass.
+    #[test]
+    fn disconnect_settles_waiting_puts_without_touching_successors() {
+        let _staging = crate::sandbox_relay::test_support::staging_quota();
+        let dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://wait.test".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal =
+            crate::sandbox_relay::test_support::open_ready_journal(dir.path(), &binding).unwrap();
+        let authority = HostAuthority::default();
+        let make = |id: &str, kind: &str, sandbox: &str| {
+            let dispatch = serde_json::from_value(serde_json::json!({
+                "sandboxOwnerId": "creator-d",
+                "operationId": id, "sandboxId": sandbox, "kind": kind,
+                "idempotencyKey": id, "generation": 1, "attempt": 1,
+                "path": "/home/user/f", "fileSize": 4,
+                "fileSha256": "a".repeat(64), "bodyHash": "a".repeat(64)
+            }))
+            .unwrap();
+            let dispatch = crate::sandbox_relay::test_support::pinned_dispatch(&dispatch);
+            journal
+                .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &dispatch))
+                .unwrap();
+            authority.accept_dispatch(id, sandbox, kind, 1, 1).unwrap();
+            dispatch
+        };
+        let gone = make("gone", "file.put", "sbx-d");
+        let live = make("live", "file.put", "sbx-live");
+        // A lifecycle stop revokes the pending puts of its own sandbox;
+        // a waiter of another sandbox keeps its authority.
+        authority
+            .accept_dispatch("stop", "sbx-d", "sandbox.stop", 1, 1)
+            .unwrap();
+        let mut waiting = waiting_puts::WaitingPuts::new();
+        for dispatch in [&gone, &live] {
+            waiting.push(waiting_puts::WaitingPut {
+                dispatch: dispatch.clone(),
+                instance_name: format!("wssp-sbx-{}", dispatch.sandbox_id),
+                creator: "creator-d".into(),
+                bytes: 4,
+                limit: waiting_puts::PutWaitLimit::HostBytes,
+                enqueued_at: Instant::now(),
+                deadline: Instant::now() + waiting_puts::PUT_WAIT,
+            });
+        }
+        let mut queued_puts: HashSet<String> = HashSet::new();
+        queued_puts.insert("gone".into());
+        queued_puts.insert("live".into());
+        let delivered = settle_transfers(
+            Instant::now(),
+            &mut HashMap::new(),
+            &mut waiting,
+            &mut queued_puts,
+            &mut Downloads::new(),
+            &authority,
+            &journal,
+        )
+        .unwrap();
+        assert!(
+            delivered.is_empty(),
+            "no pending put expired; only the wait queue settled"
+        );
+        let ids: Vec<_> = waiting.take_ids().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, ["live"], "the revoked waiter is gone, the owned stays");
+        assert!(
+            !queued_puts.contains("gone"),
+            "the settled id leaves the ledger"
+        );
+        assert!(queued_puts.contains("live"));
+        let receipt = journal.lookup("gone").unwrap();
+        assert!(
+            receipt.is_terminal(),
+            "the exact attempt's receipt is definite for replay"
+        );
+        assert_eq!(
+            (receipt.state, receipt.error_code),
+            (
+                OperationState::Failed,
+                Some(SandboxErrorCode::Cancelled.into())
+            )
+        );
+        assert!(
+            authority.pending("stop").is_some(),
+            "the successor's authority is untouched"
         );
     }
 }

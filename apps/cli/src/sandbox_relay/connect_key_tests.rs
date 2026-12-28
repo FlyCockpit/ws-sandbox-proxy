@@ -158,6 +158,8 @@ fn digest_refusal_after_receipt_keeps_slot() {
                         &relay,
                         &None,
                         &mut HashMap::new(),
+                        &mut waiting_puts::WaitingPuts::new(),
+                        &mut HashSet::new(),
                         &incoming,
                     )
                     .unwrap();
@@ -255,6 +257,8 @@ fn restart_cleanup_without_hmac_key() {
             &relay,
             &None,
             &mut HashMap::new(),
+            &mut waiting_puts::WaitingPuts::new(),
+            &mut HashSet::new(),
             &incoming,
         )
         .unwrap();
@@ -446,6 +450,8 @@ fn probe_keyed_redispatch_new_attempt_replays_result() {
             &relay,
             &None,
             &mut HashMap::new(),
+            &mut waiting_puts::WaitingPuts::new(),
+            &mut HashSet::new(),
             &incoming,
         )
         .unwrap();
@@ -477,6 +483,8 @@ fn probe_keyed_redispatch_new_attempt_replays_result() {
             &relay,
             &None,
             &mut HashMap::new(),
+            &mut waiting_puts::WaitingPuts::new(),
+            &mut HashSet::new(),
             &incoming,
         )
         .unwrap();
@@ -730,6 +738,8 @@ fn private_config_supervisor_logs_and_receipts_are_redacted() {
                     &relay,
                     &None,
                     &mut HashMap::new(),
+                    &mut waiting_puts::WaitingPuts::new(),
+                    &mut HashSet::new(),
                     &command,
                 )
                 .unwrap();

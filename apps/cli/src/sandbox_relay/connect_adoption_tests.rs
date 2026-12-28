@@ -1609,6 +1609,8 @@ fn a_failed_acceptance_send_still_carries_the_received_work() {
         &relay,
         &None,
         &mut HashMap::new(),
+        &mut waiting_puts::WaitingPuts::new(),
+        &mut HashSet::new(),
         &dispatch,
     )
     .expect_err("the acceptance send fails");
