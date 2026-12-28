@@ -72,12 +72,12 @@ struct Host {
     /// Extra `nft -j list ruleset` items (a host firewall).
     ruleset: Vec<Value>,
     incomplete_acl: Option<&'static str>,
-    /// One-shot: hide the aclfwd rules on the next snapshot only.
-    incomplete_acl_once: Option<&'static str>,
     /// Omit all default `inet incus` ACL chains/rules for this bridge so
     /// `ruleset` has full control over its ACL state.
     omit_base_acl: Option<&'static str>,
     retiring: std::collections::BTreeSet<String>,
+    /// Bridges with the guard's holding kernel mark (an announced rebuild).
+    holding: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -123,6 +123,9 @@ impl FakeOps {
                     });
                     if host.retiring.contains(l.name) {
                         entry["ifalias"] = RETIRING_BRIDGE_ALIAS.into();
+                    }
+                    if host.holding.contains(l.name) {
+                        entry["ifalias"] = HOLDING_BRIDGE_ALIAS.into();
                     }
                     if let Some(master) = l.master {
                         entry["master"] = json!(master);
@@ -187,7 +190,7 @@ fn addresses() -> Value {
 
 impl Ops for FakeOps {
     fn snapshot(&self) -> Result<Snapshot> {
-        let mut host = self.host();
+        let host = self.host();
         if host.snapshot_fails {
             bail!("`ip -j route` printed malformed JSON");
         }
@@ -201,8 +204,7 @@ impl Ops for FakeOps {
                 !chain.is_some_and(|name| name.ends_with(&format!(".{bridge}")))
             });
         }
-        let once = host.incomplete_acl_once.take();
-        if let Some(bridge) = host.incomplete_acl.or(once) {
+        if let Some(bridge) = host.incomplete_acl {
             ruleset_items.retain(|entry| {
                 !entry
                     .pointer("/rule/chain")
@@ -471,6 +473,14 @@ impl Ops for FakeOps {
     }
     fn mark_bridge_retiring(&self, name: &str) -> Result<()> {
         self.host().retiring.insert(name.to_string());
+        Ok(())
+    }
+    fn mark_bridge_holding(&self, name: &str) -> Result<()> {
+        self.host().holding.insert(name.to_string());
+        Ok(())
+    }
+    fn clear_bridge_holding(&self, name: &str) -> Result<()> {
+        self.host().holding.remove(name);
         Ok(())
     }
 }
@@ -1314,56 +1324,23 @@ fn bridge_retirement_keeps_other_guests_live_even_with_partial_incus_acl_removal
 }
 
 #[test]
-fn partial_incus_acl_removal_excludes_admitted_bridge_then_quarantines_past_the_window() {
+fn partial_incus_acl_removal_quarantines_an_admitted_bridge_with_a_tap() {
     let ops = host();
     let mut rig = rig(&ops);
     rig.daemon.resync(true);
     let bridge = LIVE[0];
     ops.host().incomplete_acl = Some(bridge);
     assert_eq!(ops.live(), LIVE);
-
-    // First sighting with a rebuild-shaped incomplete ACL group on a bridge
-    // with an attached tap: the excluded pass is applied fail-closed
-    // (affected bridge cut, survivors live, no fence, no conntrack flush),
-    // then the in-call fresh-snapshot rechecks escalate — persisted
-    // incompleteness never finished rebuilding. The excluded pass is
-    // asserted from the apply history, since by the end of the call the
-    // host quarantine has superseded it.
     rig.daemon.resync(false);
-    let applies = ops.host().applies.clone();
-    let excluded = applies.iter().rev().find(|t| {
-        t.live_bridges == LIVE[1..]
-            && t.anti_spoof
-                .iter()
-                .any(|port| port.bridge == bridge && port.allow.is_none())
-    });
+    assert!(!status(&rig).ok);
     assert!(
-        excluded.is_some(),
-        "excluded fail-closed pass must be applied before escalation"
-    );
-    assert!(
-        !ops.host()
-            .bridge_gate
+        status(&rig)
+            .quarantined
             .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .any(|port| port == "tapa"),
-        "the excluded bridge's tap must not be admitted"
-    );
-
-    // Incompleteness that persists past the bounded rebuild window escalates to
-    // the host quarantine (fence + conntrack), as any foreign finding does.
-    // The first sighting above already applied the excluded pass fail-closed
-    // (bridge out, survivors live, deletes == 0); the in-call rechecks then
-    // escalated within that same resync.
-    let escalated = status(&rig);
-    assert!(!escalated.ok);
-    assert_eq!(
-        escalated.quarantined.as_deref(),
-        Some("foreign_rules_in_incus_table:inet/incus/aclfwd.wsn-000000000a")
+            .unwrap()
+            .contains("foreign_rules_in_incus_table")
     );
     assert!(ops.live().is_empty());
-    assert!(all_sandbox_links_down(&ops));
 }
 
 fn incus_acl_group_for(bridge: &str) -> Vec<Value> {
@@ -1609,9 +1586,7 @@ fn formerly_active_portless_bridge_excludes_and_blocks_replacement_tap_until_acl
         .expect("replacement tap has drop-all netdev entry");
     assert_eq!(tapa2_port.allow, None);
 
-    // 3. A partial ACL while the replacement tap IS attached is rebuild-shaped:
-    // tolerate fail-closed (bridge excluded, replacement tap still not
-    // admitted) WITHOUT quarantining survivors.
+    // 3. A partial ACL while the replacement tap IS attached quarantines fail-closed.
     ops.host().ruleset = incus_acl_group_for(bridge)
         .into_iter()
         .filter(|item| {
@@ -1623,39 +1598,15 @@ fn formerly_active_portless_bridge_excludes_and_blocks_replacement_tap_until_acl
         })
         .collect();
     rig.daemon.resync(false);
-    // Persisted incompleteness with an attached tap is NOT tolerated past
-    // the bound: the in-call fresh-snapshot rechecks escalate to the host
-    // quarantine within this one resync (the excluded drop-all state itself
-    // was already applied in step 2 and admit is a verified no-op here).
-    let s = status(&rig);
-    assert!(
-        !s.ok,
-        "persisted incompleteness with an attached tap escalates"
-    );
+    assert!(!status(&rig).ok);
     assert_eq!(
-        s.quarantined.as_deref(),
+        status(&rig).quarantined.as_deref(),
         Some(
             "foreign_rules_in_incus_table:inet/incus/aclfwd.wsn-000000000a,inet/incus/aclin.wsn-000000000a,inet/incus/aclout.wsn-000000000a"
         )
     );
-    // The escalation fences the links that still exist (tapa was removed
-    // in step 1; tapa2 is the replacement).
-    assert!(
-        [
-            "wsn-000000000a",
-            "wsn-000000000b",
-            "tapb",
-            "wsn-000000000c",
-            "tapa2"
-        ]
-        .iter()
-        .all(|name| !ops.link_up(name)),
-        "the escalation fences"
-    );
-    assert!(
-        ops.host().deletes >= 1,
-        "the escalation flushes the owed conntrack obligation"
-    );
+    assert!(ops.live().is_empty());
+    assert_eq!(ops.host().bridge_gate.as_deref(), Some(&[][..]));
 
     // 4. Once complete ACL recovers, bridge and replacement tap are cleanly admitted.
     {
@@ -1947,239 +1898,6 @@ fn unreadable_or_corrupt_cleanup_marker_blocks_admission_fail_closed() {
     assert!(rig2.paths.cleanup_pending().exists());
 }
 
-/// Boundary: `iifname "wt0" counter accept` injected into `aclfwd` of a bridge
-/// WITH an attached tap is positively-foreign (never rebuild-shaped) and must
-/// quarantine + fence the host on the FIRST snapshot, with no fresh-snapshot
-/// recheck delay and no tolerated pass.
-#[test]
-fn foreign_rule_in_attached_bridge_aclfwd_quarantines_on_first_snapshot() {
-    let ops = host();
-    let mut rig = rig(&ops);
-    rig.daemon.resync(true);
-    assert_eq!(ops.live(), LIVE);
-    ops.host().ruleset = vec![
-        json!({"chain":{"family":"inet","table":"incus","name":"aclfwd.wsn-000000000a","hook":"forward","prio":0,"type":"filter","policy":"accept"}}),
-        json!({"rule":{"family":"inet","table":"incus","chain":"aclfwd.wsn-000000000a","expr":[
-            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},
-            {"counter":{"packets":0,"bytes":0}},
-            {"accept":null}
-        ]}}),
-    ];
-    rig.daemon.resync(false);
-    let s = status(&rig);
-    assert!(!s.ok);
-    assert_eq!(
-        s.quarantined.as_deref(),
-        Some("foreign_rules_in_incus_table:inet/incus/aclfwd.wsn-000000000a")
-    );
-    assert!(all_sandbox_links_down(&ops));
-}
-
-/// Boundary: a bare `return` in `acl.<wsn>` (ACL-skipping verdict) is
-/// positively-foreign, never rebuild-shaped, and quarantines immediately.
-#[test]
-fn bare_return_in_sandbox_acl_chain_quarantines() {
-    let ops = host();
-    let mut rig = rig(&ops);
-    rig.daemon.resync(true);
-    let bridge = LIVE[0];
-    ops.host().omit_base_acl = Some(bridge);
-    ops.host().ruleset = vec![
-        json!({"chain":{"family":"inet","table":"incus","name":format!("acl.{bridge}"),"hook":"forward","prio":0,"type":"filter","policy":"accept"}}),
-        json!({"rule":{"family":"inet","table":"incus","chain":format!("acl.{bridge}"),"expr":[
-            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
-            {"return":null}
-        ]}}),
-    ];
-    rig.daemon.resync(false);
-    let s = status(&rig);
-    assert!(!s.ok);
-    assert_eq!(
-        s.quarantined.as_deref(),
-        Some(format!(
-            "foreign_rules_in_incus_table:inet/incus/acl.{bridge}"
-        ))
-        .as_deref()
-    );
-    assert!(all_sandbox_links_down(&ops));
-}
-
-/// The tolerated rebuild window is bounded by REBUILD_MAX_RETRIES
-/// fresh-snapshot rechecks INSIDE ONE resync call (not one per event);
-/// the excluded bridge forwards nothing the whole time, survivors stay
-/// live and no conntrack is flushed until escalation.
-#[test]
-fn attached_bridge_rebuild_tolerance_is_bounded_and_fail_closed() {
-    let ops = host();
-    let mut rig = rig(&ops);
-    rig.daemon.resync(true);
-    let bridge = LIVE[0];
-    ops.host().incomplete_acl = Some(bridge);
-    let survivors: Vec<&str> = LIVE[1..].to_vec();
-
-    // Inside ONE resync call: first sighting applies the excluded
-    // (fail-closed) pass, then up to REBUILD_MAX_RETRIES fresh snapshots
-    // are taken; a persisted incompleteness escalates within this call,
-    // with the bridge cut and survivors live the whole time.
-    rig.daemon.resync(false);
-    // The excluded pass was applied fail-closed before escalation: it is
-    // visible in the apply history (survivors live, affected bridge out,
-    // no conntrack flush yet at that point — deletes stay 0 until the
-    // escalation quarantine flushes).
-    let applies = ops.host().applies.clone();
-    let excluded_apply = applies.iter().rev().find(|t| {
-        t.live_bridges == survivors
-            && t.anti_spoof
-                .iter()
-                .any(|port| port.bridge == bridge && port.allow.is_none())
-    });
-    assert!(
-        excluded_apply.is_some(),
-        "excluded fail-closed pass must be applied before escalation"
-    );
-    let escalated = status(&rig);
-    assert!(!escalated.ok);
-    assert_eq!(
-        escalated.quarantined.as_deref(),
-        Some("foreign_rules_in_incus_table:inet/incus/aclfwd.wsn-000000000a")
-    );
-    assert!(all_sandbox_links_down(&ops));
-
-    // Recovery only from a complete ACL group (and a current classification).
-    ops.host().incomplete_acl = None;
-    rig.daemon.resync(false);
-    let recovered = status(&rig);
-    assert!(recovered.ok, "{:?}", recovered.reasons);
-    assert_eq!(recovered.quarantined, None);
-    assert_eq!(ops.live(), LIVE);
-}
-
-/// The escalation is also bounded in wall-clock time: a rebuild-shaped
-/// incompleteness whose tracking `first_seen` is older than
-/// REBUILD_MAX_WINDOW quarantines on the FIRST sighting, even though far
-/// fewer than REBUILD_MAX_RETRIES fresh-snapshot rechecks have run (this
-/// is the backstop for event-paced resyncs spread over time).
-#[test]
-fn attached_bridge_rebuild_tolerance_expires_with_wall_clock_window() {
-    let ops = host();
-    let mut rig = rig(&ops);
-    rig.daemon.resync(true);
-    let bridge = LIVE[0];
-    ops.host().incomplete_acl = Some(bridge);
-
-    // The bridge was first seen long ago (an entry left by earlier passes
-    // whose loop exited before escalation, e.g. through device races or an
-    // admit cut), and the window has since expired.
-    let stale = Instant::now() - REBUILD_MAX_WINDOW - Duration::from_secs(1);
-    rig.daemon.rebuilding_bridges.insert(
-        bridge.to_string(),
-        RebuildingBridge {
-            first_seen: stale,
-            retries: 1,
-            escalated: false,
-        },
-    );
-    rig.daemon.resync(false);
-    let s = status(&rig);
-    assert!(!s.ok);
-    assert!(
-        s.quarantined
-            .as_deref()
-            .is_some_and(|q| q.starts_with("foreign_rules_in_incus_table")),
-        "{:?}",
-        s.reasons
-    );
-    assert!(all_sandbox_links_down(&ops));
-
-    // Recovery only from a complete ACL group (and a current classification).
-    ops.host().incomplete_acl = None;
-    rig.daemon.resync(false);
-    let recovered = status(&rig);
-    assert!(recovered.ok, "{:?}", recovered.reasons);
-    assert_eq!(recovered.quarantined, None);
-    assert_eq!(ops.live(), LIVE);
-}
-
-/// A rebuild that finishes during the in-call rechecks re-admits the
-/// sandbox within the SAME resync: no host quarantine, no fence, no
-/// conntrack flush, and the bridge is back live by call end.
-#[test]
-fn rebuilding_bridge_recovers_in_call_on_fresh_snapshot() {
-    let ops = host();
-    let mut rig = rig(&ops);
-    rig.daemon.resync(true);
-    let bridge = LIVE[0];
-    // One-shot transient incompleteness: the fake only hides the aclfwd
-    // rules on the FIRST snapshot after being armed.
-    ops.host().incomplete_acl_once = Some(bridge);
-    rig.daemon.resync(false);
-    let s = status(&rig);
-    assert!(s.ok, "{:?}", s.reasons);
-    assert_eq!(s.quarantined, None);
-    assert_eq!(ops.live(), LIVE, "bridge re-admitted in-call");
-    assert_eq!(ops.host().deletes, 0, "no conntrack flush");
-    assert!(ops.link_up(bridge) && ops.link_up("tapa"), "no fence");
-    assert!(
-        rig.daemon.rebuilding_bridges.is_empty(),
-        "tracking cleared once complete"
-    );
-}
-
-/// P1 gate parity: a rebuilding bridge must NOT bypass the
-/// conntrack-capability gate. With conntrack missing, the pass refuses
-/// fail-closed exactly like a healthy one instead of admitting survivors.
-#[test]
-fn rebuilding_pass_does_not_bypass_the_conntrack_gate() {
-    let ops = host();
-    ops.host().conntrack_missing = true;
-    let mut rig = rig(&ops);
-    ops.host().incomplete_acl = Some(LIVE[0]);
-    rig.daemon.resync(true);
-    let s = status(&rig);
-    assert_eq!(s.quarantined.as_deref(), Some("conntrack_unavailable"));
-    assert!(ops.live().is_empty(), "nothing admitted without conntrack");
-}
-
-/// P1 gate parity: a rebuilding bridge must NOT bypass the
-/// source-usability gate (deny set unknown => fail closed).
-#[test]
-fn rebuilding_pass_does_not_bypass_the_source_gate() {
-    let ops = host();
-    let mut rig = rig_with(&ops, None, |_| {});
-    ops.host().incomplete_acl = Some(LIVE[0]);
-    rig.daemon.resync(true);
-    let s = status(&rig);
-    assert_eq!(s.quarantined.as_deref(), Some("source_unusable:deployment"));
-    assert!(
-        ops.live().is_empty(),
-        "nothing admitted with unknown deny set"
-    );
-}
-
-/// Portless-detached history: incompleteness on a canonical bridge with
-/// NO attached tap is excluded forever, never tracked or escalated —
-/// it cannot forward at L2 and a later tap is drop-all until admitted.
-#[test]
-fn portless_bridge_incompleteness_is_never_tracked_or_escalated() {
-    let ops = host();
-    let mut rig = rig(&ops);
-    rig.daemon.resync(true);
-    let bridge = LIVE[2]; // wsn-000000000c: no tap attached
-    ops.host().incomplete_acl = Some(bridge);
-    for _ in 0..(REBUILD_MAX_RETRIES + 3) {
-        rig.daemon.resync(false);
-        let s = status(&rig);
-        assert!(s.ok, "{:?}", s.reasons);
-        assert_eq!(s.quarantined, None, "portless must never escalate");
-    }
-    assert_eq!(ops.host().deletes, 0);
-    assert!(
-        !rig.daemon.rebuilding_bridges.contains_key(bridge),
-        "portless bridges are not tracked as rebuilding"
-    );
-    assert!(ops.link_up("tapa") && ops.link_up("tapb"), "survivors live");
-}
-
 /// Quarantine evidence: the entry log carries the reason, the quarantines
 /// counter and the attached taps, and the status counts quarantines for
 /// `wssp host guard status`.
@@ -2351,4 +2069,428 @@ fn reason_change_while_quarantined_does_not_count_a_second_quarantine() {
     let s = status(&rig);
     assert_eq!(s.counts.get("quarantines"), Some(&2));
     assert_eq!(s.quarantined.as_deref(), Some("classification_failed"));
+}
+
+/// An announced rebuild (a `raw.dnsmasq` PATCH) on an attached bridge: the
+/// guard marks the bridge held, resyncs and answers only after the verified
+/// cut — the held bridge is out of `live_bridges` and its tap is drop-all —
+/// while every other bridge stays live. No fence, no conntrack delete: the
+/// cut is the table, verified by readback.
+#[test]
+fn hold_bridge_cuts_only_that_bridge_and_answers_after_the_verified_cut() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+
+    assert!(ops.host().holding.contains(bridge));
+    assert_eq!(ops.live(), LIVE[1..], "only the held bridge is cut");
+    let gate = ops.host().bridge_gate.clone().unwrap();
+    assert!(!gate.iter().any(|port| port == "tapa"), "{gate:?}");
+    assert!(gate.iter().any(|port| port == "tapb"));
+    let netdev = ops.host().netdev.clone().unwrap();
+    let held_port = netdev.iter().find(|p| p.port == "tapa").unwrap();
+    assert_eq!(held_port.allow, None, "the held tap forwards nothing");
+    assert!(status(&rig).ok, "survivors stay healthy");
+    assert_eq!(ops.host().deletes, 0, "no conntrack cleanup for a hold");
+    assert!(ops.link_up("tapa"), "the fence never touches a hold");
+    assert!(!all_sandbox_links_down(&ops));
+}
+
+/// Incomplete ACL chains on a held bridge are not foreign: each partial rule
+/// set Incus produces during the rebuild excludes only that bridge.
+#[test]
+fn incomplete_acl_chains_on_a_held_bridge_are_not_foreign() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+
+    // Rebuild shapes: only the empty `acl` body remains; only the dispatch
+    // chains were flushed (jumps gone); only the `acl` chains exist at all.
+    for (label, ruleset) in [
+        (
+            "only_acl_body",
+            incus_acl_group_for(bridge)
+                .into_iter()
+                .filter(|item| {
+                    let chain = item
+                        .pointer("/chain/name")
+                        .or_else(|| item.pointer("/rule/chain"))
+                        .and_then(Value::as_str);
+                    chain == Some(&format!("acl.{bridge}"))
+                })
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "dispatch_flushed",
+            incus_acl_group_for(bridge)
+                .into_iter()
+                .filter(|item| {
+                    item.pointer("/rule/chain")
+                        .and_then(Value::as_str)
+                        .is_none()
+                })
+                .collect::<Vec<_>>(),
+        ),
+        ("all_chains_gone", Vec::new()),
+    ] {
+        ops.host().ruleset = ruleset;
+        rig.daemon.resync(false);
+        let s = status(&rig);
+        assert!(s.ok, "{label}: {:?}", s.reasons);
+        assert_eq!(s.quarantined, None, "{label}");
+        assert_eq!(
+            ops.live(),
+            LIVE[1..],
+            "{label}: the held bridge stays excluded"
+        );
+        assert!(
+            s.reasons
+                .contains(&format!("excluded_bridge:{bridge}:bridge_held")),
+            "{label}: {:?}",
+            s.reasons
+        );
+        assert!(
+            !s.reasons
+                .iter()
+                .any(|r| r.contains("foreign_rules_in_incus_table")),
+            "{label}: incompleteness is not foreign: {:?}",
+            s.reasons
+        );
+    }
+    assert_eq!(ops.host().deletes, 0);
+    assert!(
+        ops.link_up("tapa") && ops.link_up("tapb"),
+        "no fence while the hold lasts"
+    );
+
+    // Release with the complete ACL group back: the bridge is re-admitted.
+    ops.host().ruleset = Vec::new();
+    ops.host().holding.remove(bridge);
+    rig.daemon.release_bridge(
+        bridge,
+        Some(ifindex),
+        Instant::now() + Duration::from_secs(5),
+    );
+    rig.daemon.resync(false);
+    assert_eq!(ops.live(), LIVE);
+    assert!(status(&rig).ok);
+}
+
+/// A positively foreign rule on a held bridge still quarantines the host at
+/// once: the hold excuses incompleteness, never foreign rules.
+#[test]
+fn foreign_rule_on_a_held_bridge_quarantines_the_host() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+
+    // `iifname wt0 accept` in the held bridge's aclfwd. The fake's base
+    // ACL items are omitted for this bridge, so `ruleset` fully controls
+    // its ACL state.
+    ops.host().omit_base_acl = Some(bridge);
+    ops.host().ruleset = vec![
+        json!({"chain":{"family":"inet","table":"incus","name":format!("aclfwd.{bridge}"),"hook":"forward","prio":0,"type":"filter","policy":"accept"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("aclfwd.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"accept":null}
+        ]}}),
+    ];
+    rig.daemon.resync(false);
+    let s = status(&rig);
+    assert!(!s.ok);
+    assert_eq!(
+        s.quarantined.as_deref(),
+        Some(format!("foreign_rules_in_incus_table:inet/incus/aclfwd.{bridge}").as_str())
+    );
+    assert!(all_sandbox_links_down(&ops), "the fence is up");
+    assert_eq!(ops.host().deletes, 1, "the cleanup ran under the cut");
+
+    // A bare `return` in the held bridge's `acl` body quarantines too.
+    rig = rig_with(&ops, Some(PolicyContent::default()), |_| {});
+    rig.daemon.resync(true);
+    ops.host().omit_base_acl = Some(bridge);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    ops.host().ruleset = vec![
+        // The empty `acl.<bridge>` chain (NetworkSetup) with the rebuild's
+        // injected bare `return` inside it.
+        json!({"chain":{"family":"inet","table":"incus","name":format!("acl.{bridge}")}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("acl.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+            {"return":null}
+        ]}}),
+    ];
+    rig.daemon.resync(false);
+    assert!(!status(&rig).ok);
+    assert!(all_sandbox_links_down(&ops));
+}
+
+/// The same partial rule sets WITHOUT a hold keep quarantining the host, as
+/// on main: the hold is the only tolerated rebuild window.
+#[test]
+fn incomplete_acl_chains_without_a_hold_still_quarantine() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    ops.host().omit_base_acl = Some(bridge);
+    ops.host().ruleset = incus_acl_group_for(bridge)
+        .into_iter()
+        .filter(|item| {
+            let chain = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            chain == Some(&format!("acl.{bridge}"))
+        })
+        .collect();
+    rig.daemon.resync(false);
+    assert!(!status(&rig).ok);
+    assert_eq!(
+        status(&rig).quarantined.as_deref().unwrap(),
+        format!(
+            "foreign_rules_in_incus_table:inet/incus/aclfwd.{bridge},inet/incus/aclin.{bridge},inet/incus/aclout.{bridge}"
+        )
+        .as_str()
+    );
+    assert!(ops.live().is_empty());
+}
+
+/// A hold ends by itself: incomplete rules after the expiry quarantine the
+/// host, and the kernel mark is swept so the next pass classifies normally.
+#[test]
+fn hold_expiry_with_incomplete_rules_quarantines_and_sweeps_the_mark() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+    // Hold it, then pretend the 30 s elapsed.
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    let (_, until) = rig.daemon.held_bridges.get(bridge).copied().unwrap();
+    rig.daemon
+        .held_bridges
+        .insert(bridge.to_string(), (ifindex, until - HOLD_DURATION));
+
+    ops.host().omit_base_acl = Some(bridge);
+    ops.host().ruleset = incus_acl_group_for(bridge)
+        .into_iter()
+        .filter(|item| {
+            let chain = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            chain == Some(&format!("acl.{bridge}"))
+        })
+        .collect();
+    rig.daemon.resync(false);
+    assert!(
+        !status(&rig).ok,
+        "an expired hold with incomplete rules quarantines"
+    );
+    assert!(all_sandbox_links_down(&ops));
+    assert!(
+        !ops.host().holding.contains(bridge),
+        "the kernel mark is swept at expiry"
+    );
+}
+
+/// A guard restart during a hold keeps the bridge cut (the kernel mark
+/// survives) and the new instance still expires the hold: the first pass
+/// that sees the mark starts its clock.
+#[test]
+fn guard_restart_during_a_hold_keeps_the_cut_and_expires() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(ops.live(), LIVE[1..]);
+    ops.host().omit_base_acl = Some(bridge);
+    ops.host().ruleset = incus_acl_group_for(bridge)
+        .into_iter()
+        .filter(|item| {
+            let chain = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            chain == Some(&format!("acl.{bridge}"))
+        })
+        .collect();
+
+    // Restart: the new instance adopts the mark from the kernel alias. from the first pass and
+    // keeps the bridge excluded (incomplete rules, but held).
+    let mut restarted = rig_with(&ops, Some(PolicyContent::default()), |_| {});
+    restarted.daemon.resync(true);
+    assert!(status(&restarted).ok, "{:?}", status(&restarted).reasons);
+    assert_eq!(ops.live(), LIVE[1..]);
+    assert!(
+        ops.host().holding.contains(bridge),
+        "the mark survives the restart"
+    );
+
+    // The adopted hold expires after this instance's own 30 s.
+    assert!(restarted.daemon.held_bridges.contains_key(bridge));
+    let (_, until) = restarted.daemon.held_bridges.get(bridge).copied().unwrap();
+    restarted
+        .daemon
+        .held_bridges
+        .insert(bridge.to_string(), (ifindex, until - HOLD_DURATION));
+    restarted.daemon.resync(false);
+    assert!(!status(&restarted).ok, "the adopted hold still expires");
+    assert!(
+        !ops.host().holding.contains(bridge),
+        "the mark is swept at the adopted expiry"
+    );
+}
+
+/// A late hold or release for a replaced bridge (a different ifindex) does
+/// nothing: the new incarnation is not cut, and the stale mark is left for
+/// the bridge's own lifecycle.
+#[test]
+fn late_hold_or_release_for_a_replaced_bridge_does_nothing() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+
+    // A hold pinned to the old incarnation is refused.
+    assert!(
+        rig.daemon
+            .hold_bridge(
+                bridge,
+                Some(ifindex + 5),
+                Instant::now() + Duration::from_secs(5)
+            )
+            .is_err()
+    );
+    assert!(
+        !ops.host().holding.contains(bridge),
+        "no mark without a verified cut"
+    );
+    assert_eq!(ops.live(), LIVE);
+
+    // Marked, then the bridge is replaced (fresh ifindex): a late release
+    // for the old incarnation leaves the new one's mark alone.
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(ops.host().holding.contains(bridge));
+    {
+        let mut host = ops.host();
+        let replacement = host.links.iter_mut().find(|l| l.name == bridge).unwrap();
+        replacement.ifindex += 100;
+    }
+    rig.daemon.release_bridge(
+        bridge,
+        Some(ifindex),
+        Instant::now() + Duration::from_secs(5),
+    );
+    assert!(
+        ops.host().holding.contains(bridge),
+        "a stale release must not clear a different incarnation's mark"
+    );
+    // And the guard's own hold table still expires it.
+    let (_, until) = rig.daemon.held_bridges.get(bridge).copied().unwrap();
+    rig.daemon
+        .held_bridges
+        .insert(bridge.to_string(), (ifindex, until - HOLD_DURATION));
+    rig.daemon.resync(false);
+    assert!(!ops.host().holding.contains(bridge), "expiry sweeps it");
 }

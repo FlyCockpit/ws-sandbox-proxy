@@ -502,6 +502,8 @@ impl sandbox_runtime::guard::protocol::Handler for FakeGuardHandler {
             // The fake guard publishes no egress ceiling: proxied
             // connections fail closed against it.
             Request::RetireBridge { .. } => Reply::BridgeRetired {},
+            Request::HoldBridge { .. } => Reply::BridgeHeld {},
+            Request::ReleaseBridge { .. } => Reply::BridgeReleased {},
             Request::Ceiling {} => Reply::error(
                 sandbox_runtime::guard::protocol::ErrorCode::Internal,
                 "no ceiling",

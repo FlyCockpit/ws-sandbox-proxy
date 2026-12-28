@@ -19,12 +19,16 @@
 //!   {"op":"push_deployment","configured":true,"entries":["203.0.113.0/24","bad.example"]}
 //!   {"op":"push_deployment","configured":false}
 //!   {"op":"retire_bridge","bridge":"wsn-0123456789","ifindex":42}
+//!   {"op":"hold_bridge","bridge":"wsn-0123456789","ifindex":42}
+//!   {"op":"release_bridge","bridge":"wsn-0123456789","ifindex":42}
 //! Replies (`result` tag):
 //!   {"result":"status","status":{…GuardStatus…}}
 //!   {"result":"policy","policy":{"root":{…},"deployment":{…}}}
 //!   {"result":"ceiling","status":{…GuardStatus…},"ceiling":{…}|null}
 //!   {"result":"pushed","digest":"sha256:…","state":{"state":"valid",…}}
 //!   {"result":"bridge_retired"}
+//!   {"result":"bridge_held"}
+//!   {"result":"bridge_released"}
 //!   {"result":"error","code":"forbidden","message":"…","line":7}
 
 use std::io::{self, Read, Write};
@@ -50,6 +54,14 @@ pub enum Request {
         bridge: String,
         ifindex: Option<u64>,
     },
+    HoldBridge {
+        bridge: String,
+        ifindex: Option<u64>,
+    },
+    ReleaseBridge {
+        bridge: String,
+        ifindex: Option<u64>,
+    },
     PushDeployment {
         configured: bool,
         #[serde(default)]
@@ -62,7 +74,10 @@ impl Request {
     pub fn is_write(&self) -> bool {
         matches!(
             self,
-            Self::PushDeployment { .. } | Self::RetireBridge { .. }
+            Self::PushDeployment { .. }
+                | Self::RetireBridge { .. }
+                | Self::HoldBridge { .. }
+                | Self::ReleaseBridge { .. }
         )
     }
 }
@@ -113,6 +128,8 @@ pub enum Reply {
         ceiling: Option<EgressCeiling>,
     },
     BridgeRetired {},
+    BridgeHeld {},
+    BridgeReleased {},
     Pushed {
         digest: String,
         state: SourceState,

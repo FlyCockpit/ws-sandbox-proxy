@@ -4881,7 +4881,69 @@ impl IncusClient {
     /// Publication with an optional caller deadline (C36 r17 F3): the PATCH
     /// is bounded by the earliest working grant's remaining lifetime when
     /// the caller supplies one.
+    ///
+    /// An address-changing PATCH makes Incus rebuild the bridge's ACL rules
+    /// non-atomically (`NetworkClear` then `NetworkSetup` then the ACL
+    /// rules), which the guard would read as foreign-rule tampering (host
+    /// quarantine) and which leaves a window in which the sandbox can open
+    /// a connection the restored ACL would then carry. wssp starts every
+    /// such rebuild, so it first asks the guard to hold the bridge (cut,
+    /// verified) — never sent before the hold is confirmed — and releases
+    /// it when the publication is settled. Time spent on the hold counts
+    /// against the publication budget. On a PATCH whose outcome is unknown
+    /// (timeout) the hold is left to its own 30 s expiry, because Incus may
+    /// still be working on the bridge.
     pub(crate) fn publish_dnsmasq_config_within(
+        &self,
+        network_name: &str,
+        content: &str,
+        budget: Option<Duration>,
+    ) -> Result<(), RuntimeError> {
+        // A bridge with no attached port forwards nothing: Incus's rebuild
+        // races on it are handled by the guard's portless classification,
+        // and a hold could not cut anything that is not already excluded.
+        let hold_needed = self.bridge_has_attached_port(network_name);
+        let patch_budget = budget.unwrap_or(self.agent_timeout);
+        let mut release = false;
+        let mut remaining_budget = budget;
+        if hold_needed {
+            let started = Instant::now();
+            match self.guard_probe.hold_bridge(network_name, patch_budget) {
+                Ok(()) => release = true,
+                Err(err) => {
+                    // The cut could not be verified: never start the
+                    // rebuild. The caller retries the refresh as today.
+                    return Err(internal_error(format!(
+                        "egress guard did not confirm the sandbox bridge hold; \
+                         DNS policy publication aborted before the rebuild: {err}"
+                    )));
+                }
+            }
+            // The hold ran on the same clock as the PATCH: the caller's
+            // publication budget (an expiring grant's lifetime) must
+            // include it, or the rebuild would start against a budget the
+            // grant can no longer honor.
+            remaining_budget = budget.map(|budget| budget.saturating_sub(started.elapsed()));
+        }
+        let result =
+            self.publish_dnsmasq_config_within_held(network_name, content, remaining_budget);
+        if release {
+            let unknown = matches!(
+                result.as_ref().err().map(|err| err.code),
+                Some(SandboxErrorCode::Timeout | SandboxErrorCode::UnknownOutcome)
+            );
+            if !unknown {
+                // Best-effort: a lost release is answered by the guard's
+                // own 30 s hold expiry, which restores classification.
+                let _ = self.guard_probe.release_bridge(network_name);
+            }
+        }
+        result
+    }
+
+    /// The publication itself: the PATCH plus its readback. Called only
+    /// after the bridge hold (when needed) is confirmed.
+    fn publish_dnsmasq_config_within_held(
         &self,
         network_name: &str,
         content: &str,
@@ -4917,6 +4979,24 @@ impl IncusClient {
             ));
         }
         Ok(())
+    }
+
+    /// Whether the sandbox bridge currently has an attached port (its tap
+    /// enslaved). Absent bridge: no port either.
+    fn bridge_has_attached_port(&self, network_name: &str) -> bool {
+        #[cfg(test)]
+        if let Some(ports) = &self.attached_ports {
+            return ports.contains(network_name);
+        }
+        std::fs::read_dir("/sys/class/net")
+            .map(|entries| {
+                entries.filter_map(Result::ok).any(|entry| {
+                    std::fs::read_to_string(entry.path().join("master"))
+                        .map(|master| master.trim() == network_name)
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
     }
 
     /// One DNS-policy refresh for one sandbox: re-resolve every allowlisted

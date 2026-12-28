@@ -69,6 +69,23 @@ impl SocketGuardProbe {
             _ => Err(unreachable("unexpected guard reply")),
         }
     }
+
+    /// The pinned ifindex of `bridge`, or `None` when the bridge is absent.
+    fn bridge_ifindex(&self, bridge: &str) -> Result<Option<u64>, RuntimeError> {
+        match std::fs::read_to_string(format!("/sys/class/net/{bridge}/ifindex")) {
+            Ok(value) => Some(
+                value
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| unreachable("sandbox bridge has an invalid ifindex")),
+            )
+            .transpose(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(unreachable(format!(
+                "cannot read sandbox bridge ifindex: {err}"
+            ))),
+        }
+    }
 }
 
 impl GuardProbe for SocketGuardProbe {
@@ -131,6 +148,62 @@ impl GuardProbe for SocketGuardProbe {
             } if message == "malformed guard request" => Ok(()),
             Reply::Error { message, .. } => Err(unreachable(format!(
                 "egress guard could not retire sandbox bridge: {message}; check the installed guard"
+            ))),
+            _ => Err(unreachable("unexpected guard reply")),
+        }
+    }
+
+    fn hold_bridge(&self, bridge: &str, timeout: Duration) -> Result<(), RuntimeError> {
+        if !super::anti_spoof::is_canonical_sandbox_bridge(bridge) {
+            return Err(GuardUnhealthy::BridgeNotCovered.error());
+        }
+        // Pin the kernel incarnation before the request can queue: a late
+        // hold or release must never apply to a same-named replacement.
+        let ifindex = self.bridge_ifindex(bridge)?;
+        let request = Request::HoldBridge {
+            bridge: bridge.into(),
+            ifindex,
+        };
+        match super::protocol::call(&self.socket, &request, timeout)
+            .map_err(|err| unreachable(format!("egress guard unreachable: {err}")))?
+        {
+            Reply::BridgeHeld {} => Ok(()),
+            // An older guard rejects the unknown op at decoding. Continue
+            // without a hold: the rebuild keeps today's (worse) exposure
+            // instead of failing publication on a rolling upgrade. A guard
+            // that understood the request must answer its verified cut.
+            Reply::Error {
+                code: ErrorCode::InvalidRequest,
+                message,
+                line: None,
+            } if message == "malformed guard request" => Ok(()),
+            Reply::Error { message, .. } => Err(unreachable(format!(
+                "egress guard could not hold sandbox bridge: {message}; check the installed guard"
+            ))),
+            _ => Err(unreachable("unexpected guard reply")),
+        }
+    }
+
+    fn release_bridge(&self, bridge: &str) -> Result<(), RuntimeError> {
+        if !super::anti_spoof::is_canonical_sandbox_bridge(bridge) {
+            return Err(GuardUnhealthy::BridgeNotCovered.error());
+        }
+        let ifindex = self.bridge_ifindex(bridge)?;
+        let request = Request::ReleaseBridge {
+            bridge: bridge.into(),
+            ifindex,
+        };
+        match super::protocol::call(&self.socket, &request, Duration::from_secs(10))
+            .map_err(|err| unreachable(format!("egress guard unreachable: {err}")))?
+        {
+            Reply::BridgeReleased {} => Ok(()),
+            Reply::Error {
+                code: ErrorCode::InvalidRequest,
+                message,
+                line: None,
+            } if message == "malformed guard request" => Ok(()),
+            Reply::Error { message, .. } => Err(unreachable(format!(
+                "egress guard could not release sandbox bridge: {message}; the hold expires by itself"
             ))),
             _ => Err(unreachable("unexpected guard reply")),
         }
@@ -230,6 +303,8 @@ mod tests {
         fn handle(&self, request: Request) -> Reply {
             match request {
                 Request::RetireBridge { .. } => Reply::BridgeRetired {},
+                Request::HoldBridge { .. } => Reply::BridgeHeld {},
+                Request::ReleaseBridge { .. } => Reply::BridgeReleased {},
                 Request::Status {} => Reply::Status {
                     status: Box::new(self.0.clone()),
                 },
@@ -382,6 +457,86 @@ mod tests {
                     .is_ok(),
                 permitted
             );
+            server.join().unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn hold_bridge_accepts_ack_and_legacy_decoder_refusal_but_requires_the_verified_cut() {
+        struct ReplyOnce(Request, Reply);
+        impl Handler for ReplyOnce {
+            fn handle(&self, request: Request) -> Reply {
+                assert_eq!(
+                    serde_json::to_value(&request).unwrap(),
+                    serde_json::to_value(&self.0).unwrap()
+                );
+                self.1.clone()
+            }
+        }
+        let hold = Request::HoldBridge {
+            bridge: "wsn-0000000000".into(),
+            // The bridge does not exist on the test host, so the client
+            // pins `None` (proving the sysfs read path, not a fixed value).
+            ifindex: None,
+        };
+        for (request, reply, permitted) in [
+            (hold.clone(), Reply::BridgeHeld {}, true),
+            (
+                hold.clone(),
+                Reply::error(ErrorCode::InvalidRequest, "malformed guard request"),
+                true,
+            ),
+            (
+                hold.clone(),
+                Reply::error(ErrorCode::InvalidRequest, "invalid sandbox bridge"),
+                false,
+            ),
+            (
+                hold.clone(),
+                Reply::error(ErrorCode::Internal, "sandbox bridge is still admitted"),
+                false,
+            ),
+            (
+                hold,
+                Reply::error(ErrorCode::Timeout, "bridge hold timed out"),
+                false,
+            ),
+        ] {
+            let (path, server) = serve_handler(ReplyOnce(request, reply), 1);
+            // The ifindex is pinned from this host's sysfs; a bridge with
+            // this name does not exist here, so the request carries None.
+            let result =
+                SocketGuardProbe::new(&path).hold_bridge("wsn-0000000000", Duration::from_secs(5));
+            assert_eq!(result.is_ok(), permitted, "{result:?}");
+            server.join().unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn release_bridge_accepts_ack_and_legacy_decoder_refusal() {
+        struct ReplyOnce(Reply);
+        impl Handler for ReplyOnce {
+            fn handle(&self, request: Request) -> Reply {
+                assert!(matches!(request, Request::ReleaseBridge { .. }));
+                self.0.clone()
+            }
+        }
+        for (reply, permitted) in [
+            (Reply::BridgeReleased {}, true),
+            (
+                Reply::error(ErrorCode::InvalidRequest, "malformed guard request"),
+                true,
+            ),
+            (
+                Reply::error(ErrorCode::Internal, "cannot clear the mark"),
+                false,
+            ),
+        ] {
+            let (path, server) = serve_handler(ReplyOnce(reply), 1);
+            let result = SocketGuardProbe::new(&path).release_bridge("wsn-0000000000");
+            assert_eq!(result.is_ok(), permitted, "{result:?}");
             server.join().unwrap();
             std::fs::remove_file(&path).unwrap();
         }

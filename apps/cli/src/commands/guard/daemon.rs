@@ -31,7 +31,6 @@
 //! table: the kernel table stays as the previous instance left it (its
 //! dead-man keeps expiring) until the new instance classifies the node.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -50,8 +49,8 @@ use sandbox_runtime::guard::ceiling::EgressCeiling;
 use sandbox_runtime::guard::net::Ipv4Net;
 use sandbox_runtime::guard::net::protected4;
 use sandbox_runtime::guard::path::{
-    ExcludedBridge, FOREIGN_INCUS_REASON, HOST_FIREWALL_REASON, PathInputs, PathReport,
-    RETIRING_BRIDGE_ALIAS, SandboxLink, sandbox_links,
+    ExcludedBridge, FOREIGN_INCUS_REASON, HOLDING_BRIDGE_ALIAS, HOST_FIREWALL_REASON, PathInputs,
+    PathReport, RETIRING_BRIDGE_ALIAS, SandboxLink, sandbox_links,
 };
 use sandbox_runtime::guard::probe::{
     GuardGateway, GuardSourceState, GuardSourceStatus, GuardSources, GuardStatus,
@@ -78,6 +77,18 @@ enum Event {
     MonitorDied(&'static str),
     Pushed,
     RetireBridge {
+        bridge: String,
+        ifindex: Option<u64>,
+        deadline: Instant,
+        reply: mpsc::SyncSender<Reply>,
+    },
+    HoldBridge {
+        bridge: String,
+        ifindex: Option<u64>,
+        deadline: Instant,
+        reply: mpsc::SyncSender<Reply>,
+    },
+    ReleaseBridge {
         bridge: String,
         ifindex: Option<u64>,
         deadline: Instant,
@@ -159,6 +170,48 @@ impl Handler for Shared {
                 }
                 result.recv_timeout(timeout).unwrap_or_else(|_| {
                     Reply::error(ErrorCode::Timeout, "bridge retirement timed out")
+                })
+            }
+            Request::HoldBridge { bridge, ifindex } => {
+                if !sandbox_runtime::guard::anti_spoof::is_canonical_sandbox_bridge(&bridge) {
+                    return Reply::error(ErrorCode::InvalidRequest, "invalid sandbox bridge");
+                }
+                let (reply, result) = mpsc::sync_channel(1);
+                let timeout = Duration::from_secs(10);
+                if lock(&self.events)
+                    .send(Event::HoldBridge {
+                        bridge,
+                        ifindex,
+                        deadline: Instant::now() + timeout,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    return Reply::error(ErrorCode::Internal, "guard loop is unavailable");
+                }
+                result
+                    .recv_timeout(timeout)
+                    .unwrap_or_else(|_| Reply::error(ErrorCode::Timeout, "bridge hold timed out"))
+            }
+            Request::ReleaseBridge { bridge, ifindex } => {
+                if !sandbox_runtime::guard::anti_spoof::is_canonical_sandbox_bridge(&bridge) {
+                    return Reply::error(ErrorCode::InvalidRequest, "invalid sandbox bridge");
+                }
+                let (reply, result) = mpsc::sync_channel(1);
+                let timeout = Duration::from_secs(10);
+                if lock(&self.events)
+                    .send(Event::ReleaseBridge {
+                        bridge,
+                        ifindex,
+                        deadline: Instant::now() + timeout,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    return Reply::error(ErrorCode::Internal, "guard loop is unavailable");
+                }
+                result.recv_timeout(timeout).unwrap_or_else(|_| {
+                    Reply::error(ErrorCode::Timeout, "bridge release timed out")
                 })
             }
             Request::PushDeployment {
@@ -387,6 +440,10 @@ pub(super) trait Ops {
     fn set_link(&self, name: &str, up: bool) -> Result<()>;
     /// Pin a detached bridge out of subsequent guard classifications.
     fn mark_bridge_retiring(&self, name: &str) -> Result<()>;
+    /// Pause one bridge's admission before its ACL rules are rebuilt.
+    fn mark_bridge_holding(&self, name: &str) -> Result<()>;
+    /// Remove the holding mark (leaving a retiring mark untouched).
+    fn clear_bridge_holding(&self, name: &str) -> Result<()>;
 }
 
 pub(super) struct SystemOps;
@@ -633,6 +690,36 @@ impl Ops for SystemOps {
         );
         Ok(())
     }
+
+    fn mark_bridge_holding(&self, name: &str) -> Result<()> {
+        let output = tools::run(
+            "ip",
+            &["link", "set", "dev", name, "alias", HOLDING_BRIDGE_ALIAS],
+            None,
+            CHILD_TIMEOUT,
+        )?;
+        anyhow::ensure!(
+            output.success,
+            "cannot mark sandbox bridge holding: {}",
+            output.stderr_line()
+        );
+        Ok(())
+    }
+
+    fn clear_bridge_holding(&self, name: &str) -> Result<()> {
+        let output = tools::run(
+            "ip",
+            &["link", "set", "dev", name, "alias", ""],
+            None,
+            CHILD_TIMEOUT,
+        )?;
+        anyhow::ensure!(
+            output.success,
+            "cannot clear sandbox bridge holding mark: {}",
+            output.stderr_line()
+        );
+        Ok(())
+    }
 }
 
 const CONNTRACK_UNAVAILABLE: &str = "conntrack_unavailable";
@@ -640,19 +727,10 @@ const FOREIGN_RULE_WINDOW: Duration = Duration::from_secs(60);
 const FOREIGN_RULE_QUARANTINE_THRESHOLD: usize = 3;
 const MODIFIER_FRESHNESS: Duration = Duration::from_secs(15);
 const MAX_DEVICE_RACE_RETRIES: usize = 3;
-
-/// Bounded tolerance for a transient-shaped (rebuild-shaped) incomplete Incus
-/// ACL group on a canonical sandbox bridge with an attached tap. While a
-/// bridge is in this state it forwards nothing (excluded fail-closed:
-/// `missing_incus_acl`, drop-all netdev for its taps, not in
-/// `live_bridges`/the bridge gate). Only after this many fresh-snapshot
-/// rechecks — or [`REBUILD_MAX_WINDOW`], whichever comes first — does the
-/// daemon escalate to today's host quarantine (`foreign_rules_in_incus_table`),
-/// because a normal Incus ACL rebuild finishes well within one resync.
-const REBUILD_MAX_RETRIES: usize = MAX_DEVICE_RACE_RETRIES;
-/// Wall-clock cap for the same escalation: bounded by construction even if
-/// resyncs are triggered back-to-back by monitor events.
-const REBUILD_MAX_WINDOW: Duration = Duration::from_secs(30);
+/// How long one bridge stays held before normal classification resumes.
+/// Measured by the running guard instance: after a restart the clock
+/// starts at the first pass that sees the kernel mark.
+const HOLD_DURATION: Duration = Duration::from_secs(30);
 
 enum ApplyOutcome {
     Verified,
@@ -904,30 +982,12 @@ pub(super) struct Daemon {
     /// `fenced.json` BEFORE they go down). Brought back up only after a
     /// current healthy classification and a verified live table.
     fenced: Vec<SandboxLink>,
-    /// Canonical sandbox bridges currently excluded for a transient-shaped
-    /// (rebuild-shaped) incomplete Incus ACL group, with the first sighting,
-    /// the number of fresh-snapshot sightings and whether the escalation was
-    /// already logged. Fail-closed by construction: the bridge is missing from
-    /// `live_bridges`/`gateways` and its taps get drop-all `netdev` chains
-    /// while it is tracked here.
-    rebuilding_bridges: BTreeMap<String, RebuildingBridge>,
-}
-
-/// A canonical sandbox bridge whose Incus ACL group looked rebuilt-in-progress
-/// (transient-shaped incompleteness, no positively-foreign rule). Everything
-/// is bounded: after [`REBUILD_MAX_RETRIES`] failed fresh-snapshot rechecks —
-/// or [`REBUILD_MAX_WINDOW`] since `first_seen`, whichever comes first — the
-/// daemon escalates to today's host quarantine (`foreign_rules_in_incus_table`
-/// with fence and conntrack flush). The bridge itself is excluded fail-closed
-/// by the classification from the FIRST sighting, so nothing ever forwards
-/// through it while it is tracked here.
-#[derive(Debug, Clone)]
-struct RebuildingBridge {
-    first_seen: Instant,
-    /// Sightings so far (the first pass included), one per fresh snapshot.
-    retries: usize,
-    /// The host-quarantine escalation was already logged for this episode.
-    escalated: bool,
+    /// Bridges currently paused by an announced rebuild, with the
+    /// incarnation ifindex and this instance's hold deadline. A kernel
+    /// holding mark seen without a matching entry (a previous instance
+    /// held it, or this one restarted) is adopted with a fresh deadline
+    /// on the first pass that sees it.
+    held_bridges: std::collections::BTreeMap<String, (u64, Instant)>,
 }
 
 impl Daemon {
@@ -982,7 +1042,7 @@ impl Daemon {
             quarantine_recovered: true,
             quarantine_duration_ms: None,
             cleanup_error: None,
-            rebuilding_bridges: BTreeMap::new(),
+            held_bridges: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1024,36 +1084,6 @@ impl Daemon {
         }
     }
 
-    /// Escalation reason for a canonical sandbox bridge whose Incus ACL group
-    /// stayed transient-shaped incomplete past the bounded rebuild window:
-    /// today's host quarantine (`foreign_rules_in_incus_table`), fence and
-    /// conntrack flush included, because incompleteness that outlives a normal
-    /// rebuild is treated as tampering.
-    fn rebuilding_escalation_reason(path: &PathReport) -> String {
-        format!(
-            "{FOREIGN_INCUS_REASON}:{}",
-            path.rebuilding_incus_chains.join(",")
-        )
-    }
-
-    /// Whether any tracked rebuild-shaped incompleteness has exhausted its
-    /// bound: more than [`REBUILD_MAX_RETRIES`] fresh-snapshot rechecks after
-    /// the first sighting, or [`REBUILD_MAX_WINDOW`] elapsed since it was
-    /// first seen — whichever comes first. The per-bridge entries are updated
-    /// by `evaluate` on every pass; each `resync` attempt takes a fresh full
-    /// snapshot, so persistence across these retries is real, not a stale read.
-    fn rebuilding_bridges_exhausted(&self) -> bool {
-        self.rebuilding_bridges.values().any(|entry| {
-            // `entry.retries` counts sightings (the first pass included), so
-            // the rechecks completed so far are sightings minus one. The
-            // in-call recheck loop runs at most REBUILD_MAX_RETRIES extra
-            // attempts, so the bound must trip on the last of them (not one
-            // AFTER it, which no pass would ever reach).
-            entry.retries.saturating_sub(1) >= REBUILD_MAX_RETRIES
-                || Instant::now().saturating_duration_since(entry.first_seen) >= REBUILD_MAX_WINDOW
-        })
-    }
-
     /// Classify the CURRENT node. `Ok` only when forwarding may be admitted.
     /// The packet path is classified first, so every later refusal knows
     /// whether the quarantine table alone can cut running traffic.
@@ -1061,6 +1091,20 @@ impl Daemon {
         &mut self,
         deployment: &Source,
     ) -> Result<(GuardInputs, PathReport, Vec<Ipv4Net>), Box<Refusal>> {
+        if self.expire_holds() {
+            // A hold just ended: drop the kernel mark before classifying,
+            // so this same pass already applies normal classification (an
+            // expired hold with incomplete rules quarantines as today).
+            self.sweep_holding_marks();
+        }
+        // Adopt holding marks this instance does not have in its own hold
+        // table (a previous instance held it, or this one restarted): the
+        // bridge stays cut and the hold expires from the first pass this
+        // instance sees the mark.
+        let adopted = self.adopt_holding_marks();
+        if adopted {
+            self.sweep_stale_marks();
+        }
         if let Some(name) = self.monitor_failed {
             // Without the monitors a redirect installed between passes goes
             // unseen: the path is not established.
@@ -1098,78 +1142,12 @@ impl Daemon {
             }
         }
         for chain in &path.detached_incus_chains {
-            tracing::debug!(%chain, "tolerating incomplete Incus ACL for a detached sandbox bridge");
+            tracing::debug!(%chain, "tolerating incomplete Incus ACL for portless sandbox bridge");
         }
-        // A canonical sandbox bridge with an attached tap whose ACL group is
-        // transient-shaped incomplete (Incus `NetworkClear` + rebuild): never
-        // quarantine on this snapshot alone. Track the finding per bridge and
-        // tolerate the pass — the affected bridge is ALREADY cut fail-closed
-        // by this classification (excluded with `missing_incus_acl`: not in
-        // `live_bridges`/`gateways`, drop-all `netdev` for its taps), so only
-        // that bridge forwards nothing while survivors stay live. Require a
-        // FRESH full snapshot (the retry loop in `resync`) to re-report the
-        // same incompleteness — links and ruleset are captured together, so a
-        // tap that only just appeared cannot skew the classification — and
-        // escalate to today's host quarantine (fence + conntrack) only when
-        // the incompleteness persists beyond the bounded retries/window.
-        // Anything positively-foreign is in `foreign_incus_chains` and
-        // quarantines immediately below. Nothing is filtered by bridge name:
-        // the shape alone decides.
-        let mut rebuilding_retries: BTreeMap<String, usize> = BTreeMap::new();
-        if !path.rebuilding_incus_chains.is_empty() {
-            let now = Instant::now();
-            let mut bridges: BTreeSet<String> = BTreeSet::new();
-            for chain in &path.rebuilding_incus_chains {
-                // `inet/incus/<kind>.<bridge>`
-                if let Some((_, bridge)) = chain.rsplit_once('.') {
-                    bridges.insert(bridge.to_string());
-                }
-            }
-            for bridge in &bridges {
-                let chains = path.rebuilding_incus_chains.join(",");
-                let tap_attached = path.anti_spoof.iter().any(|p| &p.bridge == bridge);
-                let entry = self
-                    .rebuilding_bridges
-                    .entry(bridge.clone())
-                    .or_insert_with(|| {
-                        // Warn once per transition into the suspect state.
-                        tracing::warn!(
-                            bridge = %bridge,
-                            chains = %chains,
-                            tap_attached,
-                            retries = 0usize,
-                            "sandbox bridge Incus ACL group looks like a rebuild in \
-                             progress; bridge stays cut, re-checking with a fresh snapshot"
-                        );
-                        RebuildingBridge {
-                            first_seen: now,
-                            retries: 0,
-                            escalated: false,
-                        }
-                    });
-                entry.retries = entry.retries.saturating_add(1);
-                if entry.retries > 1 {
-                    tracing::debug!(
-                        bridge = %bridge,
-                        chains = %chains,
-                        tap_attached,
-                        retries = entry.retries - 1,
-                        elapsed_ms =
-                            now.saturating_duration_since(entry.first_seen).as_millis() as u64,
-                        "sandbox bridge Incus ACL group still incomplete after recheck; \
-                         bridge stays cut"
-                    );
-                }
-                rebuilding_retries.insert(bridge.clone(), entry.retries);
-            }
-            // Forget bridges whose incompleteness is gone this pass.
-            self.rebuilding_bridges
-                .retain(|bridge, _| rebuilding_retries.contains_key(bridge));
-        } else {
-            self.rebuilding_bridges.clear();
+        for chain in &path.held_incus_chains {
+            tracing::debug!(%chain, "tolerating incomplete Incus ACL for held sandbox bridge");
         }
         if !path.foreign_incus_chains.is_empty() {
-            self.rebuilding_bridges.clear();
             return Err(Box::new(Refusal {
                 reason: format!(
                     "{FOREIGN_INCUS_REASON}:{}",
@@ -1179,26 +1157,6 @@ impl Daemon {
                 report: Some(path),
                 path_established: false,
             }));
-        }
-        if !path.rebuilding_incus_chains.is_empty() {
-            // The affected bridges are already cut fail-closed by the
-            // classification (excluded with `missing_incus_acl`, drop-all
-            // netdev), and `resync` re-checks these with fresh snapshots,
-            // escalating to the host quarantine once the bound is exhausted —
-            // no conntrack is flushed either way. But a rebuilding pass
-            // returns `Ok` THROUGH the shared gates below: an active
-            // foreign-rule tamper cooldown, an unusable deny source or a
-            // missing conntrack capability must refuse fail-closed exactly as
-            // a healthy pass does (an early `Ok` here would admit survivors
-            // during the cooldown and with `source.last_valid = None`).
-            // Warn on the transitions only (first sighting, escalation), not
-            // every pass.
-            let retries = rebuilding_retries.values().copied().max().unwrap_or(0);
-            tracing::debug!(
-                chains = %path.rebuilding_incus_chains.join(","),
-                retries,
-                "tolerating incomplete Incus ACL group on excluded sandbox bridge(s)"
-            );
         }
         if let Some((until, reason)) = self.foreign_rule_quarantine.clone()
             && Instant::now() < until
@@ -1284,6 +1242,9 @@ impl Daemon {
             let detached = current_report
                 .map(|r| r.detached_incus_chains.clone())
                 .unwrap_or_default();
+            let held_chains = current_report
+                .map(|r| r.held_incus_chains.clone())
+                .unwrap_or_default();
             tracing::error!(
                 %reason,
                 quarantines_total = self.quarantines_total,
@@ -1298,6 +1259,7 @@ impl Daemon {
                     .collect::<Vec<_>>()
                     .join(","),
                 detached_incus_chains = %detached.join(","),
+                held_incus_chains = %held_chains.join(","),
                 "guard quarantine: sandbox forwarding cut"
             );
             // Every quarantine entry owes a crash-durable cleanup covering the
@@ -1745,6 +1707,12 @@ impl Daemon {
             anyhow::ensure!(Instant::now() < deadline, "bridge retirement expired");
             self.ops.mark_bridge_retiring(bridge)?;
         }
+        self.verify_bridge_cut(bridge)
+    }
+
+    /// After a resync driven by a mark change, confirm the bridge is out
+    /// of both admission gates in the verified installed table.
+    fn verify_bridge_cut(&mut self, bridge: &str) -> Result<()> {
         self.resync(false);
         let cut = self
             .last_applied
@@ -1765,6 +1733,140 @@ impl Daemon {
         self.ops.readback_bridge_gate(&cut.anti_spoof)
     }
 
+    /// Pause one bridge before the runtime asks Incus to rebuild its ACL
+    /// rules. Unlike retirement an attached port is allowed: the verified
+    /// cut below drops it at L2/L3 while the rebuild runs, and nothing can
+    /// open a connection that the restored ACL would then carry. The
+    /// kernel mark survives a guard restart; this instance times the hold
+    /// from the mark (see `expire_holds`).
+    fn hold_bridge(&mut self, bridge: &str, ifindex: Option<u64>, deadline: Instant) -> Result<()> {
+        let listing = self.ops.links()?;
+        let links = sandbox_links(&listing).map_err(anyhow::Error::msg)?;
+        if let Some(current) = links.iter().find(|link| link.bridge && link.name == bridge) {
+            anyhow::ensure!(Some(current.ifindex) == ifindex, "sandbox bridge changed");
+            anyhow::ensure!(
+                listing
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|link| link["ifname"] == bridge
+                        && link
+                            .pointer("/linkinfo/info_kind")
+                            .is_some_and(|kind| kind == "bridge")),
+                "sandbox network link is not a bridge"
+            );
+            anyhow::ensure!(Instant::now() < deadline, "bridge hold expired");
+            self.ops.mark_bridge_holding(bridge)?;
+            self.held_bridges.insert(
+                bridge.to_string(),
+                (current.ifindex, Instant::now() + HOLD_DURATION),
+            );
+        }
+        // An already-gone bridge (or an ifindex mismatch on a replaced one)
+        // answers nothing to hold: the classification sees no live bridge.
+        self.verify_bridge_cut(bridge)
+    }
+
+    /// End a hold early. Best-effort for the caller: the classification
+    /// after the mark is gone re-admits the bridge only when its complete
+    /// ACL group is present, so a lost release just waits out the hold.
+    fn release_bridge(&mut self, bridge: &str, ifindex: Option<u64>, deadline: Instant) {
+        let Ok(listing) = self.ops.links() else {
+            return;
+        };
+        let Ok(links) = sandbox_links(&listing).map_err(anyhow::Error::msg) else {
+            return;
+        };
+        if let Some(current) = links.iter().find(|link| link.bridge && link.name == bridge) {
+            // A replaced bridge (fresh ifindex) is a different incarnation:
+            // its mark was left by the old bridge and the new one holds
+            // nothing. The mark stays until the bridge goes away.
+            if Some(current.ifindex) != ifindex {
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            let _ = self.ops.clear_bridge_holding(bridge);
+        }
+        self.held_bridges.remove(bridge);
+        let _ = self.verify_bridge_cut(bridge);
+    }
+
+    /// Expire holds past this instance's deadline (`true` when one ended).
+    /// Adoption is implicit: a holding mark whose map entry is missing
+    /// (previous instance, or this one restarted) times out from the first
+    /// pass this instance sees it, so a guard restart still expires.
+    fn expire_holds(&mut self) -> bool {
+        let mut expired = Vec::new();
+        self.held_bridges.retain(|bridge, (_, until)| {
+            if Instant::now() >= *until {
+                expired.push(bridge.clone());
+                false
+            } else {
+                true
+            }
+        });
+        !expired.is_empty()
+    }
+
+    /// Every canonical sandbox bridge carrying the kernel holding mark.
+    fn marked_holding_bridges(&self) -> Vec<(String, u64)> {
+        let Ok(listing) = self.ops.links() else {
+            return Vec::new();
+        };
+        let Ok(links) = sandbox_links(&listing).map_err(|_| ()) else {
+            return Vec::new();
+        };
+        let Some(items) = listing.as_array() else {
+            return Vec::new();
+        };
+        links
+            .iter()
+            .filter(|l| l.bridge)
+            .filter(|l| {
+                items
+                    .iter()
+                    .any(|item| item["ifname"] == l.name && item["ifalias"] == HOLDING_BRIDGE_ALIAS)
+            })
+            .map(|l| (l.name.clone(), l.ifindex))
+            .collect()
+    }
+
+    /// Enter unknown kernel holding marks into this instance's hold table
+    /// with a fresh deadline (`true` when one was adopted).
+    fn adopt_holding_marks(&mut self) -> bool {
+        let mut adopted = false;
+        for (bridge, ifindex) in self.marked_holding_bridges() {
+            adopted |= self
+                .held_bridges
+                .insert(bridge.clone(), (ifindex, Instant::now() + HOLD_DURATION))
+                .is_none();
+        }
+        adopted
+    }
+
+    /// Clear expired holding marks in the kernel. Best-effort: a failed
+    /// clear leaves the bridge excluded until the mark goes away.
+    fn sweep_holding_marks(&mut self) {
+        for (bridge, _) in self.marked_holding_bridges() {
+            let _ = self.ops.clear_bridge_holding(&bridge);
+        }
+    }
+
+    /// Drop hold-table entries whose kernel mark is already gone (a
+    /// replacement bridge without the mark, or another actor cleared it):
+    /// without this a foreign incarnation's entry would keep a dead hold.
+    fn sweep_stale_marks(&mut self) {
+        let marked: std::collections::BTreeSet<String> = self
+            .marked_holding_bridges()
+            .into_iter()
+            .map(|(bridge, _)| bridge)
+            .collect();
+        self.held_bridges
+            .retain(|bridge, _| marked.contains(bridge));
+    }
+
     /// One pass. `renew` forces an apply (periodic dead-man renewal).
     pub(super) fn resync(&mut self, renew: bool) {
         self.refresh_root();
@@ -1781,47 +1883,10 @@ impl Daemon {
                     refusal.report,
                 ),
                 Ok((inputs, path, node4)) => {
-                    // A transient-shaped incomplete Incus ACL group (an Incus
-                    // ACL rebuild in progress) is tolerated fail-closed only
-                    // for a bounded number of passes: every pass here takes a
-                    // FRESH full snapshot (links + ruleset together, no
-                    // tap-presence skew), so persistence means the rebuild
-                    // never finished — escalate to the host quarantine.
-                    if !path.rebuilding_incus_chains.is_empty()
-                        && self.rebuilding_bridges_exhausted()
-                    {
-                        for (bridge, entry) in &self.rebuilding_bridges {
-                            if !entry.escalated {
-                                // Error once per escalation transition.
-                                tracing::error!(
-                                    bridge = %bridge,
-                                    chains = %path.rebuilding_incus_chains.join(","),
-                                    retries = entry.retries.saturating_sub(1),
-                                    elapsed_ms = Instant::now()
-                                        .saturating_duration_since(entry.first_seen)
-                                        .as_millis() as u64,
-                                    "incomplete Incus ACL group on a sandbox bridge \
-                                     persisted past the rebuild window; quarantining the \
-                                     host fail-closed"
-                                );
-                            }
-                        }
-                        for entry in self.rebuilding_bridges.values_mut() {
-                            entry.escalated = true;
-                        }
-                        let reason = Self::rebuilding_escalation_reason(&path);
-                        let quarantined = self.quarantine(reason, Some(inputs), false, Some(&path));
-                        self.publish(Some(quarantined), Some(path), &deployment);
-                        return;
-                    }
-                    // A rebuild-shaped incompleteness still within its bound:
-                    // after applying this pass fail-closed, take a FRESH
-                    // snapshot in this call (the RetryDeviceRace pattern).
-                    let still_rebuilding = !path.rebuilding_incus_chains.is_empty();
                     match self.admit(
-                        inputs.clone(),
+                        inputs,
                         &path,
-                        node4.clone(),
+                        node4,
                         renew,
                         attempt < MAX_DEVICE_RACE_RETRIES,
                     ) {
@@ -1832,27 +1897,7 @@ impl Daemon {
                             );
                             continue;
                         }
-                        AdmitResult::Done(Some(q)) => (Some(q), Some(path)),
-                        // Verified admit while a bridge is rebuild-shaped
-                        // incomplete: re-check with a fresh snapshot NOW
-                        // instead of waiting for the next monitor event /
-                        // periodic backstop (a millisecond rebuild would
-                        // otherwise leave the sandbox cut for seconds). The
-                        // pass above already cut the bridge fail-closed; the
-                        // next pass exits via the exhausted bound above
-                        // (host quarantine) or re-admits once complete.
-                        AdmitResult::Done(None)
-                            if still_rebuilding
-                                && !self.rebuilding_bridges_exhausted()
-                                && attempt < MAX_DEVICE_RACE_RETRIES =>
-                        {
-                            tracing::debug!(
-                                attempt = attempt + 1,
-                                "sandbox bridge ACL group still rebuilding; re-checking with a fresh snapshot"
-                            );
-                            continue;
-                        }
-                        AdmitResult::Done(None) => (None, Some(path)),
+                        AdmitResult::Done(q) => (q, Some(path)),
                     }
                 }
             };
@@ -2432,7 +2477,9 @@ pub fn run() -> Result<()> {
         let mut retirements = Vec::new();
         let events = tools::coalesce(&rx, wait, Duration::from_millis(100), |event| match event {
             Event::MonitorDied(name) => Some(name),
-            retirement @ Event::RetireBridge { .. } => {
+            retirement @ (Event::RetireBridge { .. }
+            | Event::HoldBridge { .. }
+            | Event::ReleaseBridge { .. }) => {
                 retirements.push(retirement);
                 None
             }
@@ -2453,18 +2500,41 @@ pub fn run() -> Result<()> {
             }
         }
         for retirement in retirements {
-            if let Event::RetireBridge {
-                bridge,
-                ifindex,
-                deadline,
-                reply,
-            } = retirement
-            {
-                let result = match daemon.retire_bridge(&bridge, ifindex, deadline) {
-                    Ok(()) => Reply::BridgeRetired {},
-                    Err(err) => Reply::error(ErrorCode::Internal, err.to_string()),
-                };
-                let _ = reply.send(result);
+            match retirement {
+                Event::RetireBridge {
+                    bridge,
+                    ifindex,
+                    deadline,
+                    reply,
+                } => {
+                    let result = match daemon.retire_bridge(&bridge, ifindex, deadline) {
+                        Ok(()) => Reply::BridgeRetired {},
+                        Err(err) => Reply::error(ErrorCode::Internal, err.to_string()),
+                    };
+                    let _ = reply.send(result);
+                }
+                Event::HoldBridge {
+                    bridge,
+                    ifindex,
+                    deadline,
+                    reply,
+                } => {
+                    let result = match daemon.hold_bridge(&bridge, ifindex, deadline) {
+                        Ok(()) => Reply::BridgeHeld {},
+                        Err(err) => Reply::error(ErrorCode::Internal, err.to_string()),
+                    };
+                    let _ = reply.send(result);
+                }
+                Event::ReleaseBridge {
+                    bridge,
+                    ifindex,
+                    deadline,
+                    reply,
+                } => {
+                    daemon.release_bridge(&bridge, ifindex, deadline);
+                    let _ = reply.send(Reply::BridgeReleased {});
+                }
+                _ => {}
             }
         }
         if daemon.has_monitor_failure() {
