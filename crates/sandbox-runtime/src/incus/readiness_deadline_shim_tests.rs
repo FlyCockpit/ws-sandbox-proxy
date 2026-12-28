@@ -128,7 +128,9 @@ impl Rig {
     fn fault(&self, borrow: &str, target: &str) {
         self.control("borrow", borrow);
         self.control("target", target);
-        self.control("leave-ms", "250");
+        // Time left for the target's process to start: a loaded CI runner needs
+        // more than 250 ms. A renewed bound (6 s) still overruns SLACK clearly.
+        self.control("leave-ms", "1500");
     }
 
     fn run(&self) -> (RuntimeError, Duration, u128) {
