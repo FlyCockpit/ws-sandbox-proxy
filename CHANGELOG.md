@@ -4,13 +4,30 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+## 1.8.2 - 2026-12-28
+
 ### Upgrade notes
 
+- **Coordinated upgrade (host relay): upgrade the server and every host daemon together.** A 1.8.2 server refuses workload registration from older daemons until they are updated to `1.8.2`. Upgrade the server first, then update every enrolled host (`curl ... /install.sh | sh`, then `wssp host service install` or `systemctl --user reload wssp-host`), and then reinstall the guard on Incus hosts (next note).
 - **Incus hosts: reinstall the guard (`sudo wssp host guard install --daemon-user <user>`) to pick up this fix.** The DNS-policy refresh now asks the guard to hold one sandbox bridge before it makes Incus rebuild that bridge's ACL rules; an older installed guard answers the new requests as malformed and the refresh continues without the hold, keeping the previous (quarantine-prone) behavior.
+- The server applies one additive database migration (two indexes on the sign-in tables). A 1.8.1 server still starts on the migrated database.
 
 ### Security
 
 - The egress guard no longer quarantines a whole Incus host while wssp publishes a changed DNS policy. When an allowed domain's addresses change, the `raw.dnsmasq` PATCH makes Incus rebuild the sandbox bridge's ACL rules one chain at a time; the guard used to read the half-built rules as foreign-rule tampering and cut every sandbox on the node. wssp now asks the guard to pause only that bridge (verified cut: not admitted, tap drop-all, bridge gate read back), publishes, and releases the bridge when the rules are complete. The hold also closes the window in which the sandbox could open a connection the restored ACL would then carry. A hold that is not released (the publication failed) expires by itself after 30 s, missing chains on a held bridge are never foreign but a genuinely foreign rule on it still quarantines at once, and a failed hold aborts the publication before the rebuild starts.
+- Changing a password now deletes the account's unspent password-reset links that were sent before the change.
+- Password-reset and verification emails are sent in the background, so response times no longer reveal whether an address has an account.
+
+### Changed
+
+- A host now allows 16 file transfers at once (was 4), 8 per creator. The byte limits did not change. A refusal names the limit that was reached.
+- The guard records why it quarantined a sandbox and how long the cut lasted, and `wssp host guard status` reports it.
+- Refreshed npm and Cargo dependencies within the release-age policy.
+
+### Fixed
+
+- The login proxy accepts a different login on a reused connection.
+- The server waits for the database before its start-up work, so a slow database no longer breaks the first start.
 
 ## 1.8.1 - 2026-12-17
 
