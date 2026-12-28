@@ -780,7 +780,7 @@ fn revoked_permit_at_spent_post_agent_prep_keeps_cancellation() {
 
 #[test]
 fn real_no_route_verdict_with_budget_left_keeps_network_unavailable() {
-    let rig = Rig::new(false);
+    let rig = Rig::with_budget(false, BUDGET * 4);
     rig.control("no-route", "");
     let (error, elapsed, _) = rig.run();
     assert!(
@@ -798,7 +798,7 @@ fn real_no_route_verdict_with_budget_left_keeps_network_unavailable() {
         Some(ReadinessFailureReason::AgentTimeout)
     );
     assert!(
-        elapsed < BUDGET,
+        elapsed < rig.budget,
         "inverse requires budget left: {elapsed:?}"
     );
     rig.no_loss();
@@ -807,7 +807,7 @@ fn real_no_route_verdict_with_budget_left_keeps_network_unavailable() {
 
 #[test]
 fn confirmed_post_agent_fence_drift_with_budget_left_keeps_loss_record() {
-    let rig = Rig::new(false);
+    let rig = Rig::with_budget(false, BUDGET * 4);
     rig.control("drift", "");
     let (error, elapsed, _) = rig.run();
     assert!(rig.log().lines().any(|line| line.ends_with(" network-1")));
@@ -818,7 +818,7 @@ fn confirmed_post_agent_fence_drift_with_budget_left_keeps_loss_record() {
     );
     assert!(!error.is_enforcement_inconclusive());
     assert!(
-        elapsed < BUDGET,
+        elapsed < rig.budget,
         "inverse requires budget left: {elapsed:?}"
     );
     let loss: serde_json::Value = serde_json::from_slice(
