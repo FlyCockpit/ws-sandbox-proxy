@@ -744,7 +744,7 @@ pub struct IncusClient {
     pub host_routes: Option<Vec<(u32, u8)>>,
     /// Test override for the attached-port check the DNS publication's
     /// bridge hold consults: `Some(set)` answers from it, `None` reads
-    /// `/sys/class/net/*/master`.
+    /// `/sys/class/net/<bridge>/brif`.
     #[cfg(test)]
     pub(crate) attached_ports: Option<std::collections::BTreeSet<String>>,
     /// Test override for egress domain resolution. `None` uses the bounded

@@ -1091,20 +1091,9 @@ impl Daemon {
         &mut self,
         deployment: &Source,
     ) -> Result<(GuardInputs, PathReport, Vec<Ipv4Net>), Box<Refusal>> {
-        if self.expire_holds() {
-            // A hold just ended: drop the kernel mark before classifying,
-            // so this same pass already applies normal classification (an
-            // expired hold with incomplete rules quarantines as today).
-            self.sweep_holding_marks();
-        }
-        // Adopt holding marks this instance does not have in its own hold
-        // table (a previous instance held it, or this one restarted): the
-        // bridge stays cut and the hold expires from the first pass this
-        // instance sees the mark.
-        let adopted = self.adopt_holding_marks();
-        if adopted {
-            self.sweep_stale_marks();
-        }
+        // Before classifying: an expired hold is classified normally in this
+        // same pass (incomplete rules then quarantine as today).
+        self.refresh_holds();
         if let Some(name) = self.monitor_failed {
             // Without the monitors a redirect installed between passes goes
             // unseen: the path is not established.
@@ -1738,7 +1727,7 @@ impl Daemon {
     /// cut below drops it at L2/L3 while the rebuild runs, and nothing can
     /// open a connection that the restored ACL would then carry. The
     /// kernel mark survives a guard restart; this instance times the hold
-    /// from the mark (see `expire_holds`).
+    /// from the mark (see `refresh_holds`).
     fn hold_bridge(&mut self, bridge: &str, ifindex: Option<u64>, deadline: Instant) -> Result<()> {
         let listing = self.ops.links()?;
         let links = sandbox_links(&listing).map_err(anyhow::Error::msg)?;
@@ -1793,78 +1782,46 @@ impl Daemon {
         let _ = self.verify_bridge_cut(bridge);
     }
 
-    /// Expire holds past this instance's deadline (`true` when one ended).
-    /// Adoption is implicit: a holding mark whose map entry is missing
-    /// (previous instance, or this one restarted) times out from the first
-    /// pass this instance sees it, so a guard restart still expires.
-    fn expire_holds(&mut self) -> bool {
-        let mut expired = Vec::new();
-        self.held_bridges.retain(|bridge, (_, until)| {
-            if Instant::now() >= *until {
-                expired.push(bridge.clone());
-                false
-            } else {
-                true
-            }
-        });
-        !expired.is_empty()
-    }
-
-    /// Every canonical sandbox bridge carrying the kernel holding mark.
-    fn marked_holding_bridges(&self) -> Vec<(String, u64)> {
-        let Ok(listing) = self.ops.links() else {
-            return Vec::new();
-        };
-        let Ok(links) = sandbox_links(&listing).map_err(|_| ()) else {
-            return Vec::new();
-        };
-        let Some(items) = listing.as_array() else {
-            return Vec::new();
-        };
-        links
-            .iter()
-            .filter(|l| l.bridge)
-            .filter(|l| {
-                items
-                    .iter()
-                    .any(|item| item["ifname"] == l.name && item["ifalias"] == HOLDING_BRIDGE_ALIAS)
-            })
-            .map(|l| (l.name.clone(), l.ifindex))
-            .collect()
-    }
-
-    /// Enter unknown kernel holding marks into this instance's hold table
-    /// with a fresh deadline (`true` when one was adopted).
-    fn adopt_holding_marks(&mut self) -> bool {
-        let mut adopted = false;
-        for (bridge, ifindex) in self.marked_holding_bridges() {
-            adopted |= self
-                .held_bridges
-                .insert(bridge.clone(), (ifindex, Instant::now() + HOLD_DURATION))
-                .is_none();
-        }
-        adopted
-    }
-
-    /// Clear expired holding marks in the kernel. Best-effort: a failed
-    /// clear leaves the bridge excluded until the mark goes away.
-    fn sweep_holding_marks(&mut self) {
-        for (bridge, _) in self.marked_holding_bridges() {
-            let _ = self.ops.clear_bridge_holding(&bridge);
-        }
-    }
-
-    /// Drop hold-table entries whose kernel mark is already gone (a
-    /// replacement bridge without the mark, or another actor cleared it):
-    /// without this a foreign incarnation's entry would keep a dead hold.
-    fn sweep_stale_marks(&mut self) {
-        let marked: std::collections::BTreeSet<String> = self
-            .marked_holding_bridges()
+    /// Every canonical sandbox bridge carrying the kernel holding mark, with
+    /// its ifindex.
+    fn marked_holding_bridges(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        let listing = self.ops.links()?;
+        let links = sandbox_links(&listing).map_err(anyhow::Error::msg)?;
+        let marked: std::collections::BTreeSet<&str> = listing
+            .as_array()
             .into_iter()
-            .map(|(bridge, _)| bridge)
+            .flatten()
+            .filter(|item| item["ifalias"] == HOLDING_BRIDGE_ALIAS)
+            .filter_map(|item| item["ifname"].as_str())
             .collect();
+        Ok(links
+            .iter()
+            .filter(|link| link.bridge && marked.contains(link.name.as_str()))
+            .map(|link| (link.name.clone(), link.ifindex))
+            .collect())
+    }
+
+    /// Bring the hold table in line with the kernel marks and end the holds
+    /// that are due. A mark without an entry for that incarnation (an earlier
+    /// guard instance set it) starts its 30 s now; a known hold keeps its
+    /// deadline. Only the due bridge's own mark is cleared; if that fails,
+    /// the bridge stays cut and the next pass tries again.
+    fn refresh_holds(&mut self) {
+        let Ok(marked) = self.marked_holding_bridges() else {
+            return;
+        };
         self.held_bridges
-            .retain(|bridge, _| marked.contains(bridge));
+            .retain(|bridge, (ifindex, _)| marked.get(bridge) == Some(ifindex));
+        let now = Instant::now();
+        for (bridge, ifindex) in marked {
+            let (_, until) = *self
+                .held_bridges
+                .entry(bridge.clone())
+                .or_insert((ifindex, now + HOLD_DURATION));
+            if now >= until && self.ops.clear_bridge_holding(&bridge).is_ok() {
+                self.held_bridges.remove(&bridge);
+            }
+        }
     }
 
     /// One pass. `renew` forces an apply (periodic dead-man renewal).

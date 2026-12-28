@@ -4889,10 +4889,10 @@ impl IncusClient {
     /// a connection the restored ACL would then carry. wssp starts every
     /// such rebuild, so it first asks the guard to hold the bridge (cut,
     /// verified) — never sent before the hold is confirmed — and releases
-    /// it when the publication is settled. Time spent on the hold counts
-    /// against the publication budget. On a PATCH whose outcome is unknown
-    /// (timeout) the hold is left to its own 30 s expiry, because Incus may
-    /// still be working on the bridge.
+    /// it once the publication is confirmed. Time spent on the hold counts
+    /// against the publication budget. After any failure the hold is left to
+    /// its own 30 s expiry (or the retry's release), because Incus may still
+    /// be working on the bridge.
     pub(crate) fn publish_dnsmasq_config_within(
         &self,
         network_name: &str,
@@ -4927,16 +4927,10 @@ impl IncusClient {
         }
         let result =
             self.publish_dnsmasq_config_within_held(network_name, content, remaining_budget);
-        if release {
-            let unknown = matches!(
-                result.as_ref().err().map(|err| err.code),
-                Some(SandboxErrorCode::Timeout | SandboxErrorCode::UnknownOutcome)
-            );
-            if !unknown {
-                // Best-effort: a lost release is answered by the guard's
-                // own 30 s hold expiry, which restores classification.
-                let _ = self.guard_probe.release_bridge(network_name);
-            }
+        if release && result.is_ok() {
+            // Best-effort: a lost release is answered by the guard's own
+            // 30 s hold expiry, which restores classification.
+            let _ = self.guard_probe.release_bridge(network_name);
         }
         result
     }
@@ -4982,21 +4976,13 @@ impl IncusClient {
     }
 
     /// Whether the sandbox bridge currently has an attached port (its tap
-    /// enslaved). Absent bridge: no port either.
+    /// enslaved).
     fn bridge_has_attached_port(&self, network_name: &str) -> bool {
         #[cfg(test)]
         if let Some(ports) = &self.attached_ports {
             return ports.contains(network_name);
         }
-        std::fs::read_dir("/sys/class/net")
-            .map(|entries| {
-                entries.filter_map(Result::ok).any(|entry| {
-                    std::fs::read_to_string(entry.path().join("master"))
-                        .map(|master| master.trim() == network_name)
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(false)
+        bridge_has_port(std::path::Path::new("/sys/class/net"), network_name)
     }
 
     /// One DNS-policy refresh for one sandbox: re-resolve every allowlisted
@@ -5720,6 +5706,17 @@ fn record_commit_owed(record: &DnsRevocationRecord) -> bool {
             .pending
             .iter()
             .any(|pending| pending.kind == PendingKind::FenceRelease)
+}
+
+/// Whether a bridge has a port, from its `brif` directory under `sys_net`
+/// (`/sys/class/net/<port>/master` is a symlink, not a readable file). An
+/// absent bridge has none; an unreadable one counts as having a port, so the
+/// guard is asked to hold it.
+pub(crate) fn bridge_has_port(sys_net: &std::path::Path, bridge: &str) -> bool {
+    match std::fs::read_dir(sys_net.join(bridge).join("brif")) {
+        Ok(mut ports) => ports.next().is_some(),
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// SHA-256 (hex) of a `raw.dnsmasq` body: the identity an uncommitted

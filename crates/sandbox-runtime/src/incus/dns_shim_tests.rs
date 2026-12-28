@@ -3314,6 +3314,29 @@ fn publication_holds_the_bridge_before_the_patch_and_releases_after() {
     );
 }
 
+/// The attached-port check reads the kernel's own layout: `brif` lists the
+/// ports, and a port's `master` is a symlink to the bridge directory.
+#[test]
+fn an_attached_port_is_read_from_the_bridge_port_directory() {
+    let sys = std::env::temp_dir().join(format!("wssp-brif-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sys);
+    let has_port = |bridge: &str| super::dns::bridge_has_port(&sys, bridge);
+    assert!(!has_port("wsn-a"), "an absent bridge has no port");
+    fs::create_dir_all(sys.join("wsn-a/brif")).unwrap();
+    assert!(!has_port("wsn-a"), "a bridge without a port");
+    fs::create_dir_all(sys.join("tap-a")).unwrap();
+    std::os::unix::fs::symlink("../wsn-a", sys.join("tap-a/master")).unwrap();
+    std::os::unix::fs::symlink("../../tap-a/brport", sys.join("wsn-a/brif/tap-a")).unwrap();
+    assert!(has_port("wsn-a"));
+    fs::create_dir_all(sys.join("wsn-b")).unwrap();
+    fs::write(sys.join("wsn-b/brif"), "").unwrap();
+    assert!(
+        has_port("wsn-b"),
+        "an unreadable port list asks for the hold"
+    );
+    fs::remove_dir_all(&sys).unwrap();
+}
+
 /// Time spent on the hold counts against the caller's publication budget:
 /// a hold slower than the remaining budget leaves no room for the PATCH,
 /// which then times out instead of publishing against a lapsed grant.

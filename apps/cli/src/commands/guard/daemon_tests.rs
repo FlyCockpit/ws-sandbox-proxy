@@ -2403,7 +2403,7 @@ fn guard_restart_during_a_hold_keeps_the_cut_and_expires() {
         })
         .collect();
 
-    // Restart: the new instance adopts the mark from the kernel alias. from the first pass and
+    // Restart: the new instance adopts the mark from the kernel alias on the first pass and
     // keeps the bridge excluded (incomplete rules, but held).
     let mut restarted = rig_with(&ops, Some(PolicyContent::default()), |_| {});
     restarted.daemon.resync(true);
@@ -2486,11 +2486,74 @@ fn late_hold_or_release_for_a_replaced_bridge_does_nothing() {
         ops.host().holding.contains(bridge),
         "a stale release must not clear a different incarnation's mark"
     );
-    // And the guard's own hold table still expires it.
+    // The next pass starts the new incarnation's own 30 s, which then ends.
+    rig.daemon.resync(false);
+    assert!(ops.host().holding.contains(bridge));
+    let ifindex = ifindex + 100;
     let (_, until) = rig.daemon.held_bridges.get(bridge).copied().unwrap();
     rig.daemon
         .held_bridges
         .insert(bridge.to_string(), (ifindex, until - HOLD_DURATION));
     rig.daemon.resync(false);
     assert!(!ops.host().holding.contains(bridge), "expiry sweeps it");
+}
+
+/// The periodic passes never extend a hold: a lost release ends 30 s after
+/// the hold began.
+#[test]
+fn passes_during_a_hold_keep_its_deadline() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = link_ifindex(&ops, bridge);
+    let soon = || Instant::now() + Duration::from_secs(5);
+    rig.daemon
+        .hold_bridge(bridge, Some(ifindex), soon())
+        .unwrap();
+    let held = rig.daemon.held_bridges.get(bridge).copied();
+    assert!(held.is_some());
+    rig.daemon.resync(true);
+    rig.daemon.resync(false);
+    assert_eq!(rig.daemon.held_bridges.get(bridge).copied(), held);
+}
+
+/// One bridge's hold ending, or its bridge going away, leaves another
+/// bridge's hold alone.
+#[test]
+fn an_ended_hold_leaves_other_holds_alone() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let (due, active) = (LIVE[0], LIVE[1]);
+    let soon = || Instant::now() + Duration::from_secs(5);
+    for bridge in [due, active] {
+        let ifindex = link_ifindex(&ops, bridge);
+        rig.daemon
+            .hold_bridge(bridge, Some(ifindex), soon())
+            .unwrap();
+    }
+    let (ifindex, until) = rig.daemon.held_bridges.get(due).copied().unwrap();
+    rig.daemon
+        .held_bridges
+        .insert(due.to_string(), (ifindex, until - HOLD_DURATION));
+    rig.daemon.resync(false);
+    assert!(!ops.host().holding.contains(due), "the due hold ended");
+    assert!(ops.host().holding.contains(active), "the other hold stays");
+    assert!(ops.live().iter().any(|bridge| bridge == due));
+    assert!(!ops.live().iter().any(|bridge| bridge == active));
+
+    // The held bridge is deleted without a release: its entry goes too.
+    ops.host().links.retain(|link| link.name != active);
+    rig.daemon.resync(false);
+    assert!(rig.daemon.held_bridges.is_empty());
+}
+
+fn link_ifindex(ops: &FakeOps, name: &str) -> u64 {
+    ops.host()
+        .links
+        .iter()
+        .find(|link| link.name == name)
+        .unwrap()
+        .ifindex
 }
