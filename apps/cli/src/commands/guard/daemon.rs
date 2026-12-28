@@ -31,6 +31,7 @@
 //! table: the kernel table stays as the previous instance left it (its
 //! dead-man keeps expiring) until the new instance classifies the node.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -640,6 +641,19 @@ const FOREIGN_RULE_QUARANTINE_THRESHOLD: usize = 3;
 const MODIFIER_FRESHNESS: Duration = Duration::from_secs(15);
 const MAX_DEVICE_RACE_RETRIES: usize = 3;
 
+/// Bounded tolerance for a transient-shaped (rebuild-shaped) incomplete Incus
+/// ACL group on a canonical sandbox bridge with an attached tap. While a
+/// bridge is in this state it forwards nothing (excluded fail-closed:
+/// `missing_incus_acl`, drop-all netdev for its taps, not in
+/// `live_bridges`/the bridge gate). Only after this many fresh-snapshot
+/// rechecks — or [`REBUILD_MAX_WINDOW`], whichever comes first — does the
+/// daemon escalate to today's host quarantine (`foreign_rules_in_incus_table`),
+/// because a normal Incus ACL rebuild finishes well within one resync.
+const REBUILD_MAX_RETRIES: usize = MAX_DEVICE_RACE_RETRIES;
+/// Wall-clock cap for the same escalation: bounded by construction even if
+/// resyncs are triggered back-to-back by monitor events.
+const REBUILD_MAX_WINDOW: Duration = Duration::from_secs(30);
+
 enum ApplyOutcome {
     Verified,
     /// Persistent foreign-rule tampering in `inet wssp_guard`: quarantine and
@@ -890,6 +904,30 @@ pub(super) struct Daemon {
     /// `fenced.json` BEFORE they go down). Brought back up only after a
     /// current healthy classification and a verified live table.
     fenced: Vec<SandboxLink>,
+    /// Canonical sandbox bridges currently excluded for a transient-shaped
+    /// (rebuild-shaped) incomplete Incus ACL group, with the first sighting,
+    /// the number of fresh-snapshot sightings and whether the escalation was
+    /// already logged. Fail-closed by construction: the bridge is missing from
+    /// `live_bridges`/`gateways` and its taps get drop-all `netdev` chains
+    /// while it is tracked here.
+    rebuilding_bridges: BTreeMap<String, RebuildingBridge>,
+}
+
+/// A canonical sandbox bridge whose Incus ACL group looked rebuilt-in-progress
+/// (transient-shaped incompleteness, no positively-foreign rule). Everything
+/// is bounded: after [`REBUILD_MAX_RETRIES`] failed fresh-snapshot rechecks —
+/// or [`REBUILD_MAX_WINDOW`] since `first_seen`, whichever comes first — the
+/// daemon escalates to today's host quarantine (`foreign_rules_in_incus_table`
+/// with fence and conntrack flush). The bridge itself is excluded fail-closed
+/// by the classification from the FIRST sighting, so nothing ever forwards
+/// through it while it is tracked here.
+#[derive(Debug, Clone)]
+struct RebuildingBridge {
+    first_seen: Instant,
+    /// Sightings so far (the first pass included), one per fresh snapshot.
+    retries: usize,
+    /// The host-quarantine escalation was already logged for this episode.
+    escalated: bool,
 }
 
 impl Daemon {
@@ -944,6 +982,7 @@ impl Daemon {
             quarantine_recovered: true,
             quarantine_duration_ms: None,
             cleanup_error: None,
+            rebuilding_bridges: BTreeMap::new(),
         }
     }
 
@@ -983,6 +1022,36 @@ impl Daemon {
             Some(name) if !name.is_empty() => format!("foreign_rules_in_guard_table:{name}"),
             _ => "foreign_rules_in_guard_table".to_string(),
         }
+    }
+
+    /// Escalation reason for a canonical sandbox bridge whose Incus ACL group
+    /// stayed transient-shaped incomplete past the bounded rebuild window:
+    /// today's host quarantine (`foreign_rules_in_incus_table`), fence and
+    /// conntrack flush included, because incompleteness that outlives a normal
+    /// rebuild is treated as tampering.
+    fn rebuilding_escalation_reason(path: &PathReport) -> String {
+        format!(
+            "{FOREIGN_INCUS_REASON}:{}",
+            path.rebuilding_incus_chains.join(",")
+        )
+    }
+
+    /// Whether any tracked rebuild-shaped incompleteness has exhausted its
+    /// bound: more than [`REBUILD_MAX_RETRIES`] fresh-snapshot rechecks after
+    /// the first sighting, or [`REBUILD_MAX_WINDOW`] elapsed since it was
+    /// first seen — whichever comes first. The per-bridge entries are updated
+    /// by `evaluate` on every pass; each `resync` attempt takes a fresh full
+    /// snapshot, so persistence across these retries is real, not a stale read.
+    fn rebuilding_bridges_exhausted(&self) -> bool {
+        self.rebuilding_bridges.values().any(|entry| {
+            // `entry.retries` counts sightings (the first pass included), so
+            // the rechecks completed so far are sightings minus one. The
+            // in-call recheck loop runs at most REBUILD_MAX_RETRIES extra
+            // attempts, so the bound must trip on the last of them (not one
+            // AFTER it, which no pass would ever reach).
+            entry.retries.saturating_sub(1) >= REBUILD_MAX_RETRIES
+                || Instant::now().saturating_duration_since(entry.first_seen) >= REBUILD_MAX_WINDOW
+        })
     }
 
     /// Classify the CURRENT node. `Ok` only when forwarding may be admitted.
@@ -1029,9 +1098,78 @@ impl Daemon {
             }
         }
         for chain in &path.detached_incus_chains {
-            tracing::debug!(%chain, "tolerating incomplete Incus ACL for portless sandbox bridge");
+            tracing::debug!(%chain, "tolerating incomplete Incus ACL for a detached sandbox bridge");
+        }
+        // A canonical sandbox bridge with an attached tap whose ACL group is
+        // transient-shaped incomplete (Incus `NetworkClear` + rebuild): never
+        // quarantine on this snapshot alone. Track the finding per bridge and
+        // tolerate the pass — the affected bridge is ALREADY cut fail-closed
+        // by this classification (excluded with `missing_incus_acl`: not in
+        // `live_bridges`/`gateways`, drop-all `netdev` for its taps), so only
+        // that bridge forwards nothing while survivors stay live. Require a
+        // FRESH full snapshot (the retry loop in `resync`) to re-report the
+        // same incompleteness — links and ruleset are captured together, so a
+        // tap that only just appeared cannot skew the classification — and
+        // escalate to today's host quarantine (fence + conntrack) only when
+        // the incompleteness persists beyond the bounded retries/window.
+        // Anything positively-foreign is in `foreign_incus_chains` and
+        // quarantines immediately below. Nothing is filtered by bridge name:
+        // the shape alone decides.
+        let mut rebuilding_retries: BTreeMap<String, usize> = BTreeMap::new();
+        if !path.rebuilding_incus_chains.is_empty() {
+            let now = Instant::now();
+            let mut bridges: BTreeSet<String> = BTreeSet::new();
+            for chain in &path.rebuilding_incus_chains {
+                // `inet/incus/<kind>.<bridge>`
+                if let Some((_, bridge)) = chain.rsplit_once('.') {
+                    bridges.insert(bridge.to_string());
+                }
+            }
+            for bridge in &bridges {
+                let chains = path.rebuilding_incus_chains.join(",");
+                let tap_attached = path.anti_spoof.iter().any(|p| &p.bridge == bridge);
+                let entry = self
+                    .rebuilding_bridges
+                    .entry(bridge.clone())
+                    .or_insert_with(|| {
+                        // Warn once per transition into the suspect state.
+                        tracing::warn!(
+                            bridge = %bridge,
+                            chains = %chains,
+                            tap_attached,
+                            retries = 0usize,
+                            "sandbox bridge Incus ACL group looks like a rebuild in \
+                             progress; bridge stays cut, re-checking with a fresh snapshot"
+                        );
+                        RebuildingBridge {
+                            first_seen: now,
+                            retries: 0,
+                            escalated: false,
+                        }
+                    });
+                entry.retries = entry.retries.saturating_add(1);
+                if entry.retries > 1 {
+                    tracing::debug!(
+                        bridge = %bridge,
+                        chains = %chains,
+                        tap_attached,
+                        retries = entry.retries - 1,
+                        elapsed_ms =
+                            now.saturating_duration_since(entry.first_seen).as_millis() as u64,
+                        "sandbox bridge Incus ACL group still incomplete after recheck; \
+                         bridge stays cut"
+                    );
+                }
+                rebuilding_retries.insert(bridge.clone(), entry.retries);
+            }
+            // Forget bridges whose incompleteness is gone this pass.
+            self.rebuilding_bridges
+                .retain(|bridge, _| rebuilding_retries.contains_key(bridge));
+        } else {
+            self.rebuilding_bridges.clear();
         }
         if !path.foreign_incus_chains.is_empty() {
+            self.rebuilding_bridges.clear();
             return Err(Box::new(Refusal {
                 reason: format!(
                     "{FOREIGN_INCUS_REASON}:{}",
@@ -1041,6 +1179,26 @@ impl Daemon {
                 report: Some(path),
                 path_established: false,
             }));
+        }
+        if !path.rebuilding_incus_chains.is_empty() {
+            // The affected bridges are already cut fail-closed by the
+            // classification (excluded with `missing_incus_acl`, drop-all
+            // netdev), and `resync` re-checks these with fresh snapshots,
+            // escalating to the host quarantine once the bound is exhausted —
+            // no conntrack is flushed either way. But a rebuilding pass
+            // returns `Ok` THROUGH the shared gates below: an active
+            // foreign-rule tamper cooldown, an unusable deny source or a
+            // missing conntrack capability must refuse fail-closed exactly as
+            // a healthy pass does (an early `Ok` here would admit survivors
+            // during the cooldown and with `source.last_valid = None`).
+            // Warn on the transitions only (first sighting, escalation), not
+            // every pass.
+            let retries = rebuilding_retries.values().copied().max().unwrap_or(0);
+            tracing::debug!(
+                chains = %path.rebuilding_incus_chains.join(","),
+                retries,
+                "tolerating incomplete Incus ACL group on excluded sandbox bridge(s)"
+            );
         }
         if let Some((until, reason)) = self.foreign_rule_quarantine.clone()
             && Instant::now() < until
@@ -1623,10 +1781,47 @@ impl Daemon {
                     refusal.report,
                 ),
                 Ok((inputs, path, node4)) => {
+                    // A transient-shaped incomplete Incus ACL group (an Incus
+                    // ACL rebuild in progress) is tolerated fail-closed only
+                    // for a bounded number of passes: every pass here takes a
+                    // FRESH full snapshot (links + ruleset together, no
+                    // tap-presence skew), so persistence means the rebuild
+                    // never finished — escalate to the host quarantine.
+                    if !path.rebuilding_incus_chains.is_empty()
+                        && self.rebuilding_bridges_exhausted()
+                    {
+                        for (bridge, entry) in &self.rebuilding_bridges {
+                            if !entry.escalated {
+                                // Error once per escalation transition.
+                                tracing::error!(
+                                    bridge = %bridge,
+                                    chains = %path.rebuilding_incus_chains.join(","),
+                                    retries = entry.retries.saturating_sub(1),
+                                    elapsed_ms = Instant::now()
+                                        .saturating_duration_since(entry.first_seen)
+                                        .as_millis() as u64,
+                                    "incomplete Incus ACL group on a sandbox bridge \
+                                     persisted past the rebuild window; quarantining the \
+                                     host fail-closed"
+                                );
+                            }
+                        }
+                        for entry in self.rebuilding_bridges.values_mut() {
+                            entry.escalated = true;
+                        }
+                        let reason = Self::rebuilding_escalation_reason(&path);
+                        let quarantined = self.quarantine(reason, Some(inputs), false, Some(&path));
+                        self.publish(Some(quarantined), Some(path), &deployment);
+                        return;
+                    }
+                    // A rebuild-shaped incompleteness still within its bound:
+                    // after applying this pass fail-closed, take a FRESH
+                    // snapshot in this call (the RetryDeviceRace pattern).
+                    let still_rebuilding = !path.rebuilding_incus_chains.is_empty();
                     match self.admit(
-                        inputs,
+                        inputs.clone(),
                         &path,
-                        node4,
+                        node4.clone(),
                         renew,
                         attempt < MAX_DEVICE_RACE_RETRIES,
                     ) {
@@ -1637,7 +1832,27 @@ impl Daemon {
                             );
                             continue;
                         }
-                        AdmitResult::Done(q) => (q, Some(path)),
+                        AdmitResult::Done(Some(q)) => (Some(q), Some(path)),
+                        // Verified admit while a bridge is rebuild-shaped
+                        // incomplete: re-check with a fresh snapshot NOW
+                        // instead of waiting for the next monitor event /
+                        // periodic backstop (a millisecond rebuild would
+                        // otherwise leave the sandbox cut for seconds). The
+                        // pass above already cut the bridge fail-closed; the
+                        // next pass exits via the exhausted bound above
+                        // (host quarantine) or re-admits once complete.
+                        AdmitResult::Done(None)
+                            if still_rebuilding
+                                && !self.rebuilding_bridges_exhausted()
+                                && attempt < MAX_DEVICE_RACE_RETRIES =>
+                        {
+                            tracing::debug!(
+                                attempt = attempt + 1,
+                                "sandbox bridge ACL group still rebuilding; re-checking with a fresh snapshot"
+                            );
+                            continue;
+                        }
+                        AdmitResult::Done(None) => (None, Some(path)),
                     }
                 }
             };

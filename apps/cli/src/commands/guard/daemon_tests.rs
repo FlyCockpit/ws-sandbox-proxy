@@ -72,6 +72,8 @@ struct Host {
     /// Extra `nft -j list ruleset` items (a host firewall).
     ruleset: Vec<Value>,
     incomplete_acl: Option<&'static str>,
+    /// One-shot: hide the aclfwd rules on the next snapshot only.
+    incomplete_acl_once: Option<&'static str>,
     /// Omit all default `inet incus` ACL chains/rules for this bridge so
     /// `ruleset` has full control over its ACL state.
     omit_base_acl: Option<&'static str>,
@@ -185,7 +187,7 @@ fn addresses() -> Value {
 
 impl Ops for FakeOps {
     fn snapshot(&self) -> Result<Snapshot> {
-        let host = self.host();
+        let mut host = self.host();
         if host.snapshot_fails {
             bail!("`ip -j route` printed malformed JSON");
         }
@@ -199,7 +201,8 @@ impl Ops for FakeOps {
                 !chain.is_some_and(|name| name.ends_with(&format!(".{bridge}")))
             });
         }
-        if let Some(bridge) = host.incomplete_acl {
+        let once = host.incomplete_acl_once.take();
+        if let Some(bridge) = host.incomplete_acl.or(once) {
             ruleset_items.retain(|entry| {
                 !entry
                     .pointer("/rule/chain")
@@ -1311,23 +1314,56 @@ fn bridge_retirement_keeps_other_guests_live_even_with_partial_incus_acl_removal
 }
 
 #[test]
-fn partial_incus_acl_removal_quarantines_an_admitted_bridge_with_a_tap() {
+fn partial_incus_acl_removal_excludes_admitted_bridge_then_quarantines_past_the_window() {
     let ops = host();
     let mut rig = rig(&ops);
     rig.daemon.resync(true);
     let bridge = LIVE[0];
     ops.host().incomplete_acl = Some(bridge);
     assert_eq!(ops.live(), LIVE);
+
+    // First sighting with a rebuild-shaped incomplete ACL group on a bridge
+    // with an attached tap: the excluded pass is applied fail-closed
+    // (affected bridge cut, survivors live, no fence, no conntrack flush),
+    // then the in-call fresh-snapshot rechecks escalate — persisted
+    // incompleteness never finished rebuilding. The excluded pass is
+    // asserted from the apply history, since by the end of the call the
+    // host quarantine has superseded it.
     rig.daemon.resync(false);
-    assert!(!status(&rig).ok);
+    let applies = ops.host().applies.clone();
+    let excluded = applies.iter().rev().find(|t| {
+        t.live_bridges == LIVE[1..]
+            && t.anti_spoof
+                .iter()
+                .any(|port| port.bridge == bridge && port.allow.is_none())
+    });
     assert!(
-        status(&rig)
-            .quarantined
+        excluded.is_some(),
+        "excluded fail-closed pass must be applied before escalation"
+    );
+    assert!(
+        !ops.host()
+            .bridge_gate
             .as_deref()
-            .unwrap()
-            .contains("foreign_rules_in_incus_table")
+            .unwrap_or_default()
+            .iter()
+            .any(|port| port == "tapa"),
+        "the excluded bridge's tap must not be admitted"
+    );
+
+    // Incompleteness that persists past the bounded rebuild window escalates to
+    // the host quarantine (fence + conntrack), as any foreign finding does.
+    // The first sighting above already applied the excluded pass fail-closed
+    // (bridge out, survivors live, deletes == 0); the in-call rechecks then
+    // escalated within that same resync.
+    let escalated = status(&rig);
+    assert!(!escalated.ok);
+    assert_eq!(
+        escalated.quarantined.as_deref(),
+        Some("foreign_rules_in_incus_table:inet/incus/aclfwd.wsn-000000000a")
     );
     assert!(ops.live().is_empty());
+    assert!(all_sandbox_links_down(&ops));
 }
 
 fn incus_acl_group_for(bridge: &str) -> Vec<Value> {
@@ -1573,7 +1609,9 @@ fn formerly_active_portless_bridge_excludes_and_blocks_replacement_tap_until_acl
         .expect("replacement tap has drop-all netdev entry");
     assert_eq!(tapa2_port.allow, None);
 
-    // 3. A partial ACL while the replacement tap IS attached quarantines fail-closed.
+    // 3. A partial ACL while the replacement tap IS attached is rebuild-shaped:
+    // tolerate fail-closed (bridge excluded, replacement tap still not
+    // admitted) WITHOUT quarantining survivors.
     ops.host().ruleset = incus_acl_group_for(bridge)
         .into_iter()
         .filter(|item| {
@@ -1585,15 +1623,39 @@ fn formerly_active_portless_bridge_excludes_and_blocks_replacement_tap_until_acl
         })
         .collect();
     rig.daemon.resync(false);
-    assert!(!status(&rig).ok);
+    // Persisted incompleteness with an attached tap is NOT tolerated past
+    // the bound: the in-call fresh-snapshot rechecks escalate to the host
+    // quarantine within this one resync (the excluded drop-all state itself
+    // was already applied in step 2 and admit is a verified no-op here).
+    let s = status(&rig);
+    assert!(
+        !s.ok,
+        "persisted incompleteness with an attached tap escalates"
+    );
     assert_eq!(
-        status(&rig).quarantined.as_deref(),
+        s.quarantined.as_deref(),
         Some(
             "foreign_rules_in_incus_table:inet/incus/aclfwd.wsn-000000000a,inet/incus/aclin.wsn-000000000a,inet/incus/aclout.wsn-000000000a"
         )
     );
-    assert!(ops.live().is_empty());
-    assert_eq!(ops.host().bridge_gate.as_deref(), Some(&[][..]));
+    // The escalation fences the links that still exist (tapa was removed
+    // in step 1; tapa2 is the replacement).
+    assert!(
+        [
+            "wsn-000000000a",
+            "wsn-000000000b",
+            "tapb",
+            "wsn-000000000c",
+            "tapa2"
+        ]
+        .iter()
+        .all(|name| !ops.link_up(name)),
+        "the escalation fences"
+    );
+    assert!(
+        ops.host().deletes >= 1,
+        "the escalation flushes the owed conntrack obligation"
+    );
 
     // 4. Once complete ACL recovers, bridge and replacement tap are cleanly admitted.
     {
@@ -1883,6 +1945,239 @@ fn unreadable_or_corrupt_cleanup_marker_blocks_admission_fail_closed() {
         s2.reasons
     );
     assert!(rig2.paths.cleanup_pending().exists());
+}
+
+/// Boundary: `iifname "wt0" counter accept` injected into `aclfwd` of a bridge
+/// WITH an attached tap is positively-foreign (never rebuild-shaped) and must
+/// quarantine + fence the host on the FIRST snapshot, with no fresh-snapshot
+/// recheck delay and no tolerated pass.
+#[test]
+fn foreign_rule_in_attached_bridge_aclfwd_quarantines_on_first_snapshot() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    assert_eq!(ops.live(), LIVE);
+    ops.host().ruleset = vec![
+        json!({"chain":{"family":"inet","table":"incus","name":"aclfwd.wsn-000000000a","hook":"forward","prio":0,"type":"filter","policy":"accept"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclfwd.wsn-000000000a","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"accept":null}
+        ]}}),
+    ];
+    rig.daemon.resync(false);
+    let s = status(&rig);
+    assert!(!s.ok);
+    assert_eq!(
+        s.quarantined.as_deref(),
+        Some("foreign_rules_in_incus_table:inet/incus/aclfwd.wsn-000000000a")
+    );
+    assert!(all_sandbox_links_down(&ops));
+}
+
+/// Boundary: a bare `return` in `acl.<wsn>` (ACL-skipping verdict) is
+/// positively-foreign, never rebuild-shaped, and quarantines immediately.
+#[test]
+fn bare_return_in_sandbox_acl_chain_quarantines() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    ops.host().omit_base_acl = Some(bridge);
+    ops.host().ruleset = vec![
+        json!({"chain":{"family":"inet","table":"incus","name":format!("acl.{bridge}"),"hook":"forward","prio":0,"type":"filter","policy":"accept"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("acl.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+            {"return":null}
+        ]}}),
+    ];
+    rig.daemon.resync(false);
+    let s = status(&rig);
+    assert!(!s.ok);
+    assert_eq!(
+        s.quarantined.as_deref(),
+        Some(format!(
+            "foreign_rules_in_incus_table:inet/incus/acl.{bridge}"
+        ))
+        .as_deref()
+    );
+    assert!(all_sandbox_links_down(&ops));
+}
+
+/// The tolerated rebuild window is bounded by REBUILD_MAX_RETRIES
+/// fresh-snapshot rechecks INSIDE ONE resync call (not one per event);
+/// the excluded bridge forwards nothing the whole time, survivors stay
+/// live and no conntrack is flushed until escalation.
+#[test]
+fn attached_bridge_rebuild_tolerance_is_bounded_and_fail_closed() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    ops.host().incomplete_acl = Some(bridge);
+    let survivors: Vec<&str> = LIVE[1..].to_vec();
+
+    // Inside ONE resync call: first sighting applies the excluded
+    // (fail-closed) pass, then up to REBUILD_MAX_RETRIES fresh snapshots
+    // are taken; a persisted incompleteness escalates within this call,
+    // with the bridge cut and survivors live the whole time.
+    rig.daemon.resync(false);
+    // The excluded pass was applied fail-closed before escalation: it is
+    // visible in the apply history (survivors live, affected bridge out,
+    // no conntrack flush yet at that point — deletes stay 0 until the
+    // escalation quarantine flushes).
+    let applies = ops.host().applies.clone();
+    let excluded_apply = applies.iter().rev().find(|t| {
+        t.live_bridges == survivors
+            && t.anti_spoof
+                .iter()
+                .any(|port| port.bridge == bridge && port.allow.is_none())
+    });
+    assert!(
+        excluded_apply.is_some(),
+        "excluded fail-closed pass must be applied before escalation"
+    );
+    let escalated = status(&rig);
+    assert!(!escalated.ok);
+    assert_eq!(
+        escalated.quarantined.as_deref(),
+        Some("foreign_rules_in_incus_table:inet/incus/aclfwd.wsn-000000000a")
+    );
+    assert!(all_sandbox_links_down(&ops));
+
+    // Recovery only from a complete ACL group (and a current classification).
+    ops.host().incomplete_acl = None;
+    rig.daemon.resync(false);
+    let recovered = status(&rig);
+    assert!(recovered.ok, "{:?}", recovered.reasons);
+    assert_eq!(recovered.quarantined, None);
+    assert_eq!(ops.live(), LIVE);
+}
+
+/// The escalation is also bounded in wall-clock time: a rebuild-shaped
+/// incompleteness whose tracking `first_seen` is older than
+/// REBUILD_MAX_WINDOW quarantines on the FIRST sighting, even though far
+/// fewer than REBUILD_MAX_RETRIES fresh-snapshot rechecks have run (this
+/// is the backstop for event-paced resyncs spread over time).
+#[test]
+fn attached_bridge_rebuild_tolerance_expires_with_wall_clock_window() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    ops.host().incomplete_acl = Some(bridge);
+
+    // The bridge was first seen long ago (an entry left by earlier passes
+    // whose loop exited before escalation, e.g. through device races or an
+    // admit cut), and the window has since expired.
+    let stale = Instant::now() - REBUILD_MAX_WINDOW - Duration::from_secs(1);
+    rig.daemon.rebuilding_bridges.insert(
+        bridge.to_string(),
+        RebuildingBridge {
+            first_seen: stale,
+            retries: 1,
+            escalated: false,
+        },
+    );
+    rig.daemon.resync(false);
+    let s = status(&rig);
+    assert!(!s.ok);
+    assert!(
+        s.quarantined
+            .as_deref()
+            .is_some_and(|q| q.starts_with("foreign_rules_in_incus_table")),
+        "{:?}",
+        s.reasons
+    );
+    assert!(all_sandbox_links_down(&ops));
+
+    // Recovery only from a complete ACL group (and a current classification).
+    ops.host().incomplete_acl = None;
+    rig.daemon.resync(false);
+    let recovered = status(&rig);
+    assert!(recovered.ok, "{:?}", recovered.reasons);
+    assert_eq!(recovered.quarantined, None);
+    assert_eq!(ops.live(), LIVE);
+}
+
+/// A rebuild that finishes during the in-call rechecks re-admits the
+/// sandbox within the SAME resync: no host quarantine, no fence, no
+/// conntrack flush, and the bridge is back live by call end.
+#[test]
+fn rebuilding_bridge_recovers_in_call_on_fresh_snapshot() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    // One-shot transient incompleteness: the fake only hides the aclfwd
+    // rules on the FIRST snapshot after being armed.
+    ops.host().incomplete_acl_once = Some(bridge);
+    rig.daemon.resync(false);
+    let s = status(&rig);
+    assert!(s.ok, "{:?}", s.reasons);
+    assert_eq!(s.quarantined, None);
+    assert_eq!(ops.live(), LIVE, "bridge re-admitted in-call");
+    assert_eq!(ops.host().deletes, 0, "no conntrack flush");
+    assert!(ops.link_up(bridge) && ops.link_up("tapa"), "no fence");
+    assert!(
+        rig.daemon.rebuilding_bridges.is_empty(),
+        "tracking cleared once complete"
+    );
+}
+
+/// P1 gate parity: a rebuilding bridge must NOT bypass the
+/// conntrack-capability gate. With conntrack missing, the pass refuses
+/// fail-closed exactly like a healthy one instead of admitting survivors.
+#[test]
+fn rebuilding_pass_does_not_bypass_the_conntrack_gate() {
+    let ops = host();
+    ops.host().conntrack_missing = true;
+    let mut rig = rig(&ops);
+    ops.host().incomplete_acl = Some(LIVE[0]);
+    rig.daemon.resync(true);
+    let s = status(&rig);
+    assert_eq!(s.quarantined.as_deref(), Some("conntrack_unavailable"));
+    assert!(ops.live().is_empty(), "nothing admitted without conntrack");
+}
+
+/// P1 gate parity: a rebuilding bridge must NOT bypass the
+/// source-usability gate (deny set unknown => fail closed).
+#[test]
+fn rebuilding_pass_does_not_bypass_the_source_gate() {
+    let ops = host();
+    let mut rig = rig_with(&ops, None, |_| {});
+    ops.host().incomplete_acl = Some(LIVE[0]);
+    rig.daemon.resync(true);
+    let s = status(&rig);
+    assert_eq!(s.quarantined.as_deref(), Some("source_unusable:deployment"));
+    assert!(
+        ops.live().is_empty(),
+        "nothing admitted with unknown deny set"
+    );
+}
+
+/// Portless-detached history: incompleteness on a canonical bridge with
+/// NO attached tap is excluded forever, never tracked or escalated —
+/// it cannot forward at L2 and a later tap is drop-all until admitted.
+#[test]
+fn portless_bridge_incompleteness_is_never_tracked_or_escalated() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[2]; // wsn-000000000c: no tap attached
+    ops.host().incomplete_acl = Some(bridge);
+    for _ in 0..(REBUILD_MAX_RETRIES + 3) {
+        rig.daemon.resync(false);
+        let s = status(&rig);
+        assert!(s.ok, "{:?}", s.reasons);
+        assert_eq!(s.quarantined, None, "portless must never escalate");
+    }
+    assert_eq!(ops.host().deletes, 0);
+    assert!(
+        !rig.daemon.rebuilding_bridges.contains_key(bridge),
+        "portless bridges are not tracked as rebuilding"
+    );
+    assert!(ops.link_up("tapa") && ops.link_up("tapb"), "survivors live");
 }
 
 /// Quarantine evidence: the entry log carries the reason, the quarantines

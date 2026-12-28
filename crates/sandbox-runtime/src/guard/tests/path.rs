@@ -1059,6 +1059,10 @@ fn create_and_dnsmasq_update_acl_race_excludes_portless_bridge_without_quarantin
                 "{label}: unexpected foreign_incus_chains {:?}",
                 report.foreign_incus_chains
             );
+            // The new bridge is PORTLESS: its incompleteness keeps the
+            // historical detached reporting (`detached_incus_chains`) and
+            // exclusion via `missing_incus_acl`, but is never tracked or
+            // escalated as a rebuild (`rebuilding_incus_chains` stays empty).
             assert_eq!(
                 report.detached_incus_chains,
                 expected_detached
@@ -1066,6 +1070,11 @@ fn create_and_dnsmasq_update_acl_race_excludes_portless_bridge_without_quarantin
                     .map(|s| (*s).to_string())
                     .collect::<Vec<_>>(),
                 "{label}"
+            );
+            assert!(
+                report.rebuilding_incus_chains.is_empty(),
+                "{label}: portless incompleteness must not be tracked as rebuilding: {:?}",
+                report.rebuilding_incus_chains
             );
             assert_eq!(
                 report.excluded,
@@ -1195,9 +1204,13 @@ fn create_and_dnsmasq_update_acl_race_excludes_portless_bridge_without_quarantin
 }
 
 #[test]
-fn attached_incomplete_acl_and_portless_foreign_rules_still_quarantine() {
+fn attached_transient_incompleteness_is_rebuilding_and_foreign_rules_still_quarantine() {
     // 1. An active bridge WITH an enslaved tap (`wsn-0000000000` -> `tap00000001`)
-    // losing its `aclfwd`/`aclin`/`aclout` chains MUST still quarantine.
+    // losing its `aclfwd`/`aclin`/`aclout` chains to an Incus rebuild is
+    // transient-shaped (every present chain/rule is positively valid): it is
+    // reported as `rebuilding_incus_chains` (the guard re-checks with a fresh
+    // snapshot), NOT foreign, and the bridge itself is still excluded
+    // fail-closed so nothing forwards through the unguarded bridge.
     let mut active_missing_dispatch = sample_host_ruleset();
     active_missing_dispatch["nftables"]
         .as_array_mut()
@@ -1210,16 +1223,31 @@ fn attached_incomplete_acl_and_portless_foreign_rules_still_quarantine() {
                 Some("aclfwd.wsn-0000000000" | "aclin.wsn-0000000000" | "aclout.wsn-0000000000")
             )
         });
+    let report = run(&active_missing_dispatch, &links(), &addrs(), &qdiscs());
     assert_eq!(
-        run(&active_missing_dispatch, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        report.rebuilding_incus_chains,
         [
             "inet/incus/aclfwd.wsn-0000000000",
             "inet/incus/aclin.wsn-0000000000",
             "inet/incus/aclout.wsn-0000000000",
         ]
     );
+    assert!(report.foreign_incus_chains.is_empty());
+    assert!(
+        report
+            .excluded
+            .iter()
+            .any(|e| e.bridge == "wsn-0000000000" && e.reason == "missing_incus_acl"),
+        "attached bridge with an incomplete ACL group must be excluded: {:?}",
+        report.excluded
+    );
+    assert!(
+        report.bridges.iter().all(|b| b.bridge != "wsn-0000000000"),
+        "excluded bridge must not be admitted"
+    );
 
-    // 2. Active bridge with empty `acl.<bridge>` (missing terminal drops) MUST still quarantine.
+    // 2. Active bridge with empty `acl.<bridge>` (missing terminal drops) is
+    // also transient-shaped: excluded, not quarantined.
     let mut active_empty_acl = sample_host_ruleset();
     active_empty_acl["nftables"]
         .as_array_mut()
@@ -1227,9 +1255,17 @@ fn attached_incomplete_acl_and_portless_foreign_rules_still_quarantine() {
         .retain(|item| {
             item.pointer("/rule/chain").and_then(Value::as_str) != Some("acl.wsn-0000000000")
         });
+    let report = run(&active_empty_acl, &links(), &addrs(), &qdiscs());
     assert_eq!(
-        run(&active_empty_acl, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
+        report.rebuilding_incus_chains,
         ["inet/incus/acl.wsn-0000000000"]
+    );
+    assert!(report.foreign_incus_chains.is_empty());
+    assert!(
+        report
+            .excluded
+            .iter()
+            .any(|e| e.bridge == "wsn-0000000000" && e.reason == "missing_incus_acl")
     );
 
     // 3. Truly foreign rules in a portless bridge's `aclfwd.wsn-0000000001` MUST quarantine:
@@ -1288,4 +1324,92 @@ fn attached_incomplete_acl_and_portless_foreign_rules_still_quarantine() {
         run(&bad_header, &links(), &addrs(), &qdiscs()).foreign_incus_chains,
         ["inet/incus/aclfwd.wsn-0000000001"]
     );
+}
+
+/// Boundary examples for the rebuild tolerance: on a canonical bridge WITH an
+/// attached tap, a positively-foreign rule inside an otherwise complete ACL
+/// group must still be foreign (immediate host quarantine), while the
+/// rebuild-shaped incompleteness of the same group is not.
+#[test]
+fn foreign_rule_in_attached_bridge_acl_group_is_never_rebuilding() {
+    // 1. Complete ACL group for the attached bridge plus `iifname "wt0"
+    // counter accept` injected into `aclfwd.wsn-0000000000`: foreign.
+    let mut netbird_in_aclfwd = sample_host_ruleset();
+    netbird_in_aclfwd["nftables"].as_array_mut().unwrap().push(
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclfwd.wsn-0000000000","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"accept":null}
+        ]}}),
+    );
+    let report = run(&netbird_in_aclfwd, &links(), &addrs(), &qdiscs());
+    assert_eq!(
+        report.foreign_incus_chains,
+        ["inet/incus/aclfwd.wsn-0000000000"]
+    );
+    assert!(report.rebuilding_incus_chains.is_empty());
+
+    // 2. A bare `return` in `acl.wsn-0000000000` (ACL-skipping verdict) is
+    // positively-foreign, never rebuild-shaped, on an attached or portless
+    // bridge alike.
+    let mut acl_return = sample_host_ruleset();
+    acl_return["nftables"].as_array_mut().unwrap().push(
+        json!({"rule":{"family":"inet","table":"incus","chain":"acl.wsn-0000000000","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-0000000000"}},
+            {"return":null}
+        ]}}),
+    );
+    let report = run(&acl_return, &links(), &addrs(), &qdiscs());
+    assert_eq!(
+        report.foreign_incus_chains,
+        ["inet/incus/acl.wsn-0000000000"]
+    );
+    assert!(report.rebuilding_incus_chains.is_empty());
+
+    // 3. The portless bridge (`wsn-0000000001`, no tap) with NetBird's
+    // `wt0 accept` keeps today's immediate quarantine as well (the historical
+    // Halo-0 case).
+    let mut netbird_portless = sample_host_ruleset();
+    netbird_portless["nftables"].as_array_mut().unwrap().push(
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclfwd.wsn-0000000001","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"accept":null}
+        ]}}),
+    );
+    let report = run(&netbird_portless, &links(), &addrs(), &qdiscs());
+    assert_eq!(
+        report.foreign_incus_chains,
+        ["inet/incus/aclfwd.wsn-0000000001"]
+    );
+    assert!(report.rebuilding_incus_chains.is_empty());
+
+    // 4. A non-canonical/unrelated `wsn-*` bridge (wrong suffix length) with a
+    // missing ACL group must NOT be treated as rebuild-shaped: it quarantines.
+    let mut irregular = sample_host_ruleset();
+    irregular["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| {
+            let chain = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            !chain.is_some_and(|name| name.ends_with(".wsn-0000000000"))
+        });
+    irregular["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"chain":{"family":"inet","table":"incus","name":"acl.wsn-short","type":"filter","hook":"forward","prio":0,"policy":"accept"}}));
+    irregular["nftables"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"chain":{"family":"inet","table":"incus","name":"wsn-short","linkinfo":{}}}));
+    let report = run(&irregular, &links(), &addrs(), &qdiscs());
+    assert!(
+        !report.foreign_incus_chains.is_empty(),
+        "irregular bridge incompleteness must stay foreign: {:?}",
+        report.rebuilding_incus_chains
+    );
+    assert!(report.rebuilding_incus_chains.is_empty());
 }
