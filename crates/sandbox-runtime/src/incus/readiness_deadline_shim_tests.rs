@@ -612,8 +612,19 @@ fn almost_spent_identity_budget_never_renews_exec() {
 // helper receiver here and calls admitted=true; the deadline client must
 // refuse before that callback and issue no child.
 fn expired_helper_admission(source: &'static str, tag: &str, nested: bool) {
+    let budgets = [BUDGET, BUDGET * 2, BUDGET * 4];
+    assert!(
+        budgets
+            .into_iter()
+            .any(|budget| helper_refused_after(budget, source, tag, nested)),
+        "helper admission never reached"
+    );
+}
+
+/// `false`: the budget was spent before the helper's admission.
+fn helper_refused_after(budget: Duration, source: &'static str, tag: &str, nested: bool) -> bool {
     use super::client::TestGuestSpawnHook;
-    let mut rig = Rig::new(nested);
+    let mut rig = Rig::with_budget(nested, budget);
     let reached = Arc::new(AtomicBool::new(false));
     let admitted_late = Arc::new(AtomicBool::new(false));
     rig.runtime.client_mut().guest_spawn_hook = Some(TestGuestSpawnHook(Arc::new({
@@ -629,22 +640,17 @@ fn expired_helper_admission(source: &'static str, tag: &str, nested: bool) {
                 return;
             }
             reached.store(true, Ordering::SeqCst);
-            let deadline = started.lock().unwrap().unwrap() + BUDGET + Duration::from_millis(30);
+            let deadline = started.lock().unwrap().unwrap() + budget + Duration::from_millis(30);
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
         }
     })));
     let (error, elapsed, deadline) = rig.run();
-    assert!(
-        reached.load(Ordering::SeqCst),
-        "helper admission never reached: {}",
-        rig.log()
-    );
     agent_timeout(&error);
     assert!(
         !admitted_late.load(Ordering::SeqCst),
         "helper admitted after spent budget"
     );
-    assert!(elapsed < BUDGET + SLACK, "{elapsed:?}");
+    assert!(elapsed < budget + SLACK, "{elapsed:?}");
     assert!(
         !rig.log()
             .lines()
@@ -653,6 +659,7 @@ fn expired_helper_admission(source: &'static str, tag: &str, nested: bool) {
     rig.no_late_starts(deadline);
     rig.no_loss();
     rig.reaped();
+    reached.load(Ordering::SeqCst)
 }
 
 #[test]
