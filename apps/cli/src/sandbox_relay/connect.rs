@@ -5204,16 +5204,6 @@ fn handle_dispatch(
             )?;
             return deliver_receipt(socket, authority, dispatch, receipt);
         };
-        if pending_puts.len() >= 4 {
-            let receipt = journal.record_result(
-                &dispatch.operation_id,
-                OperationState::Failed,
-                None,
-                Some(SandboxErrorCode::HostCapacity),
-                Some("host upload capacity reached".into()),
-            )?;
-            return deliver_receipt(socket, authority, dispatch, receipt);
-        }
         let reservation = match relay.reserve_upload(&dispatch.sandbox_id) {
             Ok(reservation) => reservation,
             Err(_) => {
@@ -5241,6 +5231,11 @@ fn handle_dispatch(
             Ok(spool) => spool,
             Err((code, message)) => {
                 // Reservation failure precedes allocation and any guest work.
+                tracing::warn!(
+                    operation_id = %dispatch.operation_id,
+                    sandbox_id = %dispatch.sandbox_id,
+                    "file upload refused: {message}"
+                );
                 let receipt = journal.record_result(
                     &dispatch.operation_id,
                     OperationState::Failed,

@@ -4031,8 +4031,8 @@ mod tests {
                 })
                 .expect("write");
         }
-        // Six stored files, and all four active slots are still available.
-        let active: Vec<_> = (0..4)
+        // Six stored files, and every active slot is still available.
+        let active: Vec<_> = (0..16)
             .map(|i| {
                 crate::FileStaging::for_creator(1, &format!("creator-{i}"))
                     .expect("active slot free")

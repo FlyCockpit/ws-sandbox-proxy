@@ -572,9 +572,9 @@ Disconnect/restart never reruns a command to reconstruct output.
 ### File relay staging
 
 File operations carry immutable disk-backed captures between workers and the relay.
-The host reserves at most 1 GiB per capture, 10 GiB in aggregate and four active
-slots; stored guest files (FakeRuntime's simulated guest disk) never hold one.
-Downloads send one 1 MiB chunk at a time until its exact
+The host reserves at most 1 GiB per capture, 10 GiB in aggregate and 16 active
+slots (3 GiB and 8 slots per creator); a refusal names the limit. Stored guest
+files (FakeRuntime's simulated guest disk) never hold one. Downloads send one 1 MiB chunk at a time until its exact
 operation/generation/attempt/sequence/offset ACK arrives; uploads arrive in
 server-paced chunks. Duplicate ACKs do not add credits. Upload dispatch includes
 length and SHA-256; a quota refusal, gap, conflicting replay, oversize chunk or

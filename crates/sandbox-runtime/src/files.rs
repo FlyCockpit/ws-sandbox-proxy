@@ -14,11 +14,14 @@ pub const FILE_CHUNK_BYTES: usize = 1024 * 1024;
 /// lower but never exceed. A server test pins this literal.
 pub const FILE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const DISK_BYTES: u64 = 10 * FILE_MAX_BYTES;
-/// Active transfer slots of this host.
-const ACTIVE_SLOTS: usize = 4;
-const CREATOR_ACTIVE_SLOTS: usize = ACTIVE_SLOTS - 1;
-// A creator cannot reserve more bytes than its three maximum-size captures.
-const CREATOR_DISK_BYTES: u64 = CREATOR_ACTIVE_SLOTS as u64 * FILE_MAX_BYTES;
+/// Active transfer slots of this host. The byte budgets are the real limit for
+/// large files; the slots only bound open files, so small transfers do not use
+/// up the places meant for large ones.
+const ACTIVE_SLOTS: usize = 16;
+/// Half the slots, so one creator always leaves places for others.
+const CREATOR_ACTIVE_SLOTS: usize = ACTIVE_SLOTS / 2;
+// A creator cannot reserve more bytes than three maximum-size captures.
+const CREATOR_DISK_BYTES: u64 = 3 * FILE_MAX_BYTES;
 type StagingUsage = (u64, usize, BTreeMap<String, (u64, usize)>);
 /// `(reserved bytes, active slots)` of *charged* host staging. Guest-disk models
 /// (FakeRuntime) hold uncharged storage and never consume these slots.
@@ -222,14 +225,22 @@ impl FileStaging {
             // Reserve before allocating; no filesystem work runs under this lock.
             let mut used = ledger.lock().unwrap_or_else(|e| e.into_inner());
             let local = used.2.get(creator).copied().unwrap_or_default();
-            if used.0 + reserved > DISK_BYTES
-                || used.1 >= ACTIVE_SLOTS
-                || local.0 + reserved > CREATOR_DISK_BYTES
-                || local.1 >= CREATOR_ACTIVE_SLOTS
-            {
+            // The message names the limit, so an operator can tell which one.
+            let refused = if used.0 + reserved > DISK_BYTES {
+                Some("host bytes")
+            } else if used.1 >= ACTIVE_SLOTS {
+                Some("host transfers")
+            } else if local.0 + reserved > CREATOR_DISK_BYTES {
+                Some("creator bytes")
+            } else if local.1 >= CREATOR_ACTIVE_SLOTS {
+                Some("creator transfers")
+            } else {
+                None
+            };
+            if let Some(limit) = refused {
                 return Err(RuntimeError::new(
                     SandboxErrorCode::HostCapacity,
-                    "file staging quota exceeded",
+                    format!("file staging quota exceeded: {limit}"),
                 ));
             }
             used.0 += reserved;
@@ -324,8 +335,31 @@ fn ledger() -> &'static Mutex<StagingUsage> {
 mod tests {
     use super::*;
     #[test]
-    fn creator_flood_leaves_a_slot_and_bytes_until_the_last_reader_drops() {
-        let a: Vec<_> = (0..CREATOR_ACTIVE_SLOTS)
+    fn small_transfers_are_limited_per_creator_and_the_refusal_names_the_limit() {
+        let refusal = |bytes, creator| {
+            let error = FileStaging::for_creator(bytes, creator)
+                .map(drop)
+                .unwrap_err();
+            assert_eq!(error.code, SandboxErrorCode::HostCapacity);
+            error.message
+        };
+        let hold = |creator, count| -> Vec<_> {
+            (0..count)
+                .map(|_| FileStaging::for_creator(1024, creator).unwrap())
+                .collect()
+        };
+        let mut a = hold("a", CREATOR_ACTIVE_SLOTS);
+        assert!(refusal(1024, "a").ends_with("creator transfers"));
+        let b = hold("b", ACTIVE_SLOTS - CREATOR_ACTIVE_SLOTS);
+        assert!(refusal(1024, "c").ends_with("host transfers"));
+        drop(b);
+        a.pop();
+        drop(FileStaging::for_creator(1024, "a").unwrap());
+        assert!(refusal(FILE_MAX_BYTES * 3, "c").ends_with("quota exceeded"));
+    }
+    #[test]
+    fn creator_flood_leaves_bytes_until_the_last_reader_drops() {
+        let a: Vec<_> = (0..3)
             .map(|_| {
                 FileStaging::for_creator(FILE_MAX_BYTES, "a")
                     .unwrap()
@@ -333,9 +367,9 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        assert!(FileStaging::for_creator(0, "a").is_err());
+        let refused = FileStaging::for_creator(1, "a").map(drop).unwrap_err();
+        assert!(refused.message.ends_with("creator bytes"));
         let b = FileStaging::for_creator(FILE_MAX_BYTES, "b").unwrap();
-        assert!(FileStaging::for_creator(0, "c").is_err());
         {
             let used = ledger().lock().unwrap();
             assert_eq!((used.0, used.1), (4 * FILE_MAX_BYTES, 4));
