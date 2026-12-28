@@ -76,6 +76,8 @@ struct Host {
     /// `ruleset` has full control over its ACL state.
     omit_base_acl: Option<&'static str>,
     retiring: std::collections::BTreeSet<String>,
+    /// Bridges with the guard's holding kernel mark (an announced rebuild).
+    holding: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -121,6 +123,9 @@ impl FakeOps {
                     });
                     if host.retiring.contains(l.name) {
                         entry["ifalias"] = RETIRING_BRIDGE_ALIAS.into();
+                    }
+                    if host.holding.contains(l.name) {
+                        entry["ifalias"] = HOLDING_BRIDGE_ALIAS.into();
                     }
                     if let Some(master) = l.master {
                         entry["master"] = json!(master);
@@ -468,6 +473,14 @@ impl Ops for FakeOps {
     }
     fn mark_bridge_retiring(&self, name: &str) -> Result<()> {
         self.host().retiring.insert(name.to_string());
+        Ok(())
+    }
+    fn mark_bridge_holding(&self, name: &str) -> Result<()> {
+        self.host().holding.insert(name.to_string());
+        Ok(())
+    }
+    fn clear_bridge_holding(&self, name: &str) -> Result<()> {
+        self.host().holding.remove(name);
         Ok(())
     }
 }
@@ -2056,4 +2069,491 @@ fn reason_change_while_quarantined_does_not_count_a_second_quarantine() {
     let s = status(&rig);
     assert_eq!(s.counts.get("quarantines"), Some(&2));
     assert_eq!(s.quarantined.as_deref(), Some("classification_failed"));
+}
+
+/// An announced rebuild (a `raw.dnsmasq` PATCH) on an attached bridge: the
+/// guard marks the bridge held, resyncs and answers only after the verified
+/// cut — the held bridge is out of `live_bridges` and its tap is drop-all —
+/// while every other bridge stays live. No fence, no conntrack delete: the
+/// cut is the table, verified by readback.
+#[test]
+fn hold_bridge_cuts_only_that_bridge_and_answers_after_the_verified_cut() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+
+    assert!(ops.host().holding.contains(bridge));
+    assert_eq!(ops.live(), LIVE[1..], "only the held bridge is cut");
+    let gate = ops.host().bridge_gate.clone().unwrap();
+    assert!(!gate.iter().any(|port| port == "tapa"), "{gate:?}");
+    assert!(gate.iter().any(|port| port == "tapb"));
+    let netdev = ops.host().netdev.clone().unwrap();
+    let held_port = netdev.iter().find(|p| p.port == "tapa").unwrap();
+    assert_eq!(held_port.allow, None, "the held tap forwards nothing");
+    assert!(status(&rig).ok, "survivors stay healthy");
+    assert_eq!(ops.host().deletes, 0, "no conntrack cleanup for a hold");
+    assert!(ops.link_up("tapa"), "the fence never touches a hold");
+    assert!(!all_sandbox_links_down(&ops));
+}
+
+/// Incomplete ACL chains on a held bridge are not foreign: each partial rule
+/// set Incus produces during the rebuild excludes only that bridge.
+#[test]
+fn incomplete_acl_chains_on_a_held_bridge_are_not_foreign() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+
+    // Rebuild shapes: only the empty `acl` body remains; only the dispatch
+    // chains were flushed (jumps gone); only the `acl` chains exist at all.
+    for (label, ruleset) in [
+        (
+            "only_acl_body",
+            incus_acl_group_for(bridge)
+                .into_iter()
+                .filter(|item| {
+                    let chain = item
+                        .pointer("/chain/name")
+                        .or_else(|| item.pointer("/rule/chain"))
+                        .and_then(Value::as_str);
+                    chain == Some(&format!("acl.{bridge}"))
+                })
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "dispatch_flushed",
+            incus_acl_group_for(bridge)
+                .into_iter()
+                .filter(|item| {
+                    item.pointer("/rule/chain")
+                        .and_then(Value::as_str)
+                        .is_none()
+                })
+                .collect::<Vec<_>>(),
+        ),
+        ("all_chains_gone", Vec::new()),
+    ] {
+        ops.host().ruleset = ruleset;
+        rig.daemon.resync(false);
+        let s = status(&rig);
+        assert!(s.ok, "{label}: {:?}", s.reasons);
+        assert_eq!(s.quarantined, None, "{label}");
+        assert_eq!(
+            ops.live(),
+            LIVE[1..],
+            "{label}: the held bridge stays excluded"
+        );
+        assert!(
+            s.reasons
+                .contains(&format!("excluded_bridge:{bridge}:bridge_held")),
+            "{label}: {:?}",
+            s.reasons
+        );
+        assert!(
+            !s.reasons
+                .iter()
+                .any(|r| r.contains("foreign_rules_in_incus_table")),
+            "{label}: incompleteness is not foreign: {:?}",
+            s.reasons
+        );
+    }
+    assert_eq!(ops.host().deletes, 0);
+    assert!(
+        ops.link_up("tapa") && ops.link_up("tapb"),
+        "no fence while the hold lasts"
+    );
+
+    // Release with the complete ACL group back: the bridge is re-admitted.
+    ops.host().ruleset = Vec::new();
+    ops.host().holding.remove(bridge);
+    rig.daemon.release_bridge(
+        bridge,
+        Some(ifindex),
+        Instant::now() + Duration::from_secs(5),
+    );
+    rig.daemon.resync(false);
+    assert_eq!(ops.live(), LIVE);
+    assert!(status(&rig).ok);
+}
+
+/// A positively foreign rule on a held bridge still quarantines the host at
+/// once: the hold excuses incompleteness, never foreign rules.
+#[test]
+fn foreign_rule_on_a_held_bridge_quarantines_the_host() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+
+    // `iifname wt0 accept` in the held bridge's aclfwd. The fake's base
+    // ACL items are omitted for this bridge, so `ruleset` fully controls
+    // its ACL state.
+    ops.host().omit_base_acl = Some(bridge);
+    ops.host().ruleset = vec![
+        json!({"chain":{"family":"inet","table":"incus","name":format!("aclfwd.{bridge}"),"hook":"forward","prio":0,"type":"filter","policy":"accept"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("aclfwd.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"accept":null}
+        ]}}),
+    ];
+    rig.daemon.resync(false);
+    let s = status(&rig);
+    assert!(!s.ok);
+    assert_eq!(
+        s.quarantined.as_deref(),
+        Some(format!("foreign_rules_in_incus_table:inet/incus/aclfwd.{bridge}").as_str())
+    );
+    assert!(all_sandbox_links_down(&ops), "the fence is up");
+    assert_eq!(ops.host().deletes, 1, "the cleanup ran under the cut");
+
+    // A bare `return` in the held bridge's `acl` body quarantines too.
+    rig = rig_with(&ops, Some(PolicyContent::default()), |_| {});
+    rig.daemon.resync(true);
+    ops.host().omit_base_acl = Some(bridge);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    ops.host().ruleset = vec![
+        // The empty `acl.<bridge>` chain (NetworkSetup) with the rebuild's
+        // injected bare `return` inside it.
+        json!({"chain":{"family":"inet","table":"incus","name":format!("acl.{bridge}")}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":format!("acl.{bridge}"),"expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":bridge}},
+            {"return":null}
+        ]}}),
+    ];
+    rig.daemon.resync(false);
+    assert!(!status(&rig).ok);
+    assert!(all_sandbox_links_down(&ops));
+}
+
+/// The same partial rule sets WITHOUT a hold keep quarantining the host, as
+/// on main: the hold is the only tolerated rebuild window.
+#[test]
+fn incomplete_acl_chains_without_a_hold_still_quarantine() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    ops.host().omit_base_acl = Some(bridge);
+    ops.host().ruleset = incus_acl_group_for(bridge)
+        .into_iter()
+        .filter(|item| {
+            let chain = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            chain == Some(&format!("acl.{bridge}"))
+        })
+        .collect();
+    rig.daemon.resync(false);
+    assert!(!status(&rig).ok);
+    assert_eq!(
+        status(&rig).quarantined.as_deref().unwrap(),
+        format!(
+            "foreign_rules_in_incus_table:inet/incus/aclfwd.{bridge},inet/incus/aclin.{bridge},inet/incus/aclout.{bridge}"
+        )
+        .as_str()
+    );
+    assert!(ops.live().is_empty());
+}
+
+/// A hold ends by itself: incomplete rules after the expiry quarantine the
+/// host, and the kernel mark is swept so the next pass classifies normally.
+#[test]
+fn hold_expiry_with_incomplete_rules_quarantines_and_sweeps_the_mark() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+    // Hold it, then pretend the 30 s elapsed.
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    let (_, until) = rig.daemon.held_bridges.get(bridge).copied().unwrap();
+    rig.daemon
+        .held_bridges
+        .insert(bridge.to_string(), (ifindex, until - HOLD_DURATION));
+
+    ops.host().omit_base_acl = Some(bridge);
+    ops.host().ruleset = incus_acl_group_for(bridge)
+        .into_iter()
+        .filter(|item| {
+            let chain = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            chain == Some(&format!("acl.{bridge}"))
+        })
+        .collect();
+    rig.daemon.resync(false);
+    assert!(
+        !status(&rig).ok,
+        "an expired hold with incomplete rules quarantines"
+    );
+    assert!(all_sandbox_links_down(&ops));
+    assert!(
+        !ops.host().holding.contains(bridge),
+        "the kernel mark is swept at expiry"
+    );
+}
+
+/// A guard restart during a hold keeps the bridge cut (the kernel mark
+/// survives) and the new instance still expires the hold: the first pass
+/// that sees the mark starts its clock.
+#[test]
+fn guard_restart_during_a_hold_keeps_the_cut_and_expires() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(ops.live(), LIVE[1..]);
+    ops.host().omit_base_acl = Some(bridge);
+    ops.host().ruleset = incus_acl_group_for(bridge)
+        .into_iter()
+        .filter(|item| {
+            let chain = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            chain == Some(&format!("acl.{bridge}"))
+        })
+        .collect();
+
+    // Restart: the new instance adopts the mark from the kernel alias on the first pass and
+    // keeps the bridge excluded (incomplete rules, but held).
+    let mut restarted = rig_with(&ops, Some(PolicyContent::default()), |_| {});
+    restarted.daemon.resync(true);
+    assert!(status(&restarted).ok, "{:?}", status(&restarted).reasons);
+    assert_eq!(ops.live(), LIVE[1..]);
+    assert!(
+        ops.host().holding.contains(bridge),
+        "the mark survives the restart"
+    );
+
+    // The adopted hold expires after this instance's own 30 s.
+    assert!(restarted.daemon.held_bridges.contains_key(bridge));
+    let (_, until) = restarted.daemon.held_bridges.get(bridge).copied().unwrap();
+    restarted
+        .daemon
+        .held_bridges
+        .insert(bridge.to_string(), (ifindex, until - HOLD_DURATION));
+    restarted.daemon.resync(false);
+    assert!(!status(&restarted).ok, "the adopted hold still expires");
+    assert!(
+        !ops.host().holding.contains(bridge),
+        "the mark is swept at the adopted expiry"
+    );
+}
+
+/// A late hold or release for a replaced bridge (a different ifindex) does
+/// nothing: the new incarnation is not cut, and the stale mark is left for
+/// the bridge's own lifecycle.
+#[test]
+fn late_hold_or_release_for_a_replaced_bridge_does_nothing() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = ops
+        .host()
+        .links
+        .iter()
+        .find(|link| link.name == bridge)
+        .unwrap()
+        .ifindex;
+
+    // A hold pinned to the old incarnation is refused.
+    assert!(
+        rig.daemon
+            .hold_bridge(
+                bridge,
+                Some(ifindex + 5),
+                Instant::now() + Duration::from_secs(5)
+            )
+            .is_err()
+    );
+    assert!(
+        !ops.host().holding.contains(bridge),
+        "no mark without a verified cut"
+    );
+    assert_eq!(ops.live(), LIVE);
+
+    // Marked, then the bridge is replaced (fresh ifindex): a late release
+    // for the old incarnation leaves the new one's mark alone.
+    rig.daemon
+        .hold_bridge(
+            bridge,
+            Some(ifindex),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(ops.host().holding.contains(bridge));
+    {
+        let mut host = ops.host();
+        let replacement = host.links.iter_mut().find(|l| l.name == bridge).unwrap();
+        replacement.ifindex += 100;
+    }
+    rig.daemon.release_bridge(
+        bridge,
+        Some(ifindex),
+        Instant::now() + Duration::from_secs(5),
+    );
+    assert!(
+        ops.host().holding.contains(bridge),
+        "a stale release must not clear a different incarnation's mark"
+    );
+    // The next pass starts the new incarnation's own 30 s, which then ends.
+    rig.daemon.resync(false);
+    assert!(ops.host().holding.contains(bridge));
+    let ifindex = ifindex + 100;
+    let (_, until) = rig.daemon.held_bridges.get(bridge).copied().unwrap();
+    rig.daemon
+        .held_bridges
+        .insert(bridge.to_string(), (ifindex, until - HOLD_DURATION));
+    rig.daemon.resync(false);
+    assert!(!ops.host().holding.contains(bridge), "expiry sweeps it");
+}
+
+/// The periodic passes never extend a hold: a lost release ends 30 s after
+/// the hold began.
+#[test]
+fn passes_during_a_hold_keep_its_deadline() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let bridge = LIVE[0];
+    let ifindex = link_ifindex(&ops, bridge);
+    let soon = || Instant::now() + Duration::from_secs(5);
+    rig.daemon
+        .hold_bridge(bridge, Some(ifindex), soon())
+        .unwrap();
+    let held = rig.daemon.held_bridges.get(bridge).copied();
+    assert!(held.is_some());
+    rig.daemon.resync(true);
+    rig.daemon.resync(false);
+    assert_eq!(rig.daemon.held_bridges.get(bridge).copied(), held);
+}
+
+/// One bridge's hold ending, or its bridge going away, leaves another
+/// bridge's hold alone.
+#[test]
+fn an_ended_hold_leaves_other_holds_alone() {
+    let ops = host();
+    let mut rig = rig(&ops);
+    rig.daemon.resync(true);
+    let (due, active) = (LIVE[0], LIVE[1]);
+    let soon = || Instant::now() + Duration::from_secs(5);
+    for bridge in [due, active] {
+        let ifindex = link_ifindex(&ops, bridge);
+        rig.daemon
+            .hold_bridge(bridge, Some(ifindex), soon())
+            .unwrap();
+    }
+    let (ifindex, until) = rig.daemon.held_bridges.get(due).copied().unwrap();
+    rig.daemon
+        .held_bridges
+        .insert(due.to_string(), (ifindex, until - HOLD_DURATION));
+    rig.daemon.resync(false);
+    assert!(!ops.host().holding.contains(due), "the due hold ended");
+    assert!(ops.host().holding.contains(active), "the other hold stays");
+    assert!(ops.live().iter().any(|bridge| bridge == due));
+    assert!(!ops.live().iter().any(|bridge| bridge == active));
+
+    // The held bridge is deleted without a release: its entry goes too.
+    ops.host().links.retain(|link| link.name != active);
+    rig.daemon.resync(false);
+    assert!(rig.daemon.held_bridges.is_empty());
+}
+
+fn link_ifindex(ops: &FakeOps, name: &str) -> u64 {
+    ops.host()
+        .links
+        .iter()
+        .find(|link| link.name == name)
+        .unwrap()
+        .ifindex
 }

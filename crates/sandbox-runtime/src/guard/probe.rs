@@ -275,6 +275,22 @@ pub trait GuardProbe: Send + Sync + std::fmt::Debug {
     fn retire_bridge(&self, _bridge: &str) -> Result<(), RuntimeError> {
         Err(GuardUnhealthy::Unreachable.error())
     }
+    /// Cut one attached bridge out of both guard admission gates before
+    /// wssp makes Incus rebuild its ACL rules, answering only after the
+    /// verified cut. A failed acknowledgement aborts the rebuild before
+    /// it starts; the hold expires by itself after 30 s.
+    fn hold_bridge(
+        &self,
+        _bridge: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<(), RuntimeError> {
+        Err(GuardUnhealthy::Unreachable.error())
+    }
+    /// End a hold early. The bridge is re-admitted only when its complete
+    /// ACL group is present again; acknowledgement is best-effort.
+    fn release_bridge(&self, _bridge: &str) -> Result<(), RuntimeError> {
+        Err(GuardUnhealthy::Unreachable.error())
+    }
     /// Kernel marker left by an interrupted retirement. A create retry
     /// must leave that incarnation to the existing cleanup obligation.
     fn bridge_is_retiring(&self, _bridge: &str) -> Result<bool, RuntimeError> {
@@ -572,6 +588,18 @@ impl GuardProbe for FakeGuardProbe {
     }
 
     fn retire_bridge(&self, _bridge: &str) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn hold_bridge(
+        &self,
+        _bridge: &str,
+        _timeout: std::time::Duration,
+    ) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn release_bridge(&self, _bridge: &str) -> Result<(), RuntimeError> {
         Ok(())
     }
 

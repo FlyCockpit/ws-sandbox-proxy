@@ -742,6 +742,11 @@ pub struct IncusClient {
     /// Test override for the host route table consulted during sandbox subnet
     /// allocation. `None` reads `/proc/net/route`.
     pub host_routes: Option<Vec<(u32, u8)>>,
+    /// Test override for the attached-port check the DNS publication's
+    /// bridge hold consults: `Some(set)` answers from it, `None` reads
+    /// `/sys/class/net/<bridge>/brif`.
+    #[cfg(test)]
+    pub(crate) attached_ports: Option<std::collections::BTreeSet<String>>,
     /// Test override for egress domain resolution. `None` uses the bounded
     /// system resolver.
     #[cfg(test)]
@@ -1556,6 +1561,8 @@ impl IncusClient {
             dns_priority: Default::default(),
             state_dir: None,
             host_routes: None,
+            #[cfg(test)]
+            attached_ports: None,
             #[cfg(test)]
             resolver: None,
             #[cfg(test)]

@@ -49,8 +49,8 @@ use sandbox_runtime::guard::ceiling::EgressCeiling;
 use sandbox_runtime::guard::net::Ipv4Net;
 use sandbox_runtime::guard::net::protected4;
 use sandbox_runtime::guard::path::{
-    ExcludedBridge, FOREIGN_INCUS_REASON, HOST_FIREWALL_REASON, PathInputs, PathReport,
-    RETIRING_BRIDGE_ALIAS, SandboxLink, sandbox_links,
+    ExcludedBridge, FOREIGN_INCUS_REASON, HOLDING_BRIDGE_ALIAS, HOST_FIREWALL_REASON, PathInputs,
+    PathReport, RETIRING_BRIDGE_ALIAS, SandboxLink, sandbox_links,
 };
 use sandbox_runtime::guard::probe::{
     GuardGateway, GuardSourceState, GuardSourceStatus, GuardSources, GuardStatus,
@@ -77,6 +77,18 @@ enum Event {
     MonitorDied(&'static str),
     Pushed,
     RetireBridge {
+        bridge: String,
+        ifindex: Option<u64>,
+        deadline: Instant,
+        reply: mpsc::SyncSender<Reply>,
+    },
+    HoldBridge {
+        bridge: String,
+        ifindex: Option<u64>,
+        deadline: Instant,
+        reply: mpsc::SyncSender<Reply>,
+    },
+    ReleaseBridge {
         bridge: String,
         ifindex: Option<u64>,
         deadline: Instant,
@@ -158,6 +170,48 @@ impl Handler for Shared {
                 }
                 result.recv_timeout(timeout).unwrap_or_else(|_| {
                     Reply::error(ErrorCode::Timeout, "bridge retirement timed out")
+                })
+            }
+            Request::HoldBridge { bridge, ifindex } => {
+                if !sandbox_runtime::guard::anti_spoof::is_canonical_sandbox_bridge(&bridge) {
+                    return Reply::error(ErrorCode::InvalidRequest, "invalid sandbox bridge");
+                }
+                let (reply, result) = mpsc::sync_channel(1);
+                let timeout = Duration::from_secs(10);
+                if lock(&self.events)
+                    .send(Event::HoldBridge {
+                        bridge,
+                        ifindex,
+                        deadline: Instant::now() + timeout,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    return Reply::error(ErrorCode::Internal, "guard loop is unavailable");
+                }
+                result
+                    .recv_timeout(timeout)
+                    .unwrap_or_else(|_| Reply::error(ErrorCode::Timeout, "bridge hold timed out"))
+            }
+            Request::ReleaseBridge { bridge, ifindex } => {
+                if !sandbox_runtime::guard::anti_spoof::is_canonical_sandbox_bridge(&bridge) {
+                    return Reply::error(ErrorCode::InvalidRequest, "invalid sandbox bridge");
+                }
+                let (reply, result) = mpsc::sync_channel(1);
+                let timeout = Duration::from_secs(10);
+                if lock(&self.events)
+                    .send(Event::ReleaseBridge {
+                        bridge,
+                        ifindex,
+                        deadline: Instant::now() + timeout,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    return Reply::error(ErrorCode::Internal, "guard loop is unavailable");
+                }
+                result.recv_timeout(timeout).unwrap_or_else(|_| {
+                    Reply::error(ErrorCode::Timeout, "bridge release timed out")
                 })
             }
             Request::PushDeployment {
@@ -386,6 +440,10 @@ pub(super) trait Ops {
     fn set_link(&self, name: &str, up: bool) -> Result<()>;
     /// Pin a detached bridge out of subsequent guard classifications.
     fn mark_bridge_retiring(&self, name: &str) -> Result<()>;
+    /// Pause one bridge's admission before its ACL rules are rebuilt.
+    fn mark_bridge_holding(&self, name: &str) -> Result<()>;
+    /// Remove the holding mark (leaving a retiring mark untouched).
+    fn clear_bridge_holding(&self, name: &str) -> Result<()>;
 }
 
 pub(super) struct SystemOps;
@@ -632,6 +690,36 @@ impl Ops for SystemOps {
         );
         Ok(())
     }
+
+    fn mark_bridge_holding(&self, name: &str) -> Result<()> {
+        let output = tools::run(
+            "ip",
+            &["link", "set", "dev", name, "alias", HOLDING_BRIDGE_ALIAS],
+            None,
+            CHILD_TIMEOUT,
+        )?;
+        anyhow::ensure!(
+            output.success,
+            "cannot mark sandbox bridge holding: {}",
+            output.stderr_line()
+        );
+        Ok(())
+    }
+
+    fn clear_bridge_holding(&self, name: &str) -> Result<()> {
+        let output = tools::run(
+            "ip",
+            &["link", "set", "dev", name, "alias", ""],
+            None,
+            CHILD_TIMEOUT,
+        )?;
+        anyhow::ensure!(
+            output.success,
+            "cannot clear sandbox bridge holding mark: {}",
+            output.stderr_line()
+        );
+        Ok(())
+    }
 }
 
 const CONNTRACK_UNAVAILABLE: &str = "conntrack_unavailable";
@@ -639,6 +727,10 @@ const FOREIGN_RULE_WINDOW: Duration = Duration::from_secs(60);
 const FOREIGN_RULE_QUARANTINE_THRESHOLD: usize = 3;
 const MODIFIER_FRESHNESS: Duration = Duration::from_secs(15);
 const MAX_DEVICE_RACE_RETRIES: usize = 3;
+/// How long one bridge stays held before normal classification resumes.
+/// Measured by the running guard instance: after a restart the clock
+/// starts at the first pass that sees the kernel mark.
+const HOLD_DURATION: Duration = Duration::from_secs(30);
 
 enum ApplyOutcome {
     Verified,
@@ -890,6 +982,12 @@ pub(super) struct Daemon {
     /// `fenced.json` BEFORE they go down). Brought back up only after a
     /// current healthy classification and a verified live table.
     fenced: Vec<SandboxLink>,
+    /// Bridges currently paused by an announced rebuild, with the
+    /// incarnation ifindex and this instance's hold deadline. A kernel
+    /// holding mark seen without a matching entry (a previous instance
+    /// held it, or this one restarted) is adopted with a fresh deadline
+    /// on the first pass that sees it.
+    held_bridges: std::collections::BTreeMap<String, (u64, Instant)>,
 }
 
 impl Daemon {
@@ -944,6 +1042,7 @@ impl Daemon {
             quarantine_recovered: true,
             quarantine_duration_ms: None,
             cleanup_error: None,
+            held_bridges: std::collections::BTreeMap::new(),
         }
     }
 
@@ -992,6 +1091,9 @@ impl Daemon {
         &mut self,
         deployment: &Source,
     ) -> Result<(GuardInputs, PathReport, Vec<Ipv4Net>), Box<Refusal>> {
+        // Before classifying: an expired hold is classified normally in this
+        // same pass (incomplete rules then quarantine as today).
+        self.refresh_holds();
         if let Some(name) = self.monitor_failed {
             // Without the monitors a redirect installed between passes goes
             // unseen: the path is not established.
@@ -1030,6 +1132,9 @@ impl Daemon {
         }
         for chain in &path.detached_incus_chains {
             tracing::debug!(%chain, "tolerating incomplete Incus ACL for portless sandbox bridge");
+        }
+        for chain in &path.held_incus_chains {
+            tracing::debug!(%chain, "tolerating incomplete Incus ACL for held sandbox bridge");
         }
         if !path.foreign_incus_chains.is_empty() {
             return Err(Box::new(Refusal {
@@ -1126,6 +1231,9 @@ impl Daemon {
             let detached = current_report
                 .map(|r| r.detached_incus_chains.clone())
                 .unwrap_or_default();
+            let held_chains = current_report
+                .map(|r| r.held_incus_chains.clone())
+                .unwrap_or_default();
             tracing::error!(
                 %reason,
                 quarantines_total = self.quarantines_total,
@@ -1140,6 +1248,7 @@ impl Daemon {
                     .collect::<Vec<_>>()
                     .join(","),
                 detached_incus_chains = %detached.join(","),
+                held_incus_chains = %held_chains.join(","),
                 "guard quarantine: sandbox forwarding cut"
             );
             // Every quarantine entry owes a crash-durable cleanup covering the
@@ -1587,6 +1696,12 @@ impl Daemon {
             anyhow::ensure!(Instant::now() < deadline, "bridge retirement expired");
             self.ops.mark_bridge_retiring(bridge)?;
         }
+        self.verify_bridge_cut(bridge)
+    }
+
+    /// After a resync driven by a mark change, confirm the bridge is out
+    /// of both admission gates in the verified installed table.
+    fn verify_bridge_cut(&mut self, bridge: &str) -> Result<()> {
         self.resync(false);
         let cut = self
             .last_applied
@@ -1605,6 +1720,108 @@ impl Daemon {
             "sandbox bridge cut is unverified"
         );
         self.ops.readback_bridge_gate(&cut.anti_spoof)
+    }
+
+    /// Pause one bridge before the runtime asks Incus to rebuild its ACL
+    /// rules. Unlike retirement an attached port is allowed: the verified
+    /// cut below drops it at L2/L3 while the rebuild runs, and nothing can
+    /// open a connection that the restored ACL would then carry. The
+    /// kernel mark survives a guard restart; this instance times the hold
+    /// from the mark (see `refresh_holds`).
+    fn hold_bridge(&mut self, bridge: &str, ifindex: Option<u64>, deadline: Instant) -> Result<()> {
+        let listing = self.ops.links()?;
+        let links = sandbox_links(&listing).map_err(anyhow::Error::msg)?;
+        if let Some(current) = links.iter().find(|link| link.bridge && link.name == bridge) {
+            anyhow::ensure!(Some(current.ifindex) == ifindex, "sandbox bridge changed");
+            anyhow::ensure!(
+                listing
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|link| link["ifname"] == bridge
+                        && link
+                            .pointer("/linkinfo/info_kind")
+                            .is_some_and(|kind| kind == "bridge")),
+                "sandbox network link is not a bridge"
+            );
+            anyhow::ensure!(Instant::now() < deadline, "bridge hold expired");
+            self.ops.mark_bridge_holding(bridge)?;
+            self.held_bridges.insert(
+                bridge.to_string(),
+                (current.ifindex, Instant::now() + HOLD_DURATION),
+            );
+        }
+        // An already-gone bridge (or an ifindex mismatch on a replaced one)
+        // answers nothing to hold: the classification sees no live bridge.
+        self.verify_bridge_cut(bridge)
+    }
+
+    /// End a hold early. Best-effort for the caller: the classification
+    /// after the mark is gone re-admits the bridge only when its complete
+    /// ACL group is present, so a lost release just waits out the hold.
+    fn release_bridge(&mut self, bridge: &str, ifindex: Option<u64>, deadline: Instant) {
+        let Ok(listing) = self.ops.links() else {
+            return;
+        };
+        let Ok(links) = sandbox_links(&listing).map_err(anyhow::Error::msg) else {
+            return;
+        };
+        if let Some(current) = links.iter().find(|link| link.bridge && link.name == bridge) {
+            // A replaced bridge (fresh ifindex) is a different incarnation:
+            // its mark was left by the old bridge and the new one holds
+            // nothing. The mark stays until the bridge goes away.
+            if Some(current.ifindex) != ifindex {
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            let _ = self.ops.clear_bridge_holding(bridge);
+        }
+        self.held_bridges.remove(bridge);
+        let _ = self.verify_bridge_cut(bridge);
+    }
+
+    /// Every canonical sandbox bridge carrying the kernel holding mark, with
+    /// its ifindex.
+    fn marked_holding_bridges(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        let listing = self.ops.links()?;
+        let links = sandbox_links(&listing).map_err(anyhow::Error::msg)?;
+        let marked: std::collections::BTreeSet<&str> = listing
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| item["ifalias"] == HOLDING_BRIDGE_ALIAS)
+            .filter_map(|item| item["ifname"].as_str())
+            .collect();
+        Ok(links
+            .iter()
+            .filter(|link| link.bridge && marked.contains(link.name.as_str()))
+            .map(|link| (link.name.clone(), link.ifindex))
+            .collect())
+    }
+
+    /// Bring the hold table in line with the kernel marks and end the holds
+    /// that are due. A mark without an entry for that incarnation (an earlier
+    /// guard instance set it) starts its 30 s now; a known hold keeps its
+    /// deadline. Only the due bridge's own mark is cleared; if that fails,
+    /// the bridge stays cut and the next pass tries again.
+    fn refresh_holds(&mut self) {
+        let Ok(marked) = self.marked_holding_bridges() else {
+            return;
+        };
+        self.held_bridges
+            .retain(|bridge, (ifindex, _)| marked.get(bridge) == Some(ifindex));
+        let now = Instant::now();
+        for (bridge, ifindex) in marked {
+            let (_, until) = *self
+                .held_bridges
+                .entry(bridge.clone())
+                .or_insert((ifindex, now + HOLD_DURATION));
+            if now >= until && self.ops.clear_bridge_holding(&bridge).is_ok() {
+                self.held_bridges.remove(&bridge);
+            }
+        }
     }
 
     /// One pass. `renew` forces an apply (periodic dead-man renewal).
@@ -2217,7 +2434,9 @@ pub fn run() -> Result<()> {
         let mut retirements = Vec::new();
         let events = tools::coalesce(&rx, wait, Duration::from_millis(100), |event| match event {
             Event::MonitorDied(name) => Some(name),
-            retirement @ Event::RetireBridge { .. } => {
+            retirement @ (Event::RetireBridge { .. }
+            | Event::HoldBridge { .. }
+            | Event::ReleaseBridge { .. }) => {
                 retirements.push(retirement);
                 None
             }
@@ -2238,18 +2457,41 @@ pub fn run() -> Result<()> {
             }
         }
         for retirement in retirements {
-            if let Event::RetireBridge {
-                bridge,
-                ifindex,
-                deadline,
-                reply,
-            } = retirement
-            {
-                let result = match daemon.retire_bridge(&bridge, ifindex, deadline) {
-                    Ok(()) => Reply::BridgeRetired {},
-                    Err(err) => Reply::error(ErrorCode::Internal, err.to_string()),
-                };
-                let _ = reply.send(result);
+            match retirement {
+                Event::RetireBridge {
+                    bridge,
+                    ifindex,
+                    deadline,
+                    reply,
+                } => {
+                    let result = match daemon.retire_bridge(&bridge, ifindex, deadline) {
+                        Ok(()) => Reply::BridgeRetired {},
+                        Err(err) => Reply::error(ErrorCode::Internal, err.to_string()),
+                    };
+                    let _ = reply.send(result);
+                }
+                Event::HoldBridge {
+                    bridge,
+                    ifindex,
+                    deadline,
+                    reply,
+                } => {
+                    let result = match daemon.hold_bridge(&bridge, ifindex, deadline) {
+                        Ok(()) => Reply::BridgeHeld {},
+                        Err(err) => Reply::error(ErrorCode::Internal, err.to_string()),
+                    };
+                    let _ = reply.send(result);
+                }
+                Event::ReleaseBridge {
+                    bridge,
+                    ifindex,
+                    deadline,
+                    reply,
+                } => {
+                    daemon.release_bridge(&bridge, ifindex, deadline);
+                    let _ = reply.send(Reply::BridgeReleased {});
+                }
+                _ => {}
             }
         }
         if daemon.has_monitor_failure() {

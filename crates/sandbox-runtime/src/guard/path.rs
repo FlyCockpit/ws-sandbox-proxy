@@ -19,6 +19,10 @@
 //!   create/update/teardown races; the bridge itself stays excluded
 //!   fail-closed) and for off-path verdict rules in unrelated bridges' base
 //!   chains;
+//!   A bridge the guard has marked held ([`HOLDING_BRIDGE_ALIAS`])
+//!   is cut before the runtime asks Incus to rebuild its ACL rules, so
+//!   missing chains, jumps or terminal drops on it are not foreign either
+//!   while the hold lasts; a positively foreign rule on it still is;
 //! - XDP or an `ingress`/`clsact` qdisc on a sandbox bridge, a port or an
 //!   uplink (a tc `mirred` or XDP redirect transmits straight to its target
 //!   device, past every netfilter hook, so the guard's table cannot stop it;
@@ -93,6 +97,10 @@ pub struct PathReport {
     /// during create/update/teardown races (those bridges stay excluded
     /// fail-closed).
     pub detached_incus_chains: Vec<String>,
+    /// Incomplete Incus ACL chains on held canonical sandbox bridges
+    /// during an announced rebuild (those bridges stay excluded
+    /// fail-closed; the hold expires, then normal classification applies).
+    pub held_incus_chains: Vec<String>,
 }
 
 /// Reason code (and `wssp host guard status` prefix) for [`PathReport::host_firewall`].
@@ -103,6 +111,11 @@ pub const FOREIGN_INCUS_REASON: &str = "foreign_rules_in_incus_table";
 
 /// Kernel link alias set by the root guard before an owned bridge is deleted.
 pub const RETIRING_BRIDGE_ALIAS: &str = "wssp-guard:retiring";
+
+/// Kernel link alias set by the root guard while one bridge is paused
+/// before the runtime makes Incus rebuild its ACL rules. Survives a
+/// guard restart; the hold is time-limited by the running instance.
+pub const HOLDING_BRIDGE_ALIAS: &str = "wssp-guard:holding";
 
 /// The operator's fix for [`HOST_FIREWALL_REASON`] (docs/guide/hosts.md#host-firewall-ufwfirewalld).
 pub const HOST_FIREWALL_FIX: &str = "\
@@ -659,6 +672,7 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
     let mut ports: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut xdp = BTreeSet::new();
     let mut retiring = BTreeSet::new();
+    let mut held = BTreeSet::new();
     for link in links {
         let name = str_field(link, "ifname")?.to_string();
         if let Some(idx) = link
@@ -679,6 +693,9 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
         }
         if link.get("ifalias").and_then(Value::as_str) == Some(RETIRING_BRIDGE_ALIAS) {
             retiring.insert(name.clone());
+        }
+        if link.get("ifalias").and_then(Value::as_str) == Some(HOLDING_BRIDGE_ALIAS) {
+            held.insert(name.clone());
         }
         if link.get("xdp").is_some() {
             xdp.insert(name.clone());
@@ -704,6 +721,8 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
     // fail-closed instead of quarantining unrelated live sandboxes.
     let portless_sandbox_bridge =
         |bridge: &str| is_canonical_sandbox_bridge(bridge) && !ports.contains_key(bridge);
+    let held_sandbox_bridge =
+        |bridge: &str| is_canonical_sandbox_bridge(bridge) && held.contains(bridge);
 
     let mut findings = BTreeSet::new();
     for name in &xdp {
@@ -730,6 +749,7 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
     let mut foreign_incus_chains = BTreeSet::new();
     let mut off_path_incus_chains = BTreeSet::new();
     let mut detached_incus_chains = BTreeSet::new();
+    let mut held_incus_chains = BTreeSet::new();
     let mut incomplete_incus_chains = BTreeSet::new();
     for item in items {
         if let Some(table_obj) = item.get("table")
@@ -894,6 +914,8 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
         incomplete_incus_chains.insert(chain.clone());
         if portless_sandbox_bridge(bridge) {
             detached_incus_chains.insert(chain);
+        } else if held_sandbox_bridge(bridge) {
+            held_incus_chains.insert(chain);
         } else {
             foreign_incus_chains.insert(chain);
         }
@@ -975,6 +997,7 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
         foreign_incus_chains: foreign_incus_chains.iter().cloned().collect(),
         off_path_incus_chains: off_path_incus_chains.into_iter().collect(),
         detached_incus_chains: detached_incus_chains.into_iter().collect(),
+        held_incus_chains: held_incus_chains.into_iter().collect(),
         ..PathReport::default()
     };
     for bridge in bridges {
@@ -1008,6 +1031,8 @@ pub fn check(inputs: &PathInputs<'_>) -> Result<PathReport, String> {
             Some("missing_port_ifindex".to_string())
         } else if retiring.contains(bridge) {
             Some("bridge_retiring".to_string())
+        } else if held.contains(bridge) {
+            Some("bridge_held".to_string())
         } else if !has_complete_incus_acl(bridge) {
             Some("missing_incus_acl".to_string())
         } else {

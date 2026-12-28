@@ -3234,6 +3234,380 @@ fn refresh_refuses_a_static_rule_moved_between_directions() {
     );
 }
 
+/// The publication orders the guard's bridge hold before the PATCH: the
+/// hold request is recorded, then the PATCH, then the release. Without an
+/// attached port no hold runs (nothing forwards, the guard's portless
+/// classification already excludes the bridge), and a failed hold means the
+/// PATCH is never sent.
+#[test]
+fn publication_holds_the_bridge_before_the_patch_and_releases_after() {
+    let (mut client, log) = applied_client("running", "sbx-1");
+    let (network, _acl) = sandbox_network_names("sbx-1");
+    let holds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    struct HoldProbe {
+        base: crate::guard::probe::FakeGuardProbe,
+        holds: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl std::fmt::Debug for HoldProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("HoldProbe")
+        }
+    }
+    impl crate::guard::probe::GuardProbe for HoldProbe {
+        fn status(&self) -> Result<crate::guard::probe::GuardStatus, crate::RuntimeError> {
+            self.base.status()
+        }
+        fn expectations(
+            &self,
+        ) -> Result<crate::guard::probe::GuardExpectations, crate::RuntimeError> {
+            self.base.expectations()
+        }
+        fn hold_bridge(&self, bridge: &str, _timeout: Duration) -> Result<(), crate::RuntimeError> {
+            self.holds.lock().unwrap().push(format!("hold {bridge}"));
+            Ok(())
+        }
+        fn release_bridge(&self, bridge: &str) -> Result<(), crate::RuntimeError> {
+            self.holds.lock().unwrap().push(format!("release {bridge}"));
+            Ok(())
+        }
+    }
+    client.guard_probe = std::sync::Arc::new(HoldProbe {
+        base: crate::guard::probe::FakeGuardProbe::healthy(),
+        holds: holds.clone(),
+    });
+    // The shim VM's tap is modeled as attached to the sandbox bridge.
+    client.attached_ports = Some([network.clone()].into_iter().collect());
+
+    let before = log_lines(&log).len();
+    client
+        .publish_dnsmasq_config_within(&network, "server=/example.com/", None)
+        .expect("publication with a hold");
+    let window = &log_lines(&log)[before..];
+    assert_eq!(
+        holds.lock().unwrap().as_slice(),
+        [format!("hold {network}"), format!("release {network}")],
+        "the hold wraps the publication"
+    );
+    assert_eq!(
+        window
+            .iter()
+            .filter(|line| is_dns_publish(line, &network))
+            .count(),
+        1,
+        "one publication: {}",
+        window.join("\n")
+    );
+
+    // Without an attached port: no hold at all.
+    client.attached_ports = Some(std::collections::BTreeSet::new());
+    let before = log_lines(&log).len();
+    client
+        .publish_dnsmasq_config_within(&network, "server=/other.example/", None)
+        .expect("publication without a hold");
+    assert!(holds.lock().unwrap().len() == 2, "no second hold");
+    assert_eq!(
+        log_lines(&log)[before..]
+            .iter()
+            .filter(|line| is_dns_publish(line, &network))
+            .count(),
+        1
+    );
+}
+
+/// The attached-port check reads the kernel's own layout: `brif` lists the
+/// ports, and a port's `master` is a symlink to the bridge directory.
+#[test]
+fn an_attached_port_is_read_from_the_bridge_port_directory() {
+    let sys = std::env::temp_dir().join(format!("wssp-brif-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sys);
+    let has_port = |bridge: &str| super::dns::bridge_has_port(&sys, bridge);
+    assert!(!has_port("wsn-a"), "an absent bridge has no port");
+    fs::create_dir_all(sys.join("wsn-a/brif")).unwrap();
+    assert!(!has_port("wsn-a"), "a bridge without a port");
+    fs::create_dir_all(sys.join("tap-a")).unwrap();
+    std::os::unix::fs::symlink("../wsn-a", sys.join("tap-a/master")).unwrap();
+    std::os::unix::fs::symlink("../../tap-a/brport", sys.join("wsn-a/brif/tap-a")).unwrap();
+    assert!(has_port("wsn-a"));
+    fs::create_dir_all(sys.join("wsn-b")).unwrap();
+    fs::write(sys.join("wsn-b/brif"), "").unwrap();
+    assert!(
+        has_port("wsn-b"),
+        "an unreadable port list asks for the hold"
+    );
+    fs::remove_dir_all(&sys).unwrap();
+}
+
+/// Time spent on the hold counts against the caller's publication budget:
+/// a hold slower than the remaining budget leaves no room for the PATCH,
+/// which then times out instead of publishing against a lapsed grant.
+#[test]
+fn the_hold_consumes_the_publication_budget() {
+    let (mut client, log) = applied_client("running", "sbx-1");
+    let (network, _acl) = sandbox_network_names("sbx-1");
+    struct TimedProbe {
+        delay: Duration,
+    }
+    impl std::fmt::Debug for TimedProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("TimedProbe")
+        }
+    }
+    impl crate::guard::probe::GuardProbe for TimedProbe {
+        fn status(&self) -> Result<crate::guard::probe::GuardStatus, crate::RuntimeError> {
+            Err(crate::RuntimeError::new(
+                sandbox_protocol::SandboxErrorCode::UnsupportedCapability,
+                "unused",
+            ))
+        }
+        fn expectations(
+            &self,
+        ) -> Result<crate::guard::probe::GuardExpectations, crate::RuntimeError> {
+            Err(crate::RuntimeError::new(
+                sandbox_protocol::SandboxErrorCode::UnsupportedCapability,
+                "unused",
+            ))
+        }
+        fn hold_bridge(
+            &self,
+            _bridge: &str,
+            _timeout: Duration,
+        ) -> Result<(), crate::RuntimeError> {
+            std::thread::sleep(self.delay);
+            Ok(())
+        }
+    }
+    client.guard_probe = std::sync::Arc::new(TimedProbe {
+        delay: Duration::from_millis(1200),
+    });
+    client.attached_ports = Some([network.clone()].into_iter().collect());
+
+    let err = client
+        .publish_dnsmasq_config_within(
+            &network,
+            "server=/example.com/",
+            Some(Duration::from_millis(300)),
+        )
+        .expect_err("a slow hold eats the caller's budget");
+    assert_eq!(err.code, SandboxErrorCode::Timeout, "{err}");
+    assert!(
+        !raw_dnsmasq(&log, &network).contains("server="),
+        "no PATCH ran"
+    );
+}
+
+/// A hold that the guard refuses aborts the publication BEFORE the PATCH:
+/// the rebuild never starts, and the refresh's caller retries.
+#[test]
+fn publication_without_a_confirmed_hold_never_patches() {
+    let (mut client, log) = applied_client("running", "sbx-1");
+    let (network, _acl) = sandbox_network_names("sbx-1");
+    let holds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    struct RefusingProbe {
+        base: crate::guard::probe::FakeGuardProbe,
+        holds: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl std::fmt::Debug for RefusingProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("RefusingProbe")
+        }
+    }
+    impl crate::guard::probe::GuardProbe for RefusingProbe {
+        fn status(&self) -> Result<crate::guard::probe::GuardStatus, crate::RuntimeError> {
+            self.base.status()
+        }
+        fn expectations(
+            &self,
+        ) -> Result<crate::guard::probe::GuardExpectations, crate::RuntimeError> {
+            self.base.expectations()
+        }
+        fn hold_bridge(
+            &self,
+            _bridge: &str,
+            _timeout: Duration,
+        ) -> Result<(), crate::RuntimeError> {
+            self.holds.lock().unwrap().push("hold refused".to_string());
+            Err(crate::RuntimeError::new(
+                sandbox_protocol::SandboxErrorCode::UnsupportedCapability,
+                "the guard did not confirm the cut",
+            ))
+        }
+        fn release_bridge(&self, bridge: &str) -> Result<(), crate::RuntimeError> {
+            self.holds.lock().unwrap().push(format!("release {bridge}"));
+            Ok(())
+        }
+    }
+    client.guard_probe = std::sync::Arc::new(RefusingProbe {
+        base: crate::guard::probe::FakeGuardProbe::healthy(),
+        holds: holds.clone(),
+    });
+    client.attached_ports = Some([network.clone()].into_iter().collect());
+
+    let before = log_lines(&log).len();
+    let err = client
+        .publish_dnsmasq_config_within(&network, "server=/example.com/", None)
+        .expect_err("an unconfirmed hold aborts the publication");
+    assert_eq!(err.code, SandboxErrorCode::Internal);
+    let window = log_lines(&log)[before..].to_vec();
+    assert!(
+        !window.iter().any(|line| is_dns_publish(line, &network)),
+        "no PATCH before the hold is confirmed: {}",
+        window.join("\n")
+    );
+    assert!(
+        !raw_dnsmasq(&log, &network).contains("server="),
+        "nothing new was published"
+    );
+    assert!(
+        !holds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.starts_with("release")),
+        "no release without a hold"
+    );
+}
+
+/// A PATCH whose outcome is unknown (timeout) leaves the hold to its own
+/// 30 s expiry: Incus may still be rebuilding the bridge, and releasing
+/// could re-admit a half-built ACL group.
+#[test]
+fn publication_does_not_release_after_an_unknown_patch() {
+    let (mut client, log) = applied_client("running", "sbx-1");
+    let (network, _acl) = sandbox_network_names("sbx-1");
+    let (policy, hash) = domain_policy(&["grants.example.com"], &[]);
+    bind_recorded_policy(&log, "sbx-1", &hash);
+    let holds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    struct HoldProbe {
+        base: crate::guard::probe::FakeGuardProbe,
+        holds: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl std::fmt::Debug for HoldProbe {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("HoldProbe")
+        }
+    }
+    impl crate::guard::probe::GuardProbe for HoldProbe {
+        fn status(&self) -> Result<crate::guard::probe::GuardStatus, crate::RuntimeError> {
+            self.base.status()
+        }
+        fn expectations(
+            &self,
+        ) -> Result<crate::guard::probe::GuardExpectations, crate::RuntimeError> {
+            self.base.expectations()
+        }
+        fn hold_bridge(&self, bridge: &str, _timeout: Duration) -> Result<(), crate::RuntimeError> {
+            self.holds.lock().unwrap().push(format!("hold {bridge}"));
+            Ok(())
+        }
+        fn release_bridge(&self, bridge: &str) -> Result<(), crate::RuntimeError> {
+            self.holds.lock().unwrap().push(format!("release {bridge}"));
+            Ok(())
+        }
+    }
+    client.guard_probe = std::sync::Arc::new(HoldProbe {
+        base: crate::guard::probe::FakeGuardProbe::healthy(),
+        holds: holds.clone(),
+    });
+    client.attached_ports = Some([network.clone()].into_iter().collect());
+    // A real 30 s stall with a bounded observation permit: once the PATCH
+    // is in flight the permit's remaining time is spent, so the supervised
+    // PATCH ends without completion evidence (Timeout/UnknownOutcome).
+    let permit = std::sync::Arc::new(crate::RuntimePermit::default());
+    client.cancelled = Some(permit.clone());
+    let statedir = log.parent().expect("statedir").to_path_buf();
+    fs::write(statedir.join("slow-publish"), "30").unwrap();
+    let transport = FakeDnsTransport::new();
+    transport.script(
+        "grants.example.com",
+        [FakeDnsOutcome::Answer(vec![FakeDnsRecord::A(
+            Ipv4Addr::new(128, 66, 0, 7),
+            300,
+        )])],
+    );
+    let err = std::thread::scope(|scope| {
+        let running = scope.spawn(|| refresh(&client, "sbx-1", &policy, &hash, &transport));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if log_lines(&log).iter().any(|line| line.contains("PATCH")) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "publication in flight"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_secs(8));
+        permit.revoke();
+        running.join().expect("refresh thread")
+    })
+    .expect_err("a stalled publication fails the refresh");
+    assert!(
+        err.code == SandboxErrorCode::Timeout || err.code == SandboxErrorCode::UnknownOutcome,
+        "the stalled PATCH surfaces uncertainty: {err}"
+    );
+    let seen = holds.lock().unwrap();
+    assert_eq!(
+        seen.as_slice(),
+        [format!("hold {network}")],
+        "no release after an unknown PATCH: {seen:?}"
+    );
+}
+
+/// An older guard rejects the unknown ops at decoding: the publication
+/// continues without a hold (today's behaviour) instead of failing.
+#[test]
+fn publication_with_an_older_guard_continues_without_a_hold() {
+    let (mut client, log) = applied_client("running", "sbx-1");
+    let (network, _acl) = sandbox_network_names("sbx-1");
+    struct LegacyGuard;
+    impl std::fmt::Debug for LegacyGuard {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("LegacyGuard")
+        }
+    }
+    impl crate::guard::probe::GuardProbe for LegacyGuard {
+        fn status(&self) -> Result<crate::guard::probe::GuardStatus, crate::RuntimeError> {
+            Err(crate::RuntimeError::new(
+                sandbox_protocol::SandboxErrorCode::UnsupportedCapability,
+                "no guard",
+            ))
+        }
+        fn expectations(
+            &self,
+        ) -> Result<crate::guard::probe::GuardExpectations, crate::RuntimeError> {
+            Err(crate::RuntimeError::new(
+                sandbox_protocol::SandboxErrorCode::UnsupportedCapability,
+                "no guard",
+            ))
+        }
+        fn hold_bridge(
+            &self,
+            _bridge: &str,
+            _timeout: Duration,
+        ) -> Result<(), crate::RuntimeError> {
+            // The SocketGuardProbe translates the old guard's decoder refusal
+            // into Ok; the shim models that outcome directly.
+            Ok(())
+        }
+    }
+    client.guard_probe = std::sync::Arc::new(LegacyGuard);
+    client.attached_ports = Some([network.clone()].into_iter().collect());
+
+    let before = log_lines(&log).len();
+    client
+        .publish_dnsmasq_config_within(&network, "server=/example.com/", None)
+        .expect("an older guard keeps today's publication behaviour");
+    assert_eq!(
+        log_lines(&log)[before..]
+            .iter()
+            .filter(|line| is_dns_publish(line, &network))
+            .count(),
+        1
+    );
+    assert_eq!(raw_dnsmasq(&log, &network), "server=/example.com/");
+}
+
 #[test]
 fn publication_past_the_argv_limit_uses_stdin() {
     // A permitted policy at the record bound (128 forty-character names x 32

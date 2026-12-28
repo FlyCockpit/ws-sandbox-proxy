@@ -1092,6 +1092,12 @@ impl GuardProbe for LeaseFencedProbe {
     fn retire_bridge(&self, bridge: &str) -> Result<(), RuntimeError> {
         self.inner.retire_bridge(bridge)
     }
+    fn hold_bridge(&self, bridge: &str, timeout: Duration) -> Result<(), RuntimeError> {
+        self.inner.hold_bridge(bridge, timeout)
+    }
+    fn release_bridge(&self, bridge: &str) -> Result<(), RuntimeError> {
+        self.inner.release_bridge(bridge)
+    }
     fn will_attest(&self, bridge: &str, gateway: std::net::Ipv4Addr) {
         self.inner.will_attest(bridge, gateway);
     }

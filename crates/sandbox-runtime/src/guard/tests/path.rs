@@ -1289,3 +1289,178 @@ fn attached_incomplete_acl_and_portless_foreign_rules_still_quarantine() {
         ["inet/incus/aclfwd.wsn-0000000001"]
     );
 }
+
+/// The guard's holding mark on one bridge during an announced rebuild: the
+/// partial rule sets Incus produces (`NetworkClear` deletes the dispatch
+/// chains one by one, `NetworkSetup` installs the empty `acl` body) are not
+/// foreign while the mark is present — only that bridge is excluded — and a
+/// positively foreign rule on the held bridge still quarantines.
+#[test]
+fn held_bridge_incompleteness_is_not_foreign_but_foreign_rules_still_are() {
+    let held_links = || {
+        let mut l = links();
+        for entry in l.as_array_mut().unwrap() {
+            if entry["ifname"] == "wsn-0000000000" {
+                entry["ifalias"] = json!(HOLDING_BRIDGE_ALIAS);
+            }
+        }
+        l
+    };
+    let drop_chains = |names: &[&str]| {
+        let mut r = sample_host_ruleset();
+        r["nftables"].as_array_mut().unwrap().retain(|item| {
+            let chain_name = item
+                .pointer("/chain/name")
+                .or_else(|| item.pointer("/rule/chain"))
+                .and_then(Value::as_str);
+            !chain_name.is_some_and(|c| names.contains(&c))
+        });
+        r
+    };
+
+    // 1. `NetworkClear` in progress: aclin/aclout/aclfwd gone, `acl` remains.
+    let ruleset = drop_chains(&[
+        "aclin.wsn-0000000000",
+        "aclout.wsn-0000000000",
+        "aclfwd.wsn-0000000000",
+    ]);
+    let report = run(&ruleset, &held_links(), &addrs(), &qdiscs());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(
+        report.foreign_incus_chains.is_empty(),
+        "{:?}",
+        report.foreign_incus_chains
+    );
+    assert_eq!(
+        report.held_incus_chains,
+        [
+            "inet/incus/aclfwd.wsn-0000000000",
+            "inet/incus/aclin.wsn-0000000000",
+            "inet/incus/aclout.wsn-0000000000",
+        ]
+    );
+    assert_eq!(
+        report.excluded,
+        [ExcludedBridge {
+            bridge: "wsn-0000000000".into(),
+            reason: "bridge_held".into(),
+        }]
+    );
+    assert_eq!(report.bridges.len(), 1);
+    assert_eq!(report.bridges[0].bridge, "wsn-0000000001");
+
+    // 2. `NetworkSetup` done, ACL rules not yet applied: empty `acl` body
+    //    (no terminal drops) with the dispatch jumps present.
+    let mut after_setup = drop_chains(&["acl.wsn-0000000000"]);
+    after_setup["nftables"].as_array_mut().unwrap().push(json!(
+        {"chain":{"family":"inet","table":"incus","name":"acl.wsn-0000000000"}}
+    ));
+    let report = run(&after_setup, &held_links(), &addrs(), &qdiscs());
+    assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert!(
+        report.foreign_incus_chains.is_empty(),
+        "{:?}",
+        report.foreign_incus_chains
+    );
+    assert_eq!(report.held_incus_chains, ["inet/incus/acl.wsn-0000000000"]);
+    assert_eq!(
+        report.excluded,
+        [ExcludedBridge {
+            bridge: "wsn-0000000000".into(),
+            reason: "bridge_held".into(),
+        }]
+    );
+
+    // 3. Flushed dispatch chains (jumps gone) on the held bridge: tolerated.
+    let report = run(
+        &drop_chains(&[
+            "aclfwd.wsn-0000000000",
+            "aclin.wsn-0000000000",
+            "aclout.wsn-0000000000",
+        ]),
+        &held_links(),
+        &addrs(),
+        &qdiscs(),
+    );
+    assert!(
+        report.foreign_incus_chains.is_empty(),
+        "{:?}",
+        report.foreign_incus_chains
+    );
+    assert_eq!(
+        report.excluded,
+        [ExcludedBridge {
+            bridge: "wsn-0000000000".into(),
+            reason: "bridge_held".into(),
+        }]
+    );
+
+    // 4. A positively foreign rule on the held bridge still quarantines at
+    //    once (`iifname wt0 accept` inside aclfwd).
+    let mut foreign = drop_chains(&["aclfwd.wsn-0000000000"]);
+    foreign["nftables"].as_array_mut().unwrap().extend([
+        json!({"chain":{"family":"inet","table":"incus","name":"aclfwd.wsn-0000000000","type":"filter","hook":"forward","prio":0,"policy":"accept"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"aclfwd.wsn-0000000000","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wt0"}},
+            {"counter":{"packets":0,"bytes":0}},
+            {"accept":null}
+        ]}}),
+    ]);
+    let report = run(&foreign, &held_links(), &addrs(), &qdiscs());
+    assert_eq!(
+        report.foreign_incus_chains,
+        ["inet/incus/aclfwd.wsn-0000000000"]
+    );
+
+    // 5. A bare `return` in the held bridge's `acl` body quarantines too.
+    let mut with_return = drop_chains(&["acl.wsn-0000000000"]);
+    with_return["nftables"].as_array_mut().unwrap().extend([
+        json!({"chain":{"family":"inet","table":"incus","name":"acl.wsn-0000000000"}}),
+        json!({"rule":{"family":"inet","table":"incus","chain":"acl.wsn-0000000000","expr":[
+            {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"wsn-0000000000"}},
+            {"return":null}
+        ]}}),
+    ]);
+    let report = run(&with_return, &held_links(), &addrs(), &qdiscs());
+    assert_eq!(
+        report.foreign_incus_chains,
+        ["inet/incus/acl.wsn-0000000000"]
+    );
+
+    // 6. Non-canonical names are never held: the mark on a malformed bridge
+    //    keeps the classification foreign.
+    let mut bogus = links();
+    bogus.as_array_mut().unwrap().push(json!(
+        {"ifindex":12,"ifname":"wsn-short","linkinfo":{"info_kind":"bridge"},"ifalias":HOLDING_BRIDGE_ALIAS}
+    ));
+    let report = run(
+        &drop_chains(&["aclin.wsn-0000000000"]),
+        &bogus,
+        &addrs(),
+        &qdiscs(),
+    );
+    assert_eq!(
+        report.foreign_incus_chains,
+        ["inet/incus/aclin.wsn-0000000000"],
+        "a held mark only excuses canonical sandbox bridges"
+    );
+}
+
+/// The same partial rule sets WITHOUT the holding mark keep quarantining, as
+/// on main.
+#[test]
+fn attached_incompleteness_without_the_hold_still_quarantines() {
+    let mut ruleset = sample_host_ruleset();
+    ruleset["nftables"].as_array_mut().unwrap().retain(|item| {
+        let chain_name = item
+            .pointer("/chain/name")
+            .or_else(|| item.pointer("/rule/chain"))
+            .and_then(Value::as_str);
+        chain_name != Some("aclin.wsn-0000000000")
+    });
+    let report = run(&ruleset, &links(), &addrs(), &qdiscs());
+    assert_eq!(
+        report.foreign_incus_chains,
+        ["inet/incus/aclin.wsn-0000000000"]
+    );
+}

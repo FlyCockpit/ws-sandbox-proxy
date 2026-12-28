@@ -4,6 +4,14 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+### Upgrade notes
+
+- **Incus hosts: reinstall the guard (`sudo wssp host guard install --daemon-user <user>`) to pick up this fix.** The DNS-policy refresh now asks the guard to hold one sandbox bridge before it makes Incus rebuild that bridge's ACL rules; an older installed guard answers the new requests as malformed and the refresh continues without the hold, keeping the previous (quarantine-prone) behavior.
+
+### Security
+
+- The egress guard no longer quarantines a whole Incus host while wssp publishes a changed DNS policy. When an allowed domain's addresses change, the `raw.dnsmasq` PATCH makes Incus rebuild the sandbox bridge's ACL rules one chain at a time; the guard used to read the half-built rules as foreign-rule tampering and cut every sandbox on the node. wssp now asks the guard to pause only that bridge (verified cut: not admitted, tap drop-all, bridge gate read back), publishes, and releases the bridge when the rules are complete. The hold also closes the window in which the sandbox could open a connection the restored ACL would then carry. A hold that is not released (the publication failed) expires by itself after 30 s, missing chains on a held bridge are never foreign but a genuinely foreign rule on it still quarantines at once, and a failed hold aborts the publication before the rebuild starts.
+
 ## 1.8.1 - 2026-12-17
 
 ### Upgrade notes
