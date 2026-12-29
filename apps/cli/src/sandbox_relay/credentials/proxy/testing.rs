@@ -355,6 +355,8 @@ pub fn read_response(stream: &mut TcpStream) -> (u16, Vec<u8>) {
 }
 
 /// [`read_response`]; `head_only` for the response to a HEAD request.
+/// Reads no byte past a head or a `Content-Length` body: the next pipelined
+/// response may already be waiting and belongs to the next call.
 pub fn read_response_to(stream: &mut TcpStream, head_only: bool) -> (u16, Vec<u8>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut buf = Vec::new();
@@ -363,7 +365,7 @@ pub fn read_response_to(stream: &mut TcpStream, head_only: bool) -> (u16, Vec<u8
         if let Some(end) = head_end(&buf) {
             break end;
         }
-        match stream.read(&mut chunk) {
+        match stream.read(&mut chunk[..1]) {
             Ok(0) | Err(_) => return (0, buf),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }
@@ -388,7 +390,8 @@ pub fn read_response_to(stream: &mut TcpStream, head_only: bool) -> (u16, Vec<u8
         if done || code == 100 || head_only {
             break;
         }
-        match stream.read(&mut chunk) {
+        let want = length.map_or(chunk.len(), |n| (end + n - buf.len()).min(chunk.len()));
+        match stream.read(&mut chunk[..want]) {
             Ok(0) | Err(_) => break,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
         }

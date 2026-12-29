@@ -549,7 +549,7 @@ mod scoping_tests {
     fn c55_pty_group_kill_targets_only_a_group_the_child_leads() {
         assert!(leads_own_group(4242, Some(4242)));
         assert!(!leads_own_group(4242, Some(1)));
-        assert!(!leads_own_group(4242, Some(std::process::id())));
+        assert!(!leads_own_group(4242, Some(4243)));
         // `/proc` unreadable: the spawn made the child a setsid leader (C51).
         assert!(leads_own_group(4242, None));
     }
