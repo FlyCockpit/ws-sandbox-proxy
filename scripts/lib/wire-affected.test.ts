@@ -51,7 +51,11 @@ describe("the tier", () => {
       assert.ok((scripts.verify ?? "").includes(`&& ${step} &&`), `verify must run ${step}`);
     }
     const ci = readFileSync(join(ROOT, ".github/workflows/pr-checks.yml"), "utf8");
-    for (const suite of SUITES) assert.ok(ci.includes(`pnpm ${SUITE_SCRIPTS[suite]}`), suite);
+    // One matrix job runs every suite as `pnpm test:<suite>`.
+    assert.match(ci, /pnpm test:\$\{\{ matrix\.suite \}\}/);
+    const matrix = /^ +suite: \[([^\]]*)\]$/m.exec(ci)?.[1]?.split(", ").sort();
+    assert.deepEqual(matrix, BOTH);
+    for (const suite of SUITES) assert.equal(SUITE_SCRIPTS[suite], `test:${suite}`);
     assert.match(scripts["test:setup"] ?? "", / scripts\/lib\/wire-affected\.test\.ts( |$)/);
   });
 });
