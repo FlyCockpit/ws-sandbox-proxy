@@ -464,6 +464,13 @@ impl HostAuthority {
     pub fn peek_late(&self, id: &str, generation: u64, attempt: u64) -> bool {
         self.lock().peek_late(id, generation, attempt)
     }
+    /// Whether newer work on the same sandbox (or a newer attempt) replaced this
+    /// exact attempt. Positive evidence only: a refusal by `accept_completion`
+    /// also means "not adopted yet after a reconnect" or "authority closed",
+    /// where the server still waits for the result.
+    pub fn superseded(&self, id: &str, sandbox_id: &str, generation: u64, attempt: u64) -> bool {
+        self.lock().superseded(id, sandbox_id, generation, attempt)
+    }
     /// The attached session's epoch, or `None` while detached.
     pub fn session_epoch(&self) -> Option<u64> {
         self.lock().session_epoch()
@@ -1356,6 +1363,17 @@ impl AuthorityState {
     }
     fn take_late(&mut self, id: &str, generation: u64, attempt: u64) -> bool {
         self.late.remove(&(id.to_string(), generation, attempt))
+    }
+    fn superseded(&self, id: &str, sandbox_id: &str, generation: u64, attempt: u64) -> bool {
+        !self.closed
+            && (self
+                .sandbox_generation
+                .get(sandbox_id)
+                .is_some_and(|current| generation < *current)
+                || self
+                    .pending
+                    .get(id)
+                    .is_some_and(|work| (work.generation, work.attempt) > (generation, attempt)))
     }
     /// [`Self::take_late`] without consuming the credit (classifier peek).
     fn peek_late(&self, id: &str, generation: u64, attempt: u64) -> bool {

@@ -4496,12 +4496,10 @@ fn drain_finished(
                     && r.attempt == attempt
                     && super::reconcile::output_total(&r).is_some()
             }) {
-                if authority
-                    .accept_completion(&id, generation, attempt)
-                    .is_ok()
+                if !authority.superseded(&id, &item.sandbox_id, generation, attempt)
                     || authority.peek_late(&id, generation, attempt)
                 {
-                    // Still current, or its one late receipt is still owed:
+                    // Not replaced, or its one late receipt is still owed:
                     // the session must stay open so the journal output and the
                     // owed receipt replay. Peeking keeps the credit intact for
                     // `publish_completion` to spend when it actually sends.

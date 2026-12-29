@@ -5749,6 +5749,55 @@ fn a_current_commands_unacked_output_still_ends_the_session_with_a_reason() {
     assert!(authority.owned("cmd", 2, 1));
 }
 
+/// `accept_completion` also refuses work that nothing replaced: a command that
+/// finished before the new session adopted it, and any command once a journal
+/// write failure closed the authority. Its result must be kept for the replay.
+#[test]
+fn an_unreplaced_command_keeps_its_result_when_the_authority_refuses_it() {
+    for closed in [false, true] {
+        let (_dir, journal, authority, relay) = relay_parts();
+        authority.attach(1);
+        drain_guard_fixture(&journal);
+        authority
+            .accept_dispatch("cmd", "sbx", "command.run", 2, 1)
+            .unwrap();
+        let owner = authority.take_ownership("cmd", 2, 1).unwrap();
+        if closed {
+            authority.shutdown();
+        } else {
+            assert_eq!(authority.detach(Instant::now()), 1, "carried");
+            authority.attach(2);
+        }
+        assert!(authority.accept_completion("cmd", 2, 1).is_err());
+        assert!(!authority.peek_late("cmd", 2, 1));
+        relay.test_insert_output("cmd", 2, 1, sandbox_runtime::CommandOutput::lost(7));
+        relay
+            .finished_sender()
+            .send(finished_at(
+                "cmd",
+                2,
+                1,
+                OperationState::UnknownOutcome,
+                Some(owner),
+            ))
+            .unwrap();
+        let (mut socket, _peer, mut admission) = drain_guard_socket();
+        let error = drain_finished(
+            &mut socket,
+            &authority,
+            &mut admission,
+            &relay,
+            &journal,
+            &mut HashMap::new(),
+            None,
+        )
+        .expect_err("the result must replay, not be dropped");
+        assert!(error.downcast_ref::<RetryableSession>().is_some());
+        assert!(relay.output_open("cmd", 2, 1), "closed={closed}");
+        assert_eq!(relay.test_pending().lock().unwrap().len(), 1);
+    }
+}
+
 /// A superseded attempt that is owed its one late receipt is NOT retired
 /// silently: the drain path only *peeks* at the credit — it must survive the
 /// requeue, because nothing else would restore it (`begin_session` never
