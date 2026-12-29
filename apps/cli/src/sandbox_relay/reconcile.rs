@@ -1622,7 +1622,14 @@ fn publish_inventory(
             .get_or_insert_with(|| std::time::Instant::now() + super::output::DRAIN_MAX);
         while !window.ready() {
             let now = std::time::Instant::now();
-            anyhow::ensure!(now < deadline, super::connect::RetryableSession);
+            if now >= deadline {
+                return Err(anyhow::anyhow!(
+                    "receipt inventory for {id} (generation {generation}, attempt {attempt}) \
+                     could not flush {total} output bytes within the drain budget; \
+                     the session must replay it"
+                )
+                .context(super::connect::RetryableSession));
+            }
             let frames = window.poll(&id, generation, attempt, now)?;
             let last = frames
                 .last()

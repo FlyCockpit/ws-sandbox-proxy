@@ -2571,6 +2571,28 @@ impl RelaySupervisor {
             .remove(&(id.into(), generation, attempt));
     }
 
+    /// Test-only access to the completion queue (seeding stalled producers).
+    #[cfg(test)]
+    pub(super) fn test_pending(&self) -> &std::sync::Mutex<Vec<(FinishedOp, Instant)>> {
+        &self.pending
+    }
+
+    /// Test-only: register an output window exactly like `submit` would, so
+    /// the drain/grace paths can be driven without a live worker.
+    #[cfg(test)]
+    pub(super) fn test_insert_output(
+        &self,
+        id: &str,
+        generation: u64,
+        attempt: u64,
+        output: sandbox_runtime::CommandOutput,
+    ) {
+        self.outputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((id.into(), generation, attempt), OutputWindow::new(output));
+    }
+
     /// Ready completions and stalled/stale producers that need receipt recovery.
     pub fn poll_finished(&self) -> Vec<FinishedOp> {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());

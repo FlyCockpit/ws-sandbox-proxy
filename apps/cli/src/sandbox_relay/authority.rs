@@ -456,6 +456,14 @@ impl HostAuthority {
     pub fn take_late(&self, id: &str, generation: u64, attempt: u64) -> bool {
         self.lock().take_late(id, generation, attempt)
     }
+    /// Whether this exact attempt is still owed its one late receipt, without
+    /// consuming it (`take_late` consumes). A classifier must peek: the credit
+    /// may only be spent by the publication that actually sends the receipt
+    /// (`publish_completion`), never by a path that only requeues its item —
+    /// a spent credit would lose the owed late receipt on the replay session.
+    pub fn peek_late(&self, id: &str, generation: u64, attempt: u64) -> bool {
+        self.lock().peek_late(id, generation, attempt)
+    }
     /// The attached session's epoch, or `None` while detached.
     pub fn session_epoch(&self) -> Option<u64> {
         self.lock().session_epoch()
@@ -1348,6 +1356,10 @@ impl AuthorityState {
     }
     fn take_late(&mut self, id: &str, generation: u64, attempt: u64) -> bool {
         self.late.remove(&(id.to_string(), generation, attempt))
+    }
+    /// [`Self::take_late`] without consuming the credit (classifier peek).
+    fn peek_late(&self, id: &str, generation: u64, attempt: u64) -> bool {
+        self.late.contains(&(id.to_string(), generation, attempt))
     }
     fn pending(&self, id: &str) -> Option<PendingWork> {
         self.pending.get(id).cloned()

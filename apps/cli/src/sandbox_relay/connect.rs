@@ -1615,13 +1615,19 @@ pub(super) fn close_during_read(code: Option<u16>, reason: Option<&str>) -> anyh
                 error
             }
         }
-        Some(1011) => anyhow::anyhow!("sandbox relay internal error; retry the connection")
-            .context(CodedError::new(ExitCode::RelayUnavailable))
-            .context(TransportLost)
-            .context(RetryableSession),
+        Some(1011) => anyhow::anyhow!(
+            "sandbox relay closed the session with an internal error (code 1011, reason {}); reconnecting",
+            reason.filter(|reason| !reason.is_empty()).unwrap_or("none")
+        )
+        .context(CodedError::new(ExitCode::RelayUnavailable))
+        .context(TransportLost)
+        .context(RetryableSession),
         // Try again later: the same reconnect, after a longer pause.
-        Some(1013) => anyhow::anyhow!("sandbox relay is busy; reconnecting later")
-            .context(ServerBusy)
+        Some(1013) => anyhow::anyhow!(
+            "sandbox relay asked to reconnect later (code 1013, reason {})",
+            reason.filter(|reason| !reason.is_empty()).unwrap_or("none")
+        )
+        .context(ServerBusy)
             .context(TransportLost)
             .context(RetryableSession),
         // 1002: the server refused this session's protocol (WP2): a verdict,
@@ -4490,10 +4496,50 @@ fn drain_finished(
                     && r.attempt == attempt
                     && super::reconcile::output_total(&r).is_some()
             }) {
-                held.push(item);
-                held.extend(batch);
-                relay.requeue_finished(held);
-                return Err(RetryableSession.into());
+                if authority
+                    .accept_completion(&id, generation, attempt)
+                    .is_ok()
+                    || authority.peek_late(&id, generation, attempt)
+                {
+                    // Still current, or its one late receipt is still owed:
+                    // the session must stay open so the journal output and the
+                    // owed receipt replay. Peeking keeps the credit intact for
+                    // `publish_completion` to spend when it actually sends.
+                    // End it with the reason that names the attempt.
+                    tracing::warn!(
+                        operation_id = %id,
+                        generation,
+                        attempt,
+                        output_total = ?journal
+                            .lookup(&id)
+                            .and_then(|r| super::reconcile::output_total(&r)),
+                        "ending relay session: a finished command's output is \
+                         still unacknowledged and must replay on reconnect"
+                    );
+                    held.push(item);
+                    held.extend(batch);
+                    relay.requeue_finished(held);
+                    return Err(anyhow::anyhow!(
+                        "finished command {id} (generation {generation}, attempt {attempt}) \
+                         still has unacknowledged output; the session must replay it"
+                    )
+                    .context(RetryableSession));
+                }
+                // Superseded: the server fenced this attempt, so it can never
+                // accept its output again. Retiring only this window — and
+                // dropping the completion below — keeps every other sandbox
+                // on the host connected; the attempt is already settled
+                // durably in the journal.
+                tracing::info!(
+                    operation_id = %id,
+                    generation,
+                    attempt,
+                    output_total = ?journal
+                        .lookup(&id)
+                        .and_then(|r| super::reconcile::output_total(&r)),
+                    "retiring a superseded command's unacknowledged output without \
+                     publishing its completion"
+                );
             }
             // A stale completion cannot retain a slot after its exact receipt moves on.
             relay.close_output(&id, generation, attempt);

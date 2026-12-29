@@ -1699,6 +1699,22 @@ fn finished(
     }
 }
 
+/// [`finished`] at an explicit generation/attempt (the drain-guard tests use
+/// generation 2 against a generation-4 kill).
+fn finished_at(
+    id: &str,
+    generation: u64,
+    attempt: u64,
+    state: OperationState,
+    owner: Option<super::super::authority::OwnershipToken>,
+) -> FinishedOp {
+    FinishedOp {
+        generation,
+        attempt,
+        ..finished(id, state, owner)
+    }
+}
+
 fn socket_pair() -> (crate::sandbox_relay::relay_stream::RelaySocket, Wire) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -5546,5 +5562,306 @@ fn retained_stdin_resends_after_reconnect_without_duplicate_delivery() {
         );
         finish(daemon, shutdown);
         drop(wire);
+    }
+}
+
+/// Shared setup for the drain-guard tests: a journaled command result with an
+/// output total (generation 2) whose output window is still open/unACKed.
+fn drain_guard_fixture(journal: &Arc<HostJournal>) {
+    let binding = TransportBindingV11 {
+        server: "ws://example/ws/sandbox-host".into(),
+        host_owner_id: "owner-1".into(),
+        host_id: "host".into(),
+    };
+    let d: OperationDispatch = serde_json::from_value(json!({"sandboxOwnerId":"owner",
+        "operationId":"cmd","sandboxId":"sbx","kind":"command.run","resultVersion":1,
+        "processId":"proc-cmd",
+        "incusFingerprint":sandbox_runtime::CreateSandboxRequest::for_test("sbx", "key").template_digest,
+        "generation":2,"attempt":1,"idempotencyKey":"cmd","bodyHash":"a".repeat(64),"argv":["true"]}))
+    .unwrap();
+    journal
+        .record_fixture_intent(&intent_from_dispatch(journal, &binding, &d))
+        .unwrap();
+    journal.record_effect("cmd").unwrap();
+    journal
+        .record_result(
+            "cmd",
+            OperationState::UnknownOutcome,
+            Some(json!({"outputBytes": 7})),
+            None,
+            None,
+        )
+        .unwrap();
+}
+
+fn drain_guard_socket() -> (
+    crate::sandbox_relay::relay_stream::RelaySocket,
+    Wire,
+    crate::sandbox_relay::live_admission::LiveSandboxAdmission,
+) {
+    let (socket, peer) = socket_pair();
+    let admission = crate::sandbox_relay::test_support::admission(
+        4,
+        crate::sandbox_relay::live_admission::test_capacity(),
+    );
+    (socket, peer, admission)
+}
+
+/// A long `command.run` whose output window is still open (never ACKed) when
+/// its sandbox is killed by a newer generation: the kill supersedes the
+/// command's authority, so its completion can never publish. Before the fix,
+/// `drain_finished` returned a bare `RetryableSession` here and ended the
+/// whole relay session — knocking every sandbox on the host offline for the
+/// seconds of a reconnect (and again, twice, right after `registered`, when
+/// the carried item was re-polled each session).
+#[test]
+fn a_superseded_commands_unacked_output_never_ends_the_session() {
+    let (_dir, journal, authority, relay) = relay_parts();
+    authority.attach(1);
+    // Generation 2 command, killed by a generation 4 sandbox.kill. The kill
+    // advances the sandbox's observed generation and removes the command's
+    // pending authority (supersession), as the server's gen-4 dispatch does
+    // on a real host.
+    drain_guard_fixture(&journal);
+    authority
+        .accept_dispatch("cmd", "sbx", "command.run", 2, 1)
+        .unwrap();
+    let owner = authority.take_ownership("cmd", 2, 1).unwrap();
+    authority
+        .accept_dispatch("kill", "sbx", "sandbox.kill", 4, 1)
+        .unwrap();
+    let kill_owner = authority.take_ownership("kill", 4, 1).unwrap();
+    relay.test_insert_output("cmd", 2, 1, sandbox_runtime::CommandOutput::lost(7));
+    relay
+        .finished_sender()
+        .send(finished_at(
+            "cmd",
+            2,
+            1,
+            OperationState::UnknownOutcome,
+            Some(owner),
+        ))
+        .unwrap();
+    let (mut socket, mut peer, mut admission) = drain_guard_socket();
+    // drain_finished must NOT return an error here: the session stays open.
+    drain_finished(
+        &mut socket,
+        &authority,
+        &mut admission,
+        &relay,
+        &journal,
+        &mut HashMap::new(),
+        None,
+    )
+    .expect("a superseded command's leftover output must not end the session");
+    assert!(
+        !relay.output_open("cmd", 2, 1),
+        "the retired window must not block later completions"
+    );
+    // The next sandbox operation on the same socket still publishes: the host
+    // never dropped its connection.
+    relay
+        .finished_sender()
+        .send(finished_at(
+            "kill",
+            4,
+            1,
+            OperationState::Succeeded,
+            Some(kill_owner),
+        ))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        drain_finished(
+            &mut socket,
+            &authority,
+            &mut admission,
+            &relay,
+            &journal,
+            &mut HashMap::new(),
+            None,
+        )
+        .expect("the session stays open for the next completion");
+        if let Ok(Message::Text(text)) = {
+            peer.get_mut().set_nonblocking(true).unwrap();
+            let read = peer.read();
+            peer.get_mut().set_nonblocking(false).unwrap();
+            read
+        } && let DaemonControlMessage::OperationResult { operation_id, .. } =
+            parse_daemon_control(&text).unwrap()
+        {
+            assert_eq!(operation_id, "kill");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the kill completion never drained on the same socket"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The same open-output state while the attempt is still current (no
+/// supersession): the session must still end so the journal output replays
+/// on reconnect — now with a reason naming the attempt, not a bare drop.
+#[test]
+fn a_current_commands_unacked_output_still_ends_the_session_with_a_reason() {
+    let (_dir, journal, authority, relay) = relay_parts();
+    authority.attach(1);
+    drain_guard_fixture(&journal);
+    authority
+        .accept_dispatch("cmd", "sbx", "command.run", 2, 1)
+        .unwrap();
+    let owner = authority.take_ownership("cmd", 2, 1).unwrap();
+    relay.test_insert_output("cmd", 2, 1, sandbox_runtime::CommandOutput::lost(7));
+    // A current attempt's completion is polled only once its output drain is
+    // stalled (DRAIN_IDLE without ACK progress) — exactly the incident's
+    // shape after the worker's output closed without a server ACK.
+    relay.test_pending().lock().unwrap().push((
+        finished_at("cmd", 2, 1, OperationState::UnknownOutcome, Some(owner)),
+        Instant::now() - crate::sandbox_relay::output::DRAIN_IDLE,
+    ));
+    let (mut socket, _peer, mut admission) = drain_guard_socket();
+    let error = drain_finished(
+        &mut socket,
+        &authority,
+        &mut admission,
+        &relay,
+        &journal,
+        &mut HashMap::new(),
+        None,
+    )
+    .expect_err("current work with unacked output still needs the session");
+    assert!(
+        error.downcast_ref::<RetryableSession>().is_some(),
+        "the reconnect classification stays: {error:#}"
+    );
+    // The reconnect log renders `{error:#}`: the bare marker prefixes the
+    // reason. The doubled "relay session dropped: relay session dropped" of
+    // the incident must be gone, and the attempt named.
+    let text = format!("{error:#}");
+    assert_eq!(
+        text,
+        "relay session dropped: finished command cmd (generation 2, attempt 1) \
+         still has unacknowledged output; the session must replay it"
+    );
+    // The item was requeued with its ownership, ready to replay on reconnect.
+    assert!(authority.owned("cmd", 2, 1));
+}
+
+/// A superseded attempt that is owed its one late receipt is NOT retired
+/// silently: the drain path only *peeks* at the credit — it must survive the
+/// requeue, because nothing else would restore it (`begin_session` never
+/// touches `late`; `revoke` is its only writer). The session still ends so
+/// the exact-bound journal Result replays (the M5 rule), and `publish_completion`
+/// consumes the credit only when it actually sends the receipt on the next
+/// drain — not when a path merely requeues the item.
+#[test]
+fn a_late_receipt_command_still_ends_the_session_for_its_replay() {
+    let (_dir, journal, authority, relay) = relay_parts();
+    authority.attach(1);
+    drain_guard_fixture(&journal);
+    authority
+        .accept_dispatch("cmd", "sbx", "command.run", 2, 1)
+        .unwrap();
+    let owner = authority.take_ownership("cmd", 2, 1).unwrap();
+    // A carried (detached) attempt revoked by teardown is owed one late
+    // receipt: detach, then supersede through the kill's dispatch.
+    assert_eq!(authority.detach(Instant::now()), 1, "carried");
+    authority
+        .accept_dispatch("kill", "sbx", "sandbox.kill", 4, 1)
+        .unwrap();
+    assert!(
+        authority.peek_late("cmd", 2, 1),
+        "the revoked carried attempt owes one late receipt"
+    );
+    relay.test_insert_output("cmd", 2, 1, sandbox_runtime::CommandOutput::lost(7));
+    relay.test_pending().lock().unwrap().push((
+        finished_at("cmd", 2, 1, OperationState::UnknownOutcome, Some(owner)),
+        Instant::now() - crate::sandbox_relay::output::DRAIN_IDLE,
+    ));
+    let (mut socket, mut peer, mut admission) = drain_guard_socket();
+    let error = drain_finished(
+        &mut socket,
+        &authority,
+        &mut admission,
+        &relay,
+        &journal,
+        &mut HashMap::new(),
+        None,
+    )
+    .expect_err("a late-receipt attempt still ends the session for its replay");
+    assert!(
+        error.downcast_ref::<RetryableSession>().is_some(),
+        "{error:#}"
+    );
+    // The classifier must not have spent the credit: it is restored by
+    // nothing else, and the replay session has to publish the owed receipt.
+    assert!(
+        authority.peek_late("cmd", 2, 1),
+        "the requeue-only path must keep the one late receipt for the replay"
+    );
+    // The attempt's authority entry is gone (revoked), so `owned` is false by
+    // design; what matters is that the completion itself was requeued for the
+    // reconnect's late receipt, not dropped with the session.
+    let requeued = relay.test_pending().lock().unwrap();
+    assert_eq!(
+        requeued.len(),
+        1,
+        "the completion was requeued, not dropped"
+    );
+    assert_eq!(requeued[0].0.operation_id, "cmd");
+    assert!(
+        requeued[0].0.owner.is_some(),
+        "its ownership travelled with it"
+    );
+    drop(requeued);
+
+    // The replay session. Its inventory step (`publish_inventory`) replays
+    // the journaled output, sends the exact-bound receipt and, on the
+    // server's ACK, closes the window (reconcile.rs `publish_inventory`).
+    // Stand in for that completed replay by closing the window, then drain
+    // again: `poll_finished` hands the requeued completion back, the drain
+    // guard no longer sees an open window, and `publish_completion` — whose
+    // `take_late` consumes only when it actually sends — publishes the owed
+    // journal Result on this session instead of dropping it.
+    relay.close_output("cmd", 2, 1);
+    drain_finished(
+        &mut socket,
+        &authority,
+        &mut admission,
+        &relay,
+        &journal,
+        &mut HashMap::new(),
+        None,
+    )
+    .expect("the replay drain publishes the late receipt and stays open");
+    until_receipt(&mut peer, "cmd");
+    assert!(
+        !authority.peek_late("cmd", 2, 1),
+        "publish_completion consumed the credit by sending the receipt"
+    );
+}
+
+/// Reads the peer until an `OperationReceipt` for `id` arrives (the late
+/// receipt's exact-bound journal Result) or a 5 s deadline passes.
+fn until_receipt(socket: &mut Wire, id: &str) -> DaemonControlMessage {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        socket.get_mut().set_nonblocking(true).unwrap();
+        let read = socket.read();
+        socket.get_mut().set_nonblocking(false).unwrap();
+        if let Ok(Message::Text(text)) = read
+            && let Ok(parsed) = parse_daemon_control(&text)
+            && let DaemonControlMessage::OperationReceipt { operation_id, .. } = &parsed
+            && operation_id == id
+        {
+            return parsed;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the late receipt never reached the replay session"
+        );
+        thread::sleep(Duration::from_millis(5));
     }
 }
