@@ -1500,7 +1500,21 @@ export function createCommandsApi(
       cancelAndWait: (options) => cancelAndWait(operationId, options),
     };
   }
+  /**
+   * A settled start failure carried out of the start poll as a done result:
+   * poll() classifies `unavailable`/`timeout`/`capacity` as transient and
+   * would retry them to the deadline, discarding the operation's real,
+   * terminal answer. Unwrapped by the caller, which throws the carried error
+   * unchanged (it keeps its `operationErrorCode`, so startObservationError
+   * passes it through instead of rewrapping it as unknown).
+   */
+  class SettledStartError {
+    constructor(readonly error: unknown) {}
+  }
   function startObservationError(error: unknown, context: PollContext) {
+    // Only a bare wait end (aborted/timeout with no operation error code)
+    // becomes "may continue"; a definitive error keeps its operationErrorCode
+    // and passes through attachErrorContext unchanged.
     if (
       context.operationId &&
       isWsspError(error) &&
@@ -1558,7 +1572,7 @@ export function createCommandsApi(
       context.operationId = receipt.operationId;
       context.phase = "start";
       const startPolling = resolvePolling(defaults, waitOptions, deadline.remaining(context));
-      const ref = await poll<ProcessRef>(
+      const ref = await poll<ProcessRef | SettledStartError>(
         async (signal, { remainingMs }) => {
           // The server holds a not-ready read until the start evidence lands.
           const { value: read, waited } = await longPollRead(
@@ -1594,13 +1608,25 @@ export function createCommandsApi(
             params: { id: receipt.operationId },
             signal,
           });
-          ensureSucceeded(status, context);
+          // A terminal outcome without a command identity is settled: throw
+          // the operation's real error at once instead of letting poll retry
+          // it to the deadline (it would end "execution may continue").
+          // ensureSucceeded returns normally only for a succeeded status,
+          // which stays the protocol error (identity is still unavailable).
+          let settled: SettledStartError | null = null;
+          try {
+            ensureSucceeded(status, context);
+          } catch (error) {
+            settled = new SettledStartError(error);
+          }
+          if (settled) return { done: true, value: settled };
           throw protocolError(context, "command start identity is unavailable.");
         },
         startPolling,
         options.signal,
         context,
       );
+      if (ref instanceof SettledStartError) throw ref.error;
       if (!foregroundDeadline && stdin !== undefined)
         await writeStdinInner(
           receipt.operationId,
