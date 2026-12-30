@@ -135,6 +135,10 @@ pub struct FinishedOp {
     /// status, time since last seen Running) for the operator log only. The
     /// error message is reduced to its code; these never reach the wire.
     pub readiness_detail: Option<sandbox_runtime::NotRunningDetail>,
+    /// Log-only step label of an unknown outcome: which host observation gave
+    /// up (constant, like `readiness_detail`; precedent of the readiness
+    /// channel). Never in DispatchError, the journal or any wire frame.
+    pub diagnostic_step: Option<&'static str>,
 }
 /// Tests compare and keep completions; a copy never carries ownership.
 #[cfg(test)]
@@ -152,6 +156,7 @@ impl Clone for FinishedOp {
             interim: self.interim,
             owner: None,
             readiness_detail: self.readiness_detail.clone(),
+            diagnostic_step: self.diagnostic_step,
         }
     }
 }
@@ -4914,6 +4919,9 @@ fn finish_dispatch(
         && finished.payload.is_none()
     {
         finished.state = OperationState::UnknownOutcome;
+        // Log-only: the Succeeded-without-payload conversion never reached the
+        // runtime, so this names the missing start identity, not a guest step.
+        finished.diagnostic_step = Some("command_birth_missing");
         finished.error = Some(DispatchError {
             check: None,
             reason: None,
@@ -5077,7 +5085,10 @@ fn log_operation_finished(
     }
 }
 
-/// Readiness labels and optional typed host facts, never error-message text.
+/// Readiness labels, optional typed host facts and an unknown outcome's
+/// failing step — constant labels only, never error-message text. Every
+/// unknown outcome carries a step so no such log line has an empty `detail`.
+const UNKNOWN_STEP_FALLBACK: &str = "unknown_step_unlabelled";
 fn readiness_log_detail(finished: &FinishedOp) -> String {
     let check = finished
         .error
@@ -5093,12 +5104,26 @@ fn readiness_log_detail(finished: &FinishedOp) -> String {
         })
         .map(|check| check.as_str());
     let host = finished.readiness_detail.as_ref().map(ToString::to_string);
-    match (check, host) {
-        (Some(check), Some(host)) => format!("{check}; {host}"),
-        (Some(check), None) => check.to_owned(),
-        (None, Some(host)) => host,
-        (None, None) => String::new(),
+    // An unknown outcome always names its failing step. A readiness check or
+    // host fact already says why (and applies to any outcome), so the step
+    // only fills the remaining gap; the fallback keeps `detail` non-empty.
+    let step =
+        if finished.state == OperationState::UnknownOutcome && check.is_none() && host.is_none() {
+            Some(finished.diagnostic_step.unwrap_or(UNKNOWN_STEP_FALLBACK))
+        } else {
+            None
+        };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(check) = check {
+        parts.push(check.to_owned());
     }
+    if let Some(host) = host {
+        parts.push(host);
+    }
+    if let Some(step) = step {
+        parts.push(step.to_owned());
+    }
+    parts.join("; ")
 }
 
 pub(super) fn finish_effect(
@@ -5127,6 +5152,7 @@ fn finish_bound(
     result: Result<DispatchSuccess, DispatchFailure>,
 ) -> FinishedOp {
     let mut readiness_detail = None;
+    let mut diagnostic_step = None;
     let (state, payload, download, error) = match result {
         Ok(success) => {
             let (payload, download, terminal) = success.into_value();
@@ -5167,6 +5193,9 @@ fn finish_bound(
             // Typed host facts, carried apart from the message (which is
             // reduced to its code below).
             readiness_detail = error.not_running_detail().cloned();
+            // The failing step of an unknown outcome, carried apart from the
+            // message for the operator log only.
+            diagnostic_step = error.diagnostic();
             let detail = runtime_err(error);
             (state, payload, None, Some(detail))
         }
@@ -5196,6 +5225,7 @@ fn finish_bound(
         download,
         interim: false,
         readiness_detail,
+        diagnostic_step,
         owner: None,
     }
 }
@@ -5263,6 +5293,9 @@ fn run_supervised(
                 download: None,
                 interim: true,
                 readiness_detail: None,
+                // The interim UNKNOWN receipt itself is not the failure; this
+                // names the interim stop observation that published it.
+                diagnostic_step: Some("command_stop_interim"),
                 owner: None,
             };
             wrap_typed_result(&job.dispatch, &mut observation, None);
@@ -6521,6 +6554,7 @@ exit 1
             download: None,
             interim: false,
             readiness_detail: None,
+            diagnostic_step: None,
             owner: None,
         }
     }
@@ -7916,6 +7950,7 @@ exit 1
                 download: None,
                 interim: false,
                 readiness_detail: None,
+                diagnostic_step: None,
                 owner: None,
             };
             if d.result_version == Some(1) {
@@ -8527,7 +8562,7 @@ exit 1
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn env_frame_refusal_retains_uncertain_effect_receipt_until_evidence() {
+    fn env_frame_refusal_with_late_stdin_error_reports_proven_setup_failure() {
         for supervised in [false, true] {
             for mode in ["refuse", "late"] {
                 let dir = tempfile::tempdir().unwrap();
@@ -8621,26 +8656,20 @@ exit 1
                 }
                 let result = done(&relay, "command");
                 assert!(!root.join("target-ran").exists());
-                if mode == "late" {
-                    assert_eq!(result.state, OperationState::UnknownOutcome);
-                    assert_eq!(result.error.unwrap().code, SandboxErrorCode::UnknownOutcome);
-                    // An unresolved effect remains journaled/charged; no failed
-                    // result or implicit retry can release its sandbox slot.
-                    assert_eq!(
-                        journal.lookup("command").unwrap().phase,
-                        super::super::journal::ReceiptPhase::Effect
-                    );
-                } else {
-                    assert_eq!(result.state, OperationState::Failed);
-                    assert_eq!(
-                        result.error.unwrap().code,
-                        SandboxErrorCode::HostEffectNotIssued
-                    );
-                    assert_eq!(
-                        journal.lookup("command").unwrap().phase,
-                        super::super::journal::ReceiptPhase::Result
-                    );
-                }
+                // Task #19: the late EPIPE lands after the wrapper's own
+                // refusal frames were emitted (the fixture waits for them),
+                // so the outcome is the proven setup failure — safe to
+                // retry — instead of an unknown receipt that pinned the
+                // sandbox slot. The journaled receipt settles as a result.
+                assert_eq!(result.state, OperationState::Failed);
+                assert_eq!(
+                    result.error.unwrap().code,
+                    SandboxErrorCode::HostEffectNotIssued
+                );
+                assert_eq!(
+                    journal.lookup("command").unwrap().phase,
+                    super::super::journal::ReceiptPhase::Result
+                );
             }
         }
     }
@@ -8805,6 +8834,7 @@ exit 1
             download: None,
             interim: false,
             readiness_detail: None,
+            diagnostic_step: None,
             owner: None,
         };
         for (not_issued, level, other) in [(true, "WARN", "ERROR"), (false, "ERROR", "WARN")] {
@@ -8896,6 +8926,7 @@ exit 1
             download: None,
             interim: false,
             readiness_detail: None,
+            diagnostic_step: None,
             owner: None,
         };
         // Exercise the public stdin/result arbitration boundary with an unsanitized
@@ -9116,7 +9147,8 @@ exit 1
             assert!(!text.contains("<x>"), "{text}");
         }
 
-        // Any other failure carries no detail.
+        // Any other failure carries no readiness detail; an unknown outcome
+        // still logs its (fallback) step so `detail` is never empty.
         let finished = finish_bound(
             "op-other",
             "sbx",
@@ -9126,7 +9158,117 @@ exit 1
                 RuntimeError::new(SandboxErrorCode::GuestUnavailable, SENTINEL),
             ))),
         );
-        assert_eq!(readiness_log_detail(&finished), "");
+        assert_eq!(
+            readiness_log_detail(&finished),
+            super::UNKNOWN_STEP_FALLBACK
+        );
+    }
+
+    /// Every unknown outcome logs the runtime step that gave up in `detail`,
+    /// and only that constant label: the private runtime message stays out of
+    /// the log, the journal receipt and the wire DispatchError. Non-unknown
+    /// outcomes never render the step. Without the label the fallback keeps
+    /// every unknown `detail` non-empty.
+    #[test]
+    fn an_unknown_outcome_logs_its_failing_step_and_never_its_message() {
+        const SENTINEL: &str = "synthetic-unknown-step-u2605";
+        let finish = |step: Option<&'static str>| {
+            finish_bound(
+                "op-unknown",
+                "sbx",
+                1,
+                1,
+                Err(DispatchFailure::Effect(match step {
+                    Some(step) => EffectError::from(
+                        RuntimeError::new(SandboxErrorCode::UnknownOutcome, SENTINEL)
+                            .with_diagnostic(step),
+                    ),
+                    None => EffectError::from(RuntimeError::new(
+                        SandboxErrorCode::UnknownOutcome,
+                        SENTINEL,
+                    )),
+                })),
+            )
+        };
+        for kind in ["command.run", "sandbox.reconnect"] {
+            for step in [Some("command_no_exit_frame"), None] {
+                let finished = finish(step);
+                assert_eq!(finished.state, OperationState::UnknownOutcome);
+                assert_eq!(finished.error.as_ref().unwrap().message, "unknown_outcome");
+                assert_eq!(finished.diagnostic_step, step);
+                let expected = step.unwrap_or(super::UNKNOWN_STEP_FALLBACK);
+                assert_eq!(readiness_log_detail(&finished), expected);
+                for format in [
+                    crate::logging::LogFormat::Text,
+                    crate::logging::LogFormat::Json,
+                ] {
+                    let ((), captured) = crate::logging::with_subscriber(
+                        format,
+                        tracing_subscriber::EnvFilter::new("trace"),
+                        || {
+                            log_operation_finished(
+                                kind,
+                                &finished,
+                                false,
+                                Duration::from_millis(237),
+                            )
+                        },
+                    );
+                    let text = String::from_utf8_lossy(&captured).to_string();
+                    // The detail field carries the step and is never empty.
+                    let (outcome, detail) = match format {
+                        crate::logging::LogFormat::Text => (
+                            "outcome=\"unknown\"".to_owned(),
+                            format!("detail={expected}"),
+                        ),
+                        crate::logging::LogFormat::Json => (
+                            "\"outcome\":\"unknown\"".to_owned(),
+                            format!("\"detail\":\"{expected}\""),
+                        ),
+                    };
+                    assert!(text.contains(&outcome), "{text}");
+                    assert!(text.contains(&detail), "{text}");
+                    assert!(!text.contains("detail= "), "{text}");
+                    assert!(!text.contains("\"detail\":\"\""), "{text}");
+                    assert!(!text.contains(SENTINEL), "{text}");
+                }
+            }
+        }
+        // The wire error and the journal receipt stay bare codes.
+        let journal_dir = tempfile::tempdir().unwrap();
+        let binding = TransportBindingV11 {
+            server: "wss://example".into(),
+            host_owner_id: "owner".into(),
+            host_id: "host".into(),
+        };
+        let journal =
+            crate::sandbox_relay::test_support::open_journal(journal_dir.path(), &binding).unwrap();
+        let d = dispatch("op-unknown", "command.run", 1);
+        journal
+            .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &d))
+            .unwrap();
+        let persisted = persist_finished(&journal, finish(Some("command_no_exit_frame")));
+        assert_eq!(persisted.diagnostic_step, Some("command_no_exit_frame"));
+        assert_eq!(persisted.error.as_ref().unwrap().message, "unknown_outcome");
+        let receipt = serde_json::to_string(&journal.lookup("op-unknown").unwrap()).unwrap();
+        assert!(!receipt.contains("command_no_exit_frame"), "{receipt}");
+        assert!(!receipt.contains(SENTINEL), "{receipt}");
+        // A definite (refused, non-unknown) outcome keeps the old empty detail.
+        let failed = finish_bound(
+            "op-failed",
+            "sbx",
+            1,
+            1,
+            Err(DispatchFailure::Rejected(DispatchError {
+                check: None,
+                reason: None,
+                code: SandboxErrorCode::GuestUnavailable.into(),
+                message: "guest_unavailable".into(),
+            })),
+        );
+        assert_eq!(failed.state, OperationState::Failed);
+        assert_eq!(failed.diagnostic_step, None);
+        assert_eq!(readiness_log_detail(&failed), "");
     }
 
     /// A template capture is refused before any

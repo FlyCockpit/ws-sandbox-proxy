@@ -29,6 +29,82 @@ fn mailbox(supervisor: &ExecSupervisor, op: &str) -> mpsc::Receiver<StdinMsg> {
     rx
 }
 
+/// Task #19: a signal-interrupted stdin transfer is retried, never fatal
+/// input loss — like every other daemon transfer (`pty`, `channel`,
+/// `owned_child`). A real error (EPIPE on a guest-closed stdin) still
+/// sets the failure flag.
+#[test]
+fn pump_stdin_retries_interrupted_writes_and_still_fails_on_real_errors() {
+    struct Flaky {
+        interruptions: std::cell::Cell<usize>,
+        written: Vec<u8>,
+    }
+    impl std::io::Write for Flaky {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.interruptions.get() > 0 {
+                self.interruptions.set(self.interruptions.get() - 1);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "signal interrupted the write",
+                ));
+            }
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let failed = AtomicBool::new(false);
+    let writer = Flaky {
+        interruptions: std::cell::Cell::new(3),
+        written: Vec::new(),
+    };
+    let permit = StdinBudget::default()
+        .try_acquire(("op-flaky".into(), 1, 1), 4)
+        .expect("permit");
+    tx.send(StdinMsg {
+        bytes: b"data".to_vec(),
+        _permit: permit,
+    })
+    .unwrap();
+    drop(tx);
+    let mut writer = writer;
+    pump_stdin(&mut writer, Some(b"env".to_vec()), rx, &failed, None);
+    assert!(
+        !failed.load(Ordering::Acquire),
+        "an interrupted write was treated as lost input"
+    );
+    assert_eq!(writer.written, b"envdata");
+
+    struct Broken;
+    impl std::io::Write for Broken {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(libc::EPIPE))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (tx, rx) = mpsc::channel();
+    let permit = StdinBudget::default()
+        .try_acquire(("op-broken".into(), 1, 1), 4)
+        .expect("permit");
+    tx.send(StdinMsg {
+        bytes: b"data".to_vec(),
+        _permit: permit,
+    })
+    .unwrap();
+    drop(tx);
+    let mut broken = Broken;
+    pump_stdin(&mut broken, Some(b"env".to_vec()), rx, &failed, None);
+    assert!(
+        failed.load(Ordering::Acquire),
+        "a real write error stays fatal"
+    );
+}
+
 fn capacity_refusal(outcome: EffectOutcome<()>) {
     let error = outcome.expect_err("stdin must refuse excess storage");
     assert!(matches!(error, EffectError::NotIssued(_)), "{error:?}");

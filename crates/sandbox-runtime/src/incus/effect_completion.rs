@@ -243,6 +243,13 @@ pub(super) fn command_outcome(
     } else {
         OperationState::UnknownOutcome
     };
+    // Log-only step label: which completion record is missing. No guest or
+    // workload text ever enters it.
+    let missing = if guest_pid.is_none() {
+        "command_no_start_banner"
+    } else {
+        "command_no_exit_frame"
+    };
     let response = RunCommandResponse {
         command: CommandRecord {
             operation_id: request.operation_id.clone(),
@@ -268,7 +275,7 @@ pub(super) fn command_outcome(
         },
     };
     if state == OperationState::UnknownOutcome {
-        Err(EffectError::unknown_command(response).into())
+        Err(EffectError::unknown_command(response, missing).into())
     } else {
         Ok(completed(response))
     }

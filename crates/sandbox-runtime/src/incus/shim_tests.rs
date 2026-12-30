@@ -3132,7 +3132,7 @@ PYIMAGE
           head -c 65536 /dev/zero >&2
         fi
         code=0
-        if [ "$mode" = "exit1" ] || [ "$mode" = "cli_transport_loss" ]; then
+        if [ "$mode" = "exit1" ] || [ "$mode" = "exit1_hold_stdin" ] || [ "$mode" = "exit1_hold_pipes" ] || [ "$mode" = "cli_transport_loss" ]; then
           code=1
         fi
         if [ "$mode" = "exit255" ]; then
@@ -3145,6 +3145,21 @@ PYIMAGE
         fi
         if [ -n "$exit_nonce" ] && [ "$mode" != "cli_transport_loss" ]; then
           printf '\nWSSP_EXIT %s %s\n' "$exit_nonce" "$code" >&2
+        fi
+        if [ "$mode" = "exit1_hold_stdin" ]; then
+          # Task #19 repro: the command completes (frames + exit above) but
+          # stdin stays open past the end, so a late stdin write meets a
+          # closed pipe after the exit frame is already in evidence.
+          sleep 2
+        fi
+        if [ "$mode" = "exit1_hold_pipes" ]; then
+          # rev-2-1 repro: a descendant in its own session inherits the
+          # transport pipes and outlives the leader, so the output pumps
+          # never finish reading a stream whose banner + exit frame already
+          # arrived. Its pid lets the test reap it; the settle's local kill
+          # cannot reach it (different group).
+          ( setsid sleep 30 & echo $! > "$statedir/holder-pid" )
+          sleep 0.1
         fi
         exit "$code"
         ;;
@@ -5740,7 +5755,98 @@ fn cli_transport_loss_without_completion_is_unknown() {
     );
 }
 
+/// Task #19 repro: a command that ran to its end — banner plus its own
+/// final exit frame in evidence — must report its exit code even when a
+/// late stdin write fails after the frame arrived (the shared `io_failed`
+/// race: stdin stays open past the end, the host writes queued stdin to a
+/// closed pipe, and the wait used to mint UNKNOWN without ever consulting
+/// the completed evidence). Deterministic stand-in for the production
+/// 1-in-400 fast-command losses at 225-310 ms.
 #[test]
+fn fast_command_with_late_stdin_loss_reports_its_exit_code() {
+    let supervisor = ExecSupervisor::new(client_for("exit1_hold_stdin"));
+    let mut request = run_req("cmd-fast-stdin-loss");
+    // Queued stdin keeps the pipe open with data in flight; the shim
+    // command completes first and closes its end, so the host write
+    // meets EPIPE after the exit frame is already written.
+    request.stdin = Some(vec![b'x'; 512 * 1024]);
+    let response = run_bound!(supervisor, run(&request)).expect("exit code");
+    assert_eq!(response.command.exit_code, Some(1));
+    assert_eq!(
+        response.command.state,
+        sandbox_protocol::OperationState::Succeeded
+    );
+    assert!(response.command.guest_pid.is_some());
+}
+
+/// Task #19 control: genuinely unprovable evidence stays UNKNOWN with its
+/// missing-step label — a banner with no completion frame is never
+/// guessed into a result.
+#[test]
+fn fast_command_without_exit_frame_stays_unknown_with_step_label() {
+    let supervisor = ExecSupervisor::new(client_for("cli_transport_loss"));
+    let err = run_bound!(supervisor, run(&run_req("cmd-fast-loss"))).expect_err("unknown");
+    assert_eq!(err.code, SandboxErrorCode::UnknownOutcome);
+    assert_eq!(
+        err.state(),
+        sandbox_protocol::OperationState::UnknownOutcome
+    );
+    assert_eq!(err.diagnostic(), Some("command_no_exit_frame"));
+}
+
+/// Task #19 companion: through the supervisor the same late stdin loss
+/// reports the exit code (previously misnamed "binds its birth" — the shim
+/// emits no READY record, so no birth binds here). A Succeeded without a
+/// birth payload would be converted back to UNKNOWN on purpose, so this
+/// also keeps the settle from minting a payload-less success.
+#[test]
+fn fast_command_with_late_stdin_loss_reports_its_exit_code_through_the_supervisor() {
+    let supervisor = ExecSupervisor::new(client_for("exit1_hold_stdin"));
+    let mut request = run_req("cmd-fast-birth");
+    request.stdin = Some(vec![b'x'; 512 * 1024]);
+    let response = run_bound!(supervisor, run(&request)).expect("exit code");
+    assert_eq!(response.command.exit_code, Some(1));
+    assert!(response.command.guest_pid.is_some());
+    // The shim emits no READY record, so no birth binds here; the exact
+    // stream's READY-at-every-split binding is proven in frames.rs. What
+    // this asserts is the settle repaired: a completed command is not
+    // lost to UNKNOWN (which in the supervisor would also require the
+    // birth for a versioned payload).
+}
+
+/// rev-2-1: a descendant that outlives the leader inherits the transport
+/// pipes, so the output pumps never finish reading the stream. The gate used
+/// to skip its completeness check when the 1 s drain expired and mint
+/// Succeeded from a surviving frame over partial buffers. Red-then-green:
+/// Succeeded before, UNKNOWN with the site label after.
+#[test]
+fn a_descendant_holding_the_pipes_keeps_the_frame_unknown() {
+    let (client, log) = client_for_with_log("exit1_hold_pipes");
+    let supervisor = ExecSupervisor::new(client);
+    let mut request = run_req("cmd-pump-hold");
+    // The deadline settles the wait once the leader has exited but a
+    // descendant still holds the pipes; the frame must not be guessed from
+    // partial buffers (rev-2-1).
+    request.timeout_ms = Some(600);
+    let err = run_bound!(supervisor, run(&request)).expect_err("unknown");
+    assert_eq!(err.code, SandboxErrorCode::UnknownOutcome);
+    assert_eq!(
+        err.state(),
+        sandbox_protocol::OperationState::UnknownOutcome
+    );
+    assert_eq!(
+        err.diagnostic(),
+        Some("exec_wait_unfinished_pumps"),
+        "the site's own step label survives the refused guess"
+    );
+    // Reap the pipe-holding descendant the shim spawned.
+    if let Ok(pid) = fs::read_to_string(log.parent().unwrap().join("holder-pid")) {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid.trim()])
+            .status();
+    }
+}
+
 fn ensure_project_rejects_create_race_private_image_store() {
     let (client, log) = client_for_project("project_create_race", "wssp");
     seed_race_project_metadata(Path::new(&client.binary), "wssp", true, false);

@@ -129,7 +129,10 @@ impl RuntimeError {
     pub fn diagnostic(&self) -> Option<&'static str> {
         self.diagnostic
     }
-    pub(crate) fn with_diagnostic(mut self, label: &'static str) -> Self {
+    /// Attach a constant log-only label (never guest or host text). Same
+    /// channel as [`Self::with_readiness_check`]: it never changes the wire
+    /// error, the journal receipt or any classification.
+    pub fn with_diagnostic(mut self, label: &'static str) -> Self {
         self.diagnostic = Some(label);
         self
     }

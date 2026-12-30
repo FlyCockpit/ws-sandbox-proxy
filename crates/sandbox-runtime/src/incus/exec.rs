@@ -42,13 +42,21 @@ use super::frames::{GuestPid, has_completion_frame, parse_supervised_frames};
 
 const POLL: Duration = Duration::from_millis(20);
 
+/// Log-only step labels for the two unknown outcomes a proven-or-park stop
+/// path can still end with (which observation gave up; never guest text).
+const FINISH_CANCEL_UNPROVEN_STOP: &str = "exec_stop_unproven";
+const FINISH_CANCEL_LOCAL_DRAIN: &str = "exec_stop_local_drain";
+
 pub(super) fn env_wrapper_failure(error: RuntimeError) -> EffectError {
     // Only the nonce-bound Python preflight refusal proves this no-effect
-    // outcome. Other setup errors retain their existing uncertainty/code.
+    // outcome. Other setup errors retain their existing uncertainty/code, with
+    // a constant log label naming the setup step that gave up.
     if error.readiness_check() == Some(sandbox_protocol::ReadinessCheck::Python3Missing) {
         crate::before_issue::not_issued(
             error.command(sandbox_protocol::results::FailureEffect::None),
         )
+    } else if error.diagnostic().is_none() {
+        error.with_diagnostic("env_tools_probe").into()
     } else {
         error.into()
     }
@@ -1296,10 +1304,15 @@ impl ExecSupervisor {
                 .is_some_and(|permit| permit.is_cancelled())
             {
                 // Local cleanup of our own child is allowed after revocation;
-                // new guest effects are not. Its outcome remains uncertain.
-                self.kill_local_groups_for(Some(&request.operation_id));
-                reap_child(child);
-                return Err(unknown_wait(
+                // new guest effects are not. Its outcome remains uncertain —
+                // unless the command already proved its own end in the final
+                // evidence, which a revocation landing after the exit frame
+                // must never erase (task #19). The cancellation also closes
+                // stdin, so the shared stdin-write failure flag says nothing
+                // about the output streams: their own completeness proof
+                // (`output_failed`) arbitrates.
+                return self.settle_from_evidence(
+                    child,
                     request,
                     &out_rx,
                     &err_rx,
@@ -1307,7 +1320,11 @@ impl ExecSupervisor {
                     &mut stderr_buf,
                     pumps,
                     output_start,
-                ));
+                    pid_nonce,
+                    start_decided,
+                    &output_failed,
+                    WAIT_UNKNOWN_PERMIT_CANCELLED,
+                );
             }
             drain_pipe(&out_rx, &mut stdout_buf);
             drain_pipe(&err_rx, &mut stderr_buf);
@@ -1366,9 +1383,15 @@ impl ExecSupervisor {
                 && stdout_buf.is_empty()
                 && missing_record.as_bytes().starts_with(&stderr_buf);
             if io_failed.load(Ordering::Acquire) && !awaiting_launch_refusal {
-                self.kill_local_groups_for(Some(&request.operation_id));
-                reap_child(child);
-                return Err(unknown_wait(
+                // A failed transfer ends the host side of the command only
+                // when the final evidence cannot decide it. The local
+                // transport is stopped (harmless for a command that already
+                // emitted its terminal record) and the evidence arbitrates:
+                // a stdin EPIPE landing after the command's own completion
+                // frame reports that frame's outcome instead of UNKNOWN
+                // (task #19). Output loss stays UNKNOWN (rev-2-1).
+                return self.settle_from_evidence(
+                    child,
                     request,
                     &out_rx,
                     &err_rx,
@@ -1376,7 +1399,11 @@ impl ExecSupervisor {
                     &mut stderr_buf,
                     pumps,
                     output_start,
-                ));
+                    pid_nonce,
+                    start_decided,
+                    &output_failed,
+                    WAIT_UNKNOWN_IO_FAILED,
+                );
             }
 
             // Exit observed without reaping: the group kill below (pipes
@@ -1396,8 +1423,8 @@ impl ExecSupervisor {
                             thread::sleep(POLL);
                             continue;
                         }
-                        self.kill_local_groups_for(Some(&request.operation_id));
-                        return Err(unknown_wait(
+                        return self.settle_from_evidence(
+                            child,
                             request,
                             &out_rx,
                             &err_rx,
@@ -1405,7 +1432,11 @@ impl ExecSupervisor {
                             &mut stderr_buf,
                             pumps,
                             output_start,
-                        ));
+                            pid_nonce,
+                            start_decided,
+                            &output_failed,
+                            WAIT_UNKNOWN_UNFINISHED_PUMPS,
+                        );
                     }
                     for pump in pumps.0.drain(output_start..) {
                         if pump.join().is_err() {
@@ -1426,7 +1457,13 @@ impl ExecSupervisor {
                             exit_code,
                         );
                     if io_failed.load(Ordering::Acquire) && !launch_refused {
-                        return Err(unknown_wait(
+                        // The child has exited; a transfer failure that
+                        // landed after the command's own completion frame
+                        // must not erase that proven outcome (task #19). A
+                        // missing frame stays UNKNOWN through the same
+                        // labelled site.
+                        return self.settle_from_evidence(
+                            child,
                             request,
                             &out_rx,
                             &err_rx,
@@ -1434,7 +1471,11 @@ impl ExecSupervisor {
                             &mut stderr_buf,
                             pumps,
                             output_start,
-                        ));
+                            pid_nonce,
+                            start_decided,
+                            &output_failed,
+                            WAIT_UNKNOWN_IO_FAILED,
+                        );
                     }
                     if let Some(pid) =
                         parse_supervised_frames(&[], &stderr_buf, pid_nonce).pid_frame
@@ -1453,9 +1494,11 @@ impl ExecSupervisor {
                 }
                 Ok(None) => {}
                 Err(_err) => {
-                    self.kill_local_groups_for(Some(&request.operation_id));
-                    reap_child(child);
-                    return Err(unknown_wait(
+                    // A failed exit observation proves nothing; the final
+                    // evidence still decides what it can (task #19), but only
+                    // from complete output (rev-2-1).
+                    return self.settle_from_evidence(
+                        child,
                         request,
                         &out_rx,
                         &err_rx,
@@ -1463,7 +1506,11 @@ impl ExecSupervisor {
                         &mut stderr_buf,
                         pumps,
                         output_start,
-                    ));
+                        pid_nonce,
+                        start_decided,
+                        &output_failed,
+                        WAIT_UNKNOWN_CHILD_STATUS,
+                    );
                 }
             }
 
@@ -1502,9 +1549,11 @@ impl ExecSupervisor {
                 // authority: stop only the locally owned transport (which also
                 // releases inherited pipes). No PID file, no blind guest kill;
                 // the outcome stays UNKNOWN for lifecycle reconciliation.
-                self.kill_local_groups_for(Some(&request.operation_id));
-                reap_child(child);
-                return Err(unknown_wait(
+                // A command whose own exit/setup-failure frame arrived by
+                // expiry is proven by that final evidence, not erased by the
+                // clock (task #19).
+                return self.settle_from_evidence(
+                    child,
                     request,
                     &out_rx,
                     &err_rx,
@@ -1512,7 +1561,11 @@ impl ExecSupervisor {
                     &mut stderr_buf,
                     pumps,
                     output_start,
-                ));
+                    pid_nonce,
+                    start_decided,
+                    &output_failed,
+                    WAIT_UNKNOWN_SETUP_EXPIRED,
+                );
             }
             thread::sleep(timer.remaining(now).map_or(POLL, |left| POLL.min(left)));
         }
@@ -1639,11 +1692,10 @@ impl ExecSupervisor {
                     }
                 }
                 // Guest termination does not excuse a missing pipe/reap proof.
-                return Err(EffectError::unknown_command(command_observation(
-                    request,
-                    stdout.clone(),
-                    stderr.clone(),
-                ))
+                return Err(EffectError::unknown_command(
+                    command_observation(request, stdout.clone(), stderr.clone()),
+                    FINISH_CANCEL_UNPROVEN_STOP,
+                )
                 .into());
             }
             let response = command_observation(request, stdout.clone(), stderr.clone());
@@ -1691,11 +1743,10 @@ impl ExecSupervisor {
                         exit_code: -1,
                     }));
                 }
-                return Err(EffectError::unknown_command(command_observation(
-                    request,
-                    stdout.clone(),
-                    stderr.clone(),
-                ))
+                return Err(EffectError::unknown_command(
+                    command_observation(request, stdout.clone(), stderr.clone()),
+                    FINISH_CANCEL_LOCAL_DRAIN,
+                )
                 .into());
             }
             // A failed guest helper keeps child/pipes with this owner for at
@@ -1703,6 +1754,109 @@ impl ExecSupervisor {
             // lifecycle/shutdown revocation.
             thread::sleep(POLL);
         }
+    }
+
+    /// Final-evidence arbitration for the wait loop's give-up sites (task #19).
+    ///
+    /// A host-side failure (permit revocation, a failed stdin/stdout
+    /// transfer, a failed exit observation, pumps still held by a
+    /// descendant) proves nothing about the guest command. Every such site
+    /// stops only the local transport here — killing an already-finished
+    /// command's transport is harmless — reaps and drains it, and THEN
+    /// decides from the final evidence: the nonce-bound banner plus a
+    /// completion frame is the command's own terminal record, so the
+    /// outcome is that natural result; a late stdin EPIPE or a revocation
+    /// landing after the last guest byte never erases it. Anything else
+    /// (no banner, a missing, truncated or invalid frame, garbage after
+    /// the frame) stays UNKNOWN with the site's existing label.
+    ///
+    /// The frame is only ever read as the command's own terminal record
+    /// when the output evidence is COMPLETE (`output_failed` from every
+    /// caller, re-joined pump panics here): a frame read from a partly
+    /// lost or truncated stream proves nothing (rev-2-1) — the record may
+    /// be a fragment and the real outcome was in the lost bytes. Never
+    /// guesses. `settle_from_evidence` arbitrates a purely stdin-side
+    /// failure from complete frames; a caller cannot pass the shared
+    /// `io_failed` flag here, whose producers (stdin writes, output reads,
+    /// pump joins) prove different mechanisms.
+    #[allow(clippy::too_many_arguments)]
+    fn settle_from_evidence(
+        &self,
+        child: &mut crate::HostChild,
+        request: &RunCommandRequest,
+        out_rx: &PipeEvidence,
+        err_rx: &PipeEvidence,
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+        pumps: &mut PipePumps,
+        output_start: usize,
+        pid_nonce: &str,
+        start_decided: bool,
+        output_failed: &AtomicBool,
+        step: &'static str,
+    ) -> Result<WaitOutcome, Observation> {
+        self.kill_local_groups_for(Some(&request.operation_id));
+        reap_child(child);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while pumps.0[output_start..]
+            .iter()
+            .any(|pump| !pump.is_finished())
+            && Instant::now() < deadline
+        {
+            drain_pipe(out_rx, stdout);
+            drain_pipe(err_rx, stderr);
+            thread::sleep(POLL);
+        }
+        // Output completeness: the streams were fully readable (every pump
+        // reached EOF) and every pump finished and joined cleanly. A read
+        // error, a lost pump or a panicking pump each truncates the record
+        // the frame would close.
+        let mut output_complete = !output_failed.load(Ordering::Acquire);
+        if pumps.0[output_start..]
+            .iter()
+            .all(|pump| pump.is_finished())
+        {
+            for pump in pumps.0.drain(output_start..) {
+                if pump.join().is_err() {
+                    output_complete = false;
+                }
+            }
+            drain_pipe(out_rx, stdout);
+            drain_pipe(err_rx, stderr);
+        } else {
+            // A pump the host could not finish reading is lost evidence.
+            output_complete = false;
+        }
+        let framed = parse_supervised_frames(stdout, stderr, pid_nonce);
+        let exit_code = child.exited_code().ok().flatten();
+        if output_complete
+            && let Some(exit_code) = exit_code
+            && framed.pid_frame.and_then(GuestPid::banner).is_some()
+            && (framed.exit.is_some() || framed.setup_failed.is_some())
+        {
+            if let Some(pid) = framed.pid_frame {
+                self.store_guest_pid(&request.operation_id, pid);
+            }
+            if !start_decided {
+                // The complete stream decides the fixed head once.
+                self.decide_start(request, stderr.as_slice(), true);
+            }
+            return Ok(WaitOutcome::Natural(SupervisedOutput {
+                stdout: std::mem::take(stdout),
+                stderr: std::mem::take(stderr),
+                exit_code,
+            }));
+        }
+        Err(unknown_wait(
+            request,
+            out_rx,
+            err_rx,
+            stdout,
+            stderr,
+            pumps,
+            output_start,
+            step,
+        ))
     }
 
     /// [`Self::decide_start`] only while `timer` admits a start at `now`; a
@@ -2117,6 +2271,15 @@ fn command_observation(
     }
 }
 
+/// Labels for the log-only diagnostic of every unknown `wait_child` outcome:
+/// which host observation gave up, never any guest or workload text.
+const WAIT_UNKNOWN_PERMIT_CANCELLED: &str = "exec_wait_permit_cancelled";
+const WAIT_UNKNOWN_IO_FAILED: &str = "exec_wait_io_failed";
+const WAIT_UNKNOWN_UNFINISHED_PUMPS: &str = "exec_wait_unfinished_pumps";
+const WAIT_UNKNOWN_CHILD_STATUS: &str = "exec_wait_child_status";
+const WAIT_UNKNOWN_SETUP_EXPIRED: &str = "exec_wait_setup_expired";
+
+#[allow(clippy::too_many_arguments)]
 fn unknown_wait(
     request: &RunCommandRequest,
     out_rx: &PipeEvidence,
@@ -2125,6 +2288,7 @@ fn unknown_wait(
     stderr: &mut Vec<u8>,
     pumps: &mut PipePumps,
     output_start: usize,
+    step: &'static str,
 ) -> Observation {
     let deadline = Instant::now() + Duration::from_secs(1);
     while pumps.0[output_start..]
@@ -2138,30 +2302,33 @@ fn unknown_wait(
     }
     drain_pipe(out_rx, stdout);
     drain_pipe(err_rx, stderr);
-    EffectError::unknown_command(RunCommandResponse {
-        command: CommandRecord {
-            operation_id: request.operation_id.clone(),
-            idempotency_key: request.idempotency_key.clone(),
-            state: OperationState::UnknownOutcome,
-            exit_code: None,
-            guest_pid: None,
-            birth: None,
-            chunks: vec![
-                CommandStreamChunk {
-                    stream: CommandStream::Stdout,
-                    sequence: 0,
-                    bytes: std::mem::take(stdout),
-                    final_chunk: true,
-                },
-                CommandStreamChunk {
-                    stream: CommandStream::Stderr,
-                    sequence: 0,
-                    bytes: std::mem::take(stderr),
-                    final_chunk: true,
-                },
-            ],
+    EffectError::unknown_command(
+        RunCommandResponse {
+            command: CommandRecord {
+                operation_id: request.operation_id.clone(),
+                idempotency_key: request.idempotency_key.clone(),
+                state: OperationState::UnknownOutcome,
+                exit_code: None,
+                guest_pid: None,
+                birth: None,
+                chunks: vec![
+                    CommandStreamChunk {
+                        stream: CommandStream::Stdout,
+                        sequence: 0,
+                        bytes: std::mem::take(stdout),
+                        final_chunk: true,
+                    },
+                    CommandStreamChunk {
+                        stream: CommandStream::Stderr,
+                        sequence: 0,
+                        bytes: std::mem::take(stderr),
+                        final_chunk: true,
+                    },
+                ],
+            },
         },
-    })
+        step,
+    )
     .into()
 }
 
@@ -2583,11 +2750,12 @@ fn pump_stdin(
 ) {
     // The validated environment envelope is fixed setup metadata (at most
     // env_limits().json_bytes + 13), written once, outside the data mailbox.
+    // A signal-interrupted write has written nothing we can prove partially
+    // through `write_all`'s contract, so it is simply retried like the env
+    // helper's own readers; the handler set is SA_RESTART today, but no
+    // write here may hinge on that accident of registration.
     if let Some(frame) = frame
-        && stdin
-            .write_all(&frame)
-            .and_then(|()| stdin.flush())
-            .is_err()
+        && write_all(&mut stdin, &frame).is_err()
     {
         failed.store(true, Ordering::Release);
         #[cfg(test)]
@@ -2597,7 +2765,7 @@ fn pump_stdin(
         return;
     }
     while let Ok(message) = rx.recv() {
-        let result = stdin.write_all(&message.bytes).and_then(|()| stdin.flush());
+        let result = write_all(&mut stdin, &message.bytes).and_then(|()| stdin.flush());
         // Keep the message (and its permit) alive across blocking pipe IO.
         drop(message);
         if result.is_err() {
@@ -2612,13 +2780,34 @@ fn pump_stdin(
     drop(stdin);
 }
 
+/// `write_all` that retries a signal-interrupted transfer, like every other
+/// blocking transfer in the daemon (`pty`, `channel`, `owned_child`): an
+/// interrupt says nothing about the guest or the pipe, and a real error
+/// (EPIPE on a closed stdin, EIO, ...) still surfaces as fatal input loss.
+fn write_all(stdin: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    let mut written = 0;
+    while written < bytes.len() {
+        match stdin.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => written += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn stdin_closed() -> RuntimeError {
     RuntimeError::new(
         SandboxErrorCode::NotFound,
         "command stdin is no longer open",
     )
 }
-
 fn send_stdin(
     tx: &StdinSender,
     budget: &StdinBudget,
@@ -4322,5 +4511,94 @@ exit 0
         supervisor.kill_local_groups();
         supervisor.forget(&request.operation_id);
         assert_eq!(crate::owned_child::seam::signals_to(pid), 1);
+    }
+
+    /// rev-2-1: the settle gate refuses a completion frame read from a
+    /// partly lost stream. The real `pump_pipe` serves the banner + EXIT
+    /// frame, then its next read fails (`output_failed`, join succeeds) —
+    /// the frame may be a fragment and the real outcome was in the lost
+    /// bytes. Before the gate this minted Succeeded (exit 3) from the
+    /// surviving frame; a purely stdin-side failure (`output_failed`
+    /// clear, pumps clean) still arbitrates the frame, proven by the
+    /// shim suites. Unknown keeps the site's step label.
+    #[test]
+    fn a_lost_output_read_keeps_the_settle_unknown() {
+        struct FailingAfter {
+            body: &'static [u8],
+            served: bool,
+        }
+        impl std::io::Read for FailingAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.served {
+                    return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+                }
+                self.served = true;
+                let n = self.body.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.body[..n]);
+                Ok(n)
+            }
+        }
+        let request = crate::incus::shim_tests::run_req("settle-output-loss");
+        let supervisor = ExecSupervisor::new(crate::incus::shim_tests::client_for("exit1"));
+        let _ = supervisor.bind(&request).unwrap();
+        let mut child = crate::HostChild::spawn(
+            std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 3"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
+        let err_rx = PipeEvidence::default();
+        let out_rx = PipeEvidence::default();
+        let output_failed = Arc::new(AtomicBool::new(false));
+        let frame = b"WSSP_PID n 4242\n\nWSSP_EXIT n 3\n";
+        let mut pumps = PipePumps(vec![{
+            let failed = output_failed.clone();
+            let sink = err_rx.sink();
+            thread::spawn(move || {
+                pump_pipe(
+                    FailingAfter {
+                        body: frame,
+                        served: false,
+                    },
+                    sink,
+                    &failed,
+                    None,
+                    Some("n"),
+                    &AtomicBool::new(false),
+                );
+            })
+        }]);
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let outcome = match supervisor.settle_from_evidence(
+            &mut child,
+            &request,
+            &out_rx,
+            &err_rx,
+            &mut stdout_buf,
+            &mut stderr_buf,
+            &mut pumps,
+            0,
+            "n",
+            false,
+            &output_failed,
+            WAIT_UNKNOWN_IO_FAILED,
+        ) {
+            Ok(WaitOutcome::Natural(natural)) => {
+                panic!(
+                    "output loss must stay unknown, got natural exit {}",
+                    natural.exit_code
+                )
+            }
+            Ok(WaitOutcome::Cancelled(_) | WaitOutcome::TimedOut(_)) => {
+                panic!("output loss must stay unknown")
+            }
+            Err(observation) => observation,
+        };
+        let error = crate::EffectError::from(crate::effect::PostIssueError::Unknown(outcome));
+        assert_eq!(error.code, SandboxErrorCode::UnknownOutcome);
+        assert_eq!(error.diagnostic(), Some(WAIT_UNKNOWN_IO_FAILED));
     }
 }

@@ -5375,6 +5375,7 @@ fn deliver_receipt(
             download: None,
             interim: false,
             readiness_detail: None,
+            diagnostic_step: None,
             owner: None,
         },
     )
@@ -5463,6 +5464,7 @@ fn deliver_unknown(
             }),
             interim: false,
             readiness_detail: None,
+            diagnostic_step: None,
             owner: None,
         },
     )
@@ -6199,6 +6201,7 @@ fn settle_transfers(
             download: None,
             interim: false,
             readiness_detail: None,
+            diagnostic_step: None,
             owner: None,
         });
     }
@@ -6289,6 +6292,7 @@ fn spawn_supervised_run_after(
                     download: None,
                     interim: false,
                     readiness_detail: None,
+                    diagnostic_step: None,
                     owner: None,
                 });
                 return None;
@@ -6332,6 +6336,7 @@ fn spawn_supervised_run_after(
                 download: None,
                 interim: false,
                 readiness_detail: None,
+                diagnostic_step: None,
                 owner: None,
             },
             Err(err) => FinishedOp {
@@ -6345,6 +6350,7 @@ fn spawn_supervised_run_after(
                 download: None,
                 interim: false,
                 readiness_detail: None,
+                diagnostic_step: None,
                 owner: None,
             },
         };
@@ -6468,6 +6474,7 @@ fn send_operation_result(
             download: None,
             interim: false,
             readiness_detail: None,
+            diagnostic_step: None,
             owner: None,
         },
         Err(err) => FinishedOp {
@@ -6486,6 +6493,7 @@ fn send_operation_result(
             download: None,
             interim: false,
             readiness_detail: None,
+            diagnostic_step: None,
             owner: None,
         },
     };
@@ -12914,6 +12922,7 @@ mod transfer_settlement_tests {
             download: None,
             interim: false,
             readiness_detail: None,
+            diagnostic_step: None,
             owner: None,
         }
     }
