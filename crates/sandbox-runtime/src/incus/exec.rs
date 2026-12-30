@@ -42,13 +42,21 @@ use super::frames::{GuestPid, has_completion_frame, parse_supervised_frames};
 
 const POLL: Duration = Duration::from_millis(20);
 
+/// Log-only step labels for the two unknown outcomes a proven-or-park stop
+/// path can still end with (which observation gave up; never guest text).
+const FINISH_CANCEL_UNPROVEN_STOP: &str = "exec_stop_unproven";
+const FINISH_CANCEL_LOCAL_DRAIN: &str = "exec_stop_local_drain";
+
 pub(super) fn env_wrapper_failure(error: RuntimeError) -> EffectError {
     // Only the nonce-bound Python preflight refusal proves this no-effect
-    // outcome. Other setup errors retain their existing uncertainty/code.
+    // outcome. Other setup errors retain their existing uncertainty/code, with
+    // a constant log label naming the setup step that gave up.
     if error.readiness_check() == Some(sandbox_protocol::ReadinessCheck::Python3Missing) {
         crate::before_issue::not_issued(
             error.command(sandbox_protocol::results::FailureEffect::None),
         )
+    } else if error.diagnostic().is_none() {
+        error.with_diagnostic("env_tools_probe").into()
     } else {
         error.into()
     }
@@ -793,13 +801,17 @@ impl ExecSupervisor {
                 if let Some(exec) = active.get_mut(&request.operation_id) {
                     exec.host_group = Some(child.handle());
                 }
+                // Input and output failures prove different mechanisms
+                // (task #19): a lost stdin write says nothing about the
+                // command's output, so each side carries its own flag.
+                let stdin_failed = Arc::new(AtomicBool::new(false));
                 let io_failed = Arc::new(AtomicBool::new(false));
                 let (stdin_tx, stdin_pump) = attach_stdin(
                     &mut child,
                     env_frame,
                     initial_stdin,
                     close_stdin,
-                    io_failed.clone(),
+                    stdin_failed.clone(),
                     #[cfg(test)]
                     self.stdin_error_barrier
                         .lock()
@@ -832,6 +844,7 @@ impl ExecSupervisor {
                     started,
                     timeout,
                     &io_failed,
+                    &stdin_failed,
                     &cancelled,
                     &mut pumps,
                     &exit_nonce,
@@ -1241,6 +1254,7 @@ impl ExecSupervisor {
         started: Instant,
         timeout: Option<Duration>,
         io_failed: &Arc<AtomicBool>,
+        stdin_failed: &Arc<AtomicBool>,
         cancelled: &AtomicBool,
         pumps: &mut PipePumps,
         pid_nonce: &str,
@@ -1296,7 +1310,9 @@ impl ExecSupervisor {
                 .is_some_and(|permit| permit.is_cancelled())
             {
                 // Local cleanup of our own child is allowed after revocation;
-                // new guest effects are not. Its outcome remains uncertain.
+                // new guest effects are not. Its outcome remains uncertain:
+                // the revocation may have landed before the guest finished, so
+                // the host cannot honestly judge the command (task #19).
                 self.kill_local_groups_for(Some(&request.operation_id));
                 reap_child(child);
                 return Err(unknown_wait(
@@ -1307,6 +1323,7 @@ impl ExecSupervisor {
                     &mut stderr_buf,
                     pumps,
                     output_start,
+                    WAIT_UNKNOWN_PERMIT_CANCELLED,
                 ));
             }
             drain_pipe(&out_rx, &mut stdout_buf);
@@ -1330,13 +1347,16 @@ impl ExecSupervisor {
                 );
             }
             let natural = parse_supervised_frames(&stdout_buf, &stderr_buf, pid_nonce);
+            let natural_has_exit_or_setup =
+                natural.exit.is_some() || natural.setup_failed.is_some();
+            let natural_banner = natural.pid_frame.and_then(GuestPid::banner);
             // Only the nonce-bound PID banner proves the wrapper started.
             // A decided non-banner head is not start evidence. READY may be
             // absent (e.g. /proc unavailable), even for a running command.
             if natural.pid_frame.is_some() {
                 timer.started(observed_now);
             }
-            natural_hint |= natural.exit.is_some() || natural.setup_failed.is_some();
+            natural_hint |= natural_has_exit_or_setup;
             if (cancelled.load(Ordering::Acquire) || self.take_cancelled(&request.operation_id))
                 && natural.exit.is_none()
                 && natural.setup_failed.is_none()
@@ -1365,7 +1385,29 @@ impl ExecSupervisor {
             let awaiting_launch_refusal = !output_failed.load(Ordering::Acquire)
                 && stdout_buf.is_empty()
                 && missing_record.as_bytes().starts_with(&stderr_buf);
+            // A failed stdin write stops the stdin pump only (task #19): the
+            // guest may have closed stdin because it stopped reading, which
+            // says nothing about the command. The wait continues toward the
+            // command's own natural exit, the deadline or a stop — a stdin
+            // failure never ends it early. A buffered banner+frame is not
+            // proof the record is complete: an unfinished OUTPUT pump can
+            // still be adding bytes (or a descendant still hold the pipes),
+            // so judging from a snapshot would guess from partial evidence
+            // (review cycle 4). Only the child-exit path below reads a
+            // result, after every pump finished and joined; a failed or
+            // truncated OUTPUT read is the wait's give-up: the buffers may
+            // be a fragment of the command's real record.
+            if stdin_failed.swap(false, Ordering::AcqRel) {
+                crate::diagnostic::warn(format_args!(
+                    "wssp: command {} stdin transfer failed ({}); waiting for its own end",
+                    request.operation_id, EXEC_STDIN_WRITE_FAILED
+                ));
+            }
             if io_failed.load(Ordering::Acquire) && !awaiting_launch_refusal {
+                // A failed transfer proves nothing about the guest command:
+                // its stdin may be irrelevant (or already closed by the guest
+                // side). The local transport is stopped and the outcome stays
+                // UNKNOWN (task #19).
                 self.kill_local_groups_for(Some(&request.operation_id));
                 reap_child(child);
                 return Err(unknown_wait(
@@ -1376,6 +1418,7 @@ impl ExecSupervisor {
                     &mut stderr_buf,
                     pumps,
                     output_start,
+                    WAIT_UNKNOWN_IO_FAILED,
                 ));
             }
 
@@ -1405,6 +1448,7 @@ impl ExecSupervisor {
                             &mut stderr_buf,
                             pumps,
                             output_start,
+                            WAIT_UNKNOWN_UNFINISHED_PUMPS,
                         ));
                     }
                     for pump in pumps.0.drain(output_start..) {
@@ -1426,6 +1470,12 @@ impl ExecSupervisor {
                             exit_code,
                         );
                     if io_failed.load(Ordering::Acquire) && !launch_refused {
+                        // The child has exited, but the host side of its
+                        // transfer failed, so the buffered streams may be a
+                        // fragment of the command's real record. Stays
+                        // UNKNOWN (task #19).
+                        self.kill_local_groups_for(Some(&request.operation_id));
+                        reap_child(child);
                         return Err(unknown_wait(
                             request,
                             &out_rx,
@@ -1434,6 +1484,7 @@ impl ExecSupervisor {
                             &mut stderr_buf,
                             pumps,
                             output_start,
+                            WAIT_UNKNOWN_IO_FAILED,
                         ));
                     }
                     if let Some(pid) =
@@ -1453,6 +1504,8 @@ impl ExecSupervisor {
                 }
                 Ok(None) => {}
                 Err(_err) => {
+                    // A failed exit observation proves nothing; the outcome
+                    // stays UNKNOWN (task #19).
                     self.kill_local_groups_for(Some(&request.operation_id));
                     reap_child(child);
                     return Err(unknown_wait(
@@ -1463,6 +1516,7 @@ impl ExecSupervisor {
                         &mut stderr_buf,
                         pumps,
                         output_start,
+                        WAIT_UNKNOWN_CHILD_STATUS,
                     ));
                 }
             }
@@ -1476,9 +1530,8 @@ impl ExecSupervisor {
                 // A banner always starts execution above, so setup expiry
                 // has no banner and takes the local-only UNKNOWN path.
                 if let Some(limit) = timeout
-                    && natural.pid_frame.and_then(GuestPid::banner).is_some()
-                    && natural.exit.is_none()
-                    && natural.setup_failed.is_none()
+                    && natural_banner.is_some()
+                    && !natural_has_exit_or_setup
                 {
                     return self.finish_cancel(
                         Stop::Timeout(limit),
@@ -1512,6 +1565,7 @@ impl ExecSupervisor {
                     &mut stderr_buf,
                     pumps,
                     output_start,
+                    WAIT_UNKNOWN_SETUP_EXPIRED,
                 ));
             }
             thread::sleep(timer.remaining(now).map_or(POLL, |left| POLL.min(left)));
@@ -1639,11 +1693,10 @@ impl ExecSupervisor {
                     }
                 }
                 // Guest termination does not excuse a missing pipe/reap proof.
-                return Err(EffectError::unknown_command(command_observation(
-                    request,
-                    stdout.clone(),
-                    stderr.clone(),
-                ))
+                return Err(EffectError::unknown_command(
+                    command_observation(request, stdout.clone(), stderr.clone()),
+                    FINISH_CANCEL_UNPROVEN_STOP,
+                )
                 .into());
             }
             let response = command_observation(request, stdout.clone(), stderr.clone());
@@ -1691,11 +1744,10 @@ impl ExecSupervisor {
                         exit_code: -1,
                     }));
                 }
-                return Err(EffectError::unknown_command(command_observation(
-                    request,
-                    stdout.clone(),
-                    stderr.clone(),
-                ))
+                return Err(EffectError::unknown_command(
+                    command_observation(request, stdout.clone(), stderr.clone()),
+                    FINISH_CANCEL_LOCAL_DRAIN,
+                )
                 .into());
             }
             // A failed guest helper keeps child/pipes with this owner for at
@@ -2117,6 +2169,23 @@ fn command_observation(
     }
 }
 
+/// Labels for the log-only diagnostic of every unknown `wait_child` outcome:
+/// which host observation gave up, never any guest or workload text.
+const WAIT_UNKNOWN_PERMIT_CANCELLED: &str = "exec_wait_permit_cancelled";
+const WAIT_UNKNOWN_IO_FAILED: &str = "exec_wait_io_failed";
+const WAIT_UNKNOWN_UNFINISHED_PUMPS: &str = "exec_wait_unfinished_pumps";
+const WAIT_UNKNOWN_CHILD_STATUS: &str = "exec_wait_child_status";
+const WAIT_UNKNOWN_SETUP_EXPIRED: &str = "exec_wait_setup_expired";
+
+/// Log-only step label: the command's stdin transfer failed (EPIPE on a
+/// guest-closed pipe, EIO, ...). Logged once per failure by the wait loop
+/// (task #19); it does not itself decide the command's outcome.
+const EXEC_STDIN_WRITE_FAILED: &str = "exec_stdin_write_failed";
+
+/// The final UNKNOWN of [`ExecSupervisor::wait_child`]: which host
+/// observation gave up (the `step` label above). The command's provenance is
+/// decided by the supervisor from the wait's outcome (task #19, wanted 4).
+#[allow(clippy::too_many_arguments)]
 fn unknown_wait(
     request: &RunCommandRequest,
     out_rx: &PipeEvidence,
@@ -2125,6 +2194,7 @@ fn unknown_wait(
     stderr: &mut Vec<u8>,
     pumps: &mut PipePumps,
     output_start: usize,
+    step: &'static str,
 ) -> Observation {
     let deadline = Instant::now() + Duration::from_secs(1);
     while pumps.0[output_start..]
@@ -2138,30 +2208,33 @@ fn unknown_wait(
     }
     drain_pipe(out_rx, stdout);
     drain_pipe(err_rx, stderr);
-    EffectError::unknown_command(RunCommandResponse {
-        command: CommandRecord {
-            operation_id: request.operation_id.clone(),
-            idempotency_key: request.idempotency_key.clone(),
-            state: OperationState::UnknownOutcome,
-            exit_code: None,
-            guest_pid: None,
-            birth: None,
-            chunks: vec![
-                CommandStreamChunk {
-                    stream: CommandStream::Stdout,
-                    sequence: 0,
-                    bytes: std::mem::take(stdout),
-                    final_chunk: true,
-                },
-                CommandStreamChunk {
-                    stream: CommandStream::Stderr,
-                    sequence: 0,
-                    bytes: std::mem::take(stderr),
-                    final_chunk: true,
-                },
-            ],
+    EffectError::unknown_command(
+        RunCommandResponse {
+            command: CommandRecord {
+                operation_id: request.operation_id.clone(),
+                idempotency_key: request.idempotency_key.clone(),
+                state: OperationState::UnknownOutcome,
+                exit_code: None,
+                guest_pid: None,
+                birth: None,
+                chunks: vec![
+                    CommandStreamChunk {
+                        stream: CommandStream::Stdout,
+                        sequence: 0,
+                        bytes: std::mem::take(stdout),
+                        final_chunk: true,
+                    },
+                    CommandStreamChunk {
+                        stream: CommandStream::Stderr,
+                        sequence: 0,
+                        bytes: std::mem::take(stderr),
+                        final_chunk: true,
+                    },
+                ],
+            },
         },
-    })
+        step,
+    )
     .into()
 }
 
@@ -2583,11 +2656,12 @@ fn pump_stdin(
 ) {
     // The validated environment envelope is fixed setup metadata (at most
     // env_limits().json_bytes + 13), written once, outside the data mailbox.
+    // A signal-interrupted write has written nothing we can prove partially
+    // through `write_all`'s contract, so it is simply retried like the env
+    // helper's own readers; the handler set is SA_RESTART today, but no
+    // write here may hinge on that accident of registration.
     if let Some(frame) = frame
-        && stdin
-            .write_all(&frame)
-            .and_then(|()| stdin.flush())
-            .is_err()
+        && write_all(&mut stdin, &frame).is_err()
     {
         failed.store(true, Ordering::Release);
         #[cfg(test)]
@@ -2597,7 +2671,7 @@ fn pump_stdin(
         return;
     }
     while let Ok(message) = rx.recv() {
-        let result = stdin.write_all(&message.bytes).and_then(|()| stdin.flush());
+        let result = write_all(&mut stdin, &message.bytes).and_then(|()| stdin.flush());
         // Keep the message (and its permit) alive across blocking pipe IO.
         drop(message);
         if result.is_err() {
@@ -2612,13 +2686,34 @@ fn pump_stdin(
     drop(stdin);
 }
 
+/// `write_all` that retries a signal-interrupted transfer, like every other
+/// blocking transfer in the daemon (`pty`, `channel`, `owned_child`): an
+/// interrupt says nothing about the guest or the pipe, and a real error
+/// (EPIPE on a closed stdin, EIO, ...) still surfaces as fatal input loss.
+fn write_all(stdin: &mut impl Write, bytes: &[u8]) -> std::io::Result<()> {
+    let mut written = 0;
+    while written < bytes.len() {
+        match stdin.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => written += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
 fn stdin_closed() -> RuntimeError {
     RuntimeError::new(
         SandboxErrorCode::NotFound,
         "command stdin is no longer open",
     )
 }
-
 fn send_stdin(
     tx: &StdinSender,
     budget: &StdinBudget,

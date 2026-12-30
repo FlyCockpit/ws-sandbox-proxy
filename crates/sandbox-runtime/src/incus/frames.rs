@@ -560,6 +560,72 @@ mod start_ready_tests {
         );
     }
 
+    /// Task #19 boundary (i): the exact fast-command stream, split at every
+    /// byte offset, keeps both records. The live head decision never
+    /// settles on "no READY" while the record could still arrive, the
+    /// final parse binds READY and the exit code from the same bytes, and
+    /// the incremental filter strips both frames at every split.
+    #[test]
+    fn fast_command_stream_keeps_ready_and_exit_at_every_split() {
+        let raw = format!("WSSP_PID n 42\nWSSP_READY n 42 {BOOT} 777\n\nWSSP_EXIT n 0\n");
+        let expected = StartReady {
+            pid: 42,
+            boot_id: BOOT.into(),
+            start_ticks: 777,
+        };
+        for split in 0..=raw.len() {
+            let (head, tail) = raw.split_at(split);
+            if let Some(decision) = decide_head(head.as_bytes(), "n", false) {
+                assert_eq!(
+                    decision,
+                    Some(expected.clone()),
+                    "live head decided early at split={split}"
+                );
+            }
+            let parsed = parse_supervised_frames(b"", raw.as_bytes(), "n");
+            assert_eq!(parsed.ready, Some(expected.clone()), "split={split}");
+            assert_eq!(parsed.exit, Some(0), "split={split}");
+            assert!(has_completion_frame(raw.as_bytes(), "n"), "split={split}");
+            let mut filter = LiveStderr::new("n");
+            let seen = std::sync::atomic::AtomicBool::new(false);
+            let mut ready = filter.feed(head.as_bytes(), false, &seen);
+            ready.extend(filter.feed(tail.as_bytes(), false, &seen));
+            ready.extend(filter.feed(&[], true, &seen));
+            assert_eq!(ready, b"", "filter kept frames at split={split}");
+            assert!(
+                seen.load(std::sync::atomic::Ordering::Acquire),
+                "split={split}"
+            );
+        }
+    }
+
+    /// Task #19 boundary (ii): one trailing byte after the EXIT frame
+    /// means the stream did not end with the command's own record. The
+    /// outcome stays UNKNOWN with its failing-step label — never a
+    /// guessed exit code.
+    #[test]
+    fn trailing_byte_after_exit_frame_stays_unknown_labelled() {
+        let raw = format!("WSSP_PID n 42\nWSSP_READY n 42 {BOOT} 777\n\nWSSP_EXIT n 0\nx");
+        let parsed = parse_supervised_frames(b"", raw.as_bytes(), "n");
+        assert_eq!(parsed.pid_frame, Some(GuestPid::Banner(42)));
+        assert_eq!(parsed.exit, None);
+        let request = super::super::shim_tests::run_req("op-tail");
+        let outcome: crate::EffectError = super::super::effect_completion::command_outcome(
+            &request,
+            b"",
+            raw.as_bytes(),
+            "n",
+            255,
+        )
+        .expect_err("unknown")
+        .into();
+        assert_eq!(
+            outcome.state(),
+            sandbox_protocol::OperationState::UnknownOutcome
+        );
+        assert_eq!(outcome.diagnostic(), Some("command_no_exit_frame"));
+    }
+
     #[test]
     fn live_filter_strips_ready_at_every_split() {
         use std::sync::atomic::AtomicBool;
