@@ -548,10 +548,18 @@ fn real_supervisor_blocked_stdin_overflow_cancel_preserves_tail_output() {
         supervisor.kill_local_groups();
     }
     command.join().unwrap();
-    let error = settled
+    let settled = settled
         .expect("cancel must release blocked stdin")
-        .expect_err("an interrupted stdin write retains the existing UNKNOWN classification");
-    assert!(matches!(error, EffectError::Unknown(_)), "{error:?}");
+        .expect("an interrupted stdin write keeps the proven stop's own verdict");
+    // Task #19: the stdin write's failure no longer poisons the wait — the
+    // proven stop (helper saw the group gone; local reap+drain clean) and the
+    // command's own exit-0 frame stand, so this settles CANCELLED, not
+    // UNKNOWN; only a lost or unfinished OUTPUT stream stays UNKNOWN.
+    assert_eq!(
+        settled.command.state,
+        sandbox_protocol::OperationState::Cancelled,
+        "{settled:?}"
+    );
     assert!(
         overflow,
         "a non-reading command must saturate downstream storage"

@@ -8653,6 +8653,18 @@ exit 1
                         thread::sleep(Duration::from_millis(2));
                     }
                     std::fs::write(root.join("close-stdin"), "").unwrap();
+                    // The refusal frames are already in evidence; the stdin
+                    // loss lands when the transport closes its read end
+                    // (stdin-closed). The wrapper is then released so the
+                    // command's own exit settles the record: a result is
+                    // never read from a snapshot while the wrapper may still
+                    // be running (review cycle 4), and this proven setup
+                    // failure must survive the late stdin error.
+                    while !root.join("stdin-closed").exists() {
+                        assert!(Instant::now() < deadline);
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    std::fs::write(root.join("finish-wait"), "").unwrap();
                 }
                 let result = done(&relay, "command");
                 assert!(!root.join("target-ran").exists());
