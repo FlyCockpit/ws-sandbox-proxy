@@ -213,6 +213,7 @@ fn env_preflight_errors_other_than_python3_keep_their_previous_classification() 
         assert_eq!(error.state(), OperationState::UnknownOutcome);
         assert!(error.failure().is_none());
         assert!(error.readiness_check().is_none());
+        assert_eq!(error.diagnostic(), Some("env_tools_probe"));
     }
 
     let mut client = client_for("passthrough");
@@ -227,6 +228,7 @@ fn env_preflight_errors_other_than_python3_keep_their_previous_classification() 
     assert_eq!(error.code, SandboxErrorCode::UnknownOutcome);
     assert_eq!(error.state(), OperationState::UnknownOutcome);
     assert!(error.failure().is_none());
+    assert_eq!(error.diagnostic(), Some("env_tools_probe"));
 
     client.cancelled = Some(Arc::new(crate::RuntimePermit::with_timeout(Duration::ZERO)));
     let error = client
@@ -237,6 +239,7 @@ fn env_preflight_errors_other_than_python3_keep_their_previous_classification() 
     assert_eq!(error.code, SandboxErrorCode::UnknownOutcome);
     assert_eq!(error.state(), OperationState::UnknownOutcome);
     assert!(error.failure().is_none());
+    assert_eq!(error.diagnostic(), Some("env_tools_probe"));
 }
 
 fn write(supervisor: &ExecSupervisor, req: &RunCommandRequest, bytes: Vec<u8>, eof: bool) {
@@ -260,7 +263,7 @@ fn run_stream(
 }
 
 #[test]
-fn env_frame_refusal_with_late_stdin_error_is_unknown() {
+fn env_frame_refusal_with_late_stdin_error_stays_proven() {
     for source in ["initial", "pending", "streamed"] {
         let (supervisor, root) = rig("late");
         let target = root.join("ran");
@@ -299,9 +302,17 @@ fn env_frame_refusal_with_late_stdin_error_is_unknown() {
         fs::write(root.join("close-stdin"), b"").unwrap();
         error_barrier.wait(); // actual EPIPE, after both refusal frames
         fs::write(root.join("finish-wait"), b"").unwrap();
+        // Task #19: both refusal frames were already emitted before the
+        // EPIPE, so the outcome is the proven setup failure — a late
+        // stdin write failure after the command's own end must not erase
+        // evidence the host already holds.
         let error = handle.join().unwrap().unwrap_err();
-        assert_eq!(error.state(), OperationState::UnknownOutcome, "{source}");
-        assert_eq!(error.code, SandboxErrorCode::UnknownOutcome, "{source}");
+        assert_eq!(error.state(), OperationState::Failed, "{source}");
+        assert_eq!(
+            error.code,
+            SandboxErrorCode::HostEffectNotIssued,
+            "{source}"
+        );
         assert!(!target.exists());
     }
 }

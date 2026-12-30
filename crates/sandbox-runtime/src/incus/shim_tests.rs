@@ -3132,7 +3132,16 @@ PYIMAGE
           head -c 65536 /dev/zero >&2
         fi
         code=0
-        if [ "$mode" = "exit1" ] || [ "$mode" = "cli_transport_loss" ]; then
+        if [ "$mode" = "exit7_close_stdin" ]; then
+          # Task #19 repro (review cycle 4): the guest closes its stdin read
+          # end while the command is still running, so the host's pending
+          # stdin write meets EPIPE mid-command; the command then reports
+          # its own exit normally.
+          exec 0<&-
+          sleep 0.6
+          code=7
+        fi
+        if [ "$mode" = "exit1" ] || [ "$mode" = "exit1_hold_stdin" ] || [ "$mode" = "exit1_hold_pipes" ] || [ "$mode" = "exit1_stdout" ] || [ "$mode" = "cli_transport_loss" ]; then
           code=1
         fi
         if [ "$mode" = "exit255" ]; then
@@ -3145,6 +3154,30 @@ PYIMAGE
         fi
         if [ -n "$exit_nonce" ] && [ "$mode" != "cli_transport_loss" ]; then
           printf '\nWSSP_EXIT %s %s\n' "$exit_nonce" "$code" >&2
+        fi
+        if [ "$mode" = "exit1_hold_stdin" ]; then
+          # Task #19 repro: the command completes (frames + exit above) but
+          # stdin stays open past the end, so a late stdin write meets a
+          # closed pipe after the exit frame is already in evidence. Stdin
+          # has its own flag, so the wait still reports the exit code.
+          sleep 2
+        fi
+        if [ "$mode" = "exit1_hold_pipes" ]; then
+          # Task #19 repro: a descendant in its own session inherits the
+          # transport pipes and outlives the leader, so the output pumps
+          # never finish reading the stream and the buffered evidence may
+          # be a fragment. The wait's local kill cannot reach it (different
+          # group); it outlives the 0.6 s wait and then ends by itself.
+          ( setsid sleep 10 & )
+          sleep 0.1
+        fi
+        if [ "$mode" = "exit1_stdout" ]; then
+          # Task #19 repro (review cycle 5): the command writes 128 KiB of
+          # stdout and completes (exit frame above) but stdin stays open
+          # past the end, so a late stdin write meets a closed pipe. The
+          # exit must be reported from the child-exit path, with the FULL
+          # stdout the pump recorded — never from a partial snapshot.
+          head -c 131072 /dev/zero | tr '\0' 'a'
         fi
         exit "$code"
         ;;
@@ -5740,6 +5773,180 @@ fn cli_transport_loss_without_completion_is_unknown() {
     );
 }
 
+/// Task #19 repro: a command that ran to its end — banner plus its own
+/// final exit frame in evidence — must report its exit code even when a
+/// late stdin write fails after the frame arrived (stdin has its own
+/// failure flag: the guest may have closed stdin because it stopped
+/// reading, which says nothing about the command's result). Deterministic
+/// stand-in for the production 1-in-400 fast-command losses at 225-310 ms.
+#[test]
+fn fast_command_with_late_stdin_loss_reports_its_exit_code() {
+    let supervisor = ExecSupervisor::new(client_for("exit1_hold_stdin"));
+    let mut request = run_req("cmd-fast-stdin-loss");
+    // Queued stdin keeps the pipe open with data in flight; the shim
+    // command completes first and closes its end, so the host write
+    // meets EPIPE after the exit frame is already written.
+    request.stdin = Some(vec![b'x'; 512 * 1024]);
+    let response = run_bound!(supervisor, run(&request)).expect("exit code");
+    assert_eq!(response.command.exit_code, Some(1));
+    assert_eq!(
+        response.command.state,
+        sandbox_protocol::OperationState::Succeeded
+    );
+    assert!(response.command.guest_pid.is_some());
+}
+
+/// Task #19 control: genuinely unprovable evidence stays UNKNOWN with its
+/// missing-step label — a banner with no completion frame is never
+/// guessed into a result.
+#[test]
+fn fast_command_without_exit_frame_stays_unknown_with_step_label() {
+    let supervisor = ExecSupervisor::new(client_for("cli_transport_loss"));
+    let err = run_bound!(supervisor, run(&run_req("cmd-fast-loss"))).expect_err("unknown");
+    assert_eq!(err.code, SandboxErrorCode::UnknownOutcome);
+    assert_eq!(
+        err.state(),
+        sandbox_protocol::OperationState::UnknownOutcome
+    );
+    assert_eq!(err.diagnostic(), Some("command_no_exit_frame"));
+}
+
+/// Task #19 companion: through the supervisor the same late stdin loss
+/// reports the exit code (previously misnamed "binds its birth" — the shim
+/// emits no READY record, so no birth binds here).
+#[test]
+fn fast_command_with_late_stdin_loss_reports_its_exit_code_through_the_supervisor() {
+    let supervisor = ExecSupervisor::new(client_for("exit1_hold_stdin"));
+    let mut request = run_req("cmd-fast-birth");
+    request.stdin = Some(vec![b'x'; 512 * 1024]);
+    let response = run_bound!(supervisor, run(&request)).expect("exit code");
+    assert_eq!(response.command.exit_code, Some(1));
+    assert!(response.command.guest_pid.is_some());
+    // The shim emits no READY record, so no birth binds here; the exact
+    // stream's READY-at-every-split binding is proven in frames.rs. What
+    // this asserts is the repaired wait: a completed command is not lost
+    // to UNKNOWN (which in the supervisor would also require the birth
+    // for a versioned payload).
+}
+
+/// Task #19: a descendant that outlives the leader inherits the transport
+/// pipes, so the output pumps never finish reading the stream. The buffered
+/// streams may then be a fragment of the command's real record, so the wait
+/// never reads them as a result and stays UNKNOWN with the step label.
+#[test]
+fn a_descendant_holding_the_pipes_keeps_the_frame_unknown() {
+    let client = client_for("exit1_hold_pipes");
+    let supervisor = ExecSupervisor::new(client);
+    let mut request = run_req("cmd-pump-hold");
+    // The deadline settles the wait once the leader has exited but a
+    // descendant still holds the pipes; the buffered streams are incomplete
+    // evidence and stay UNKNOWN (task #19).
+    request.timeout_ms = Some(600);
+    let err = run_bound!(supervisor, run(&request)).expect_err("unknown");
+    assert_eq!(err.code, SandboxErrorCode::UnknownOutcome);
+    assert_eq!(
+        err.state(),
+        sandbox_protocol::OperationState::UnknownOutcome
+    );
+    assert_eq!(
+        err.diagnostic(),
+        Some("exec_wait_unfinished_pumps"),
+        "the site's own step label survives the refused guess"
+    );
+}
+
+/// Task #19, review cycle 5: the two loss conditions TOGETHER. A descendant
+/// holds the transport pipes while queued stdin also fails after the
+/// command's own end. The stdin failure must not flip the pipe-holder's
+/// wait into a frame read: the buffered evidence is still a fragment
+/// (unfinished output pumps), so this settles UNKNOWN with the
+/// unfinished-pumps step label — the same verdict the identical command
+/// gets WITHOUT a stdin failure.
+#[test]
+fn a_descendant_holding_the_pipes_with_a_failed_stdin_write_stays_unknown() {
+    let client = client_for("exit1_hold_pipes");
+    let supervisor = ExecSupervisor::new(client);
+    let mut request = run_req("cmd-pump-hold-stdin");
+    // Queued stdin keeps the host writing past the leader's exit; the shim
+    // leaves its read end closed after the banner, so the write meets EPIPE
+    // (the stdin flag sets) while the descendant still holds the pipes.
+    request.stdin = Some(vec![b'x'; 512 * 1024]);
+    request.timeout_ms = Some(600);
+    let err = run_bound!(supervisor, run(&request)).expect_err("unknown");
+    assert_eq!(err.code, SandboxErrorCode::UnknownOutcome);
+    assert_eq!(
+        err.state(),
+        sandbox_protocol::OperationState::UnknownOutcome
+    );
+    assert_eq!(
+        err.diagnostic(),
+        Some("exec_wait_unfinished_pumps"),
+        "a stdin failure must not turn a pipe-holding descendant into a result"
+    );
+}
+
+/// Task #19, review cycle 5: a stdout-bearing command whose stdin write
+/// fails late reports its exit code AND its complete recorded stdout via
+/// the child-exit path — never a frame read out of a possibly partial
+/// buffer. The full user stream is observed through `CommandOutput` (the
+/// response chunks carry the bounded frame evidence only).
+#[test]
+fn a_stdout_command_with_late_stdin_loss_reports_its_complete_output() {
+    let output = crate::CommandOutput::default();
+    let supervisor = ExecSupervisor::new(client_for("exit1_stdout")).with_output(output.clone());
+    let mut request = run_req("cmd-stdout-stdin-loss");
+    // Queued stdin keeps the pipe open with data in flight; the shim closes
+    // its read end after the banner, so the host write meets EPIPE. The
+    // command's own record (exit frame plus 128 KiB of stdout) settles only
+    // after the stdout pump finished and joined.
+    request.stdin = Some(vec![b'x'; 512 * 1024]);
+    let response = run_bound!(supervisor, run(&request)).expect("exit code");
+    assert_eq!(response.command.exit_code, Some(1));
+    assert_eq!(
+        response.command.state,
+        sandbox_protocol::OperationState::Succeeded
+    );
+    let mut stdout = Vec::new();
+    let mut offset = output.total() - output.retained() as u64;
+    while let Some(chunk) = output.read_at(offset, crate::output::OUTPUT_CHUNK) {
+        offset = chunk.offset + chunk.bytes.len() as u64;
+        output.discard_through(offset);
+        if chunk.stream == crate::CommandStream::Stdout {
+            stdout.extend_from_slice(&chunk.bytes);
+        }
+    }
+    assert_eq!(
+        stdout,
+        vec![b'a'; 128 * 1024],
+        "the reported stream must be the command's complete record"
+    );
+    assert!(response.command.guest_pid.is_some());
+}
+
+/// Task #19, review cycle 4 — the proven mechanism, end to end: the guest
+/// closes stdin while the command is still running, so the host's pending
+/// stdin write fails mid-command. The wait must NOT give up there: the
+/// command then reports its own exit code. With the shared `io_failed` flag
+/// (before this fix) this minted UNKNOWN at the `exec_wait_io_failed` site.
+/// The queued stdin is large enough that the host write is blocked in
+/// flight when the shim closes its read end at the banner.
+#[test]
+fn a_mid_command_stdin_loss_keeps_the_wait_on_the_commands_own_exit() {
+    let supervisor = ExecSupervisor::new(client_for("exit7_close_stdin"));
+    let mut request = run_req("cmd-mid-stdin-loss");
+    request.stdin = Some(vec![b'x'; 512 * 1024]);
+    let response = run_bound!(supervisor, run(&request)).expect("exit code");
+    assert_eq!(response.command.exit_code, Some(7));
+    assert_eq!(
+        response.command.state,
+        sandbox_protocol::OperationState::Succeeded
+    );
+    assert!(response.command.guest_pid.is_some());
+}
+
+/// Task #19, review cycle 4: this regression was lost when the review rework
+/// renamed its predecessor; restore it verbatim so the project race guard
+/// runs again.
 #[test]
 fn ensure_project_rejects_create_race_private_image_store() {
     let (client, log) = client_for_project("project_create_race", "wssp");

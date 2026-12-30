@@ -233,12 +233,15 @@ impl EffectError {
         }
     }
     #[cfg(target_os = "linux")]
-    pub(crate) fn unknown_command(command: crate::RunCommandResponse) -> Self {
+    pub(crate) fn unknown_command(command: crate::RunCommandResponse, step: &'static str) -> Self {
         Self::Unknown(Observation {
+            // `step` names the host observation that gave up (never guest or
+            // workload text); it travels only as a log diagnostic.
             error: RuntimeError::new(
                 sandbox_protocol::SandboxErrorCode::UnknownOutcome,
                 "command has no completion evidence",
-            ),
+            )
+            .with_diagnostic(step),
             command: Some(Box::new(command)),
         })
     }

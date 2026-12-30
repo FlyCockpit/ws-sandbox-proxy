@@ -1696,6 +1696,7 @@ fn finished(
         interim: false,
         owner,
         readiness_detail: None,
+        diagnostic_step: None,
     }
 }
 

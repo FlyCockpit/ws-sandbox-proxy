@@ -304,6 +304,7 @@ fn expiry_closes_upload_download_and_stdin_before_timer_cleanup() {
                 download: None,
                 interim: false,
                 readiness_detail: None,
+                diagnostic_step: None,
                 owner: None,
             },
             super::super::files::DownloadWindow::new(
