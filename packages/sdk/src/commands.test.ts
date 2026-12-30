@@ -3224,6 +3224,73 @@ describe("long-poll operation reads", () => {
     expect(leftovers()).toBe(0);
   });
 
+  // The server records a command whose host effect never issued as FAILED at
+  // once (result reads answer `outcome: "failed"`, `result: null`), so the
+  // start observation ends with the operation's real error in one round
+  // instead of retrying a settled answer to its deadline.
+  it("start() reports a settled FAILED result at once with the operation's error", async () => {
+    const { client, calls, leftovers } = harness(
+      json(202, receipt()),
+      json(200, {
+        operationId: "op_1",
+        sandboxId: "sbx_1",
+        generation: 1,
+        kind: "RUN_COMMAND",
+        outcome: "failed",
+        observedAt: NOW,
+        expiresAt: null,
+        result: null,
+      }),
+      json(200, operation("FAILED", { errorCode: "host_effect_not_issued", completedAt: NOW })),
+    );
+    const started = Date.now();
+    const error = await fails(client.commands.start("sbx_1", { script: "true" }));
+    expect(error).toMatchObject({
+      kind: "unavailable",
+      operationErrorCode: "host_effect_not_issued",
+      operationId: "op_1",
+      idempotencyKey: expect.any(String),
+    });
+    // Not the deadline's "may continue": the settled answer is the answer.
+    expect(error.message).not.toContain("may continue");
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(calls.map((c) => `${new URL(c.url).pathname}?waitMs=${waitMsOf(c)}`)).toEqual([
+      "/prefix/v1/sandboxes/sbx_1/commands?waitMs=null",
+      "/prefix/v1/operations/op_1/result?waitMs=20000",
+      "/prefix/v1/operations/op_1?waitMs=null",
+    ]);
+    expect(leftovers()).toBe(0);
+  });
+
+  it("start() reports a settled unknown-outcome result at once as unknown", async () => {
+    const { client, calls, leftovers } = harness(
+      json(202, receipt()),
+      json(200, {
+        operationId: "op_1",
+        sandboxId: "sbx_1",
+        generation: 1,
+        kind: "RUN_COMMAND",
+        outcome: "unknown",
+        observedAt: NOW,
+        expiresAt: null,
+        result: null,
+      }),
+      json(200, operation("UNKNOWN_OUTCOME", { errorCode: "unknown_outcome", completedAt: NOW })),
+    );
+    const started = Date.now();
+    const error = await fails(client.commands.start("sbx_1", { script: "true" }));
+    expect(error).toMatchObject({
+      kind: "unknown",
+      operationErrorCode: "unknown_outcome",
+      operationId: "op_1",
+      idempotencyKey: expect.any(String),
+    });
+    expect(error.message).not.toContain("may continue");
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(calls).toHaveLength(3);
+    expect(leftovers()).toBe(0);
+  });
+
   it("rejects an out-of-range longPollMs before any request", async () => {
     const { client, calls } = harness();
     for (const longPollMs of [-1, 25_001, 1.5]) {
