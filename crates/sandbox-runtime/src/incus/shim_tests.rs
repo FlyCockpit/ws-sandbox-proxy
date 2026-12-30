@@ -3166,9 +3166,9 @@ PYIMAGE
           # Task #19 repro: a descendant in its own session inherits the
           # transport pipes and outlives the leader, so the output pumps
           # never finish reading the stream and the buffered evidence may
-          # be a fragment. Its pid lets the test reap it; the wait's local
-          # kill cannot reach it (different group).
-          ( setsid sleep 30 & echo $! > "$statedir/holder-pid" )
+          # be a fragment. The wait's local kill cannot reach it (different
+          # group); it outlives the 0.6 s wait and then ends by itself.
+          ( setsid sleep 10 & )
           sleep 0.1
         fi
         if [ "$mode" = "exit1_stdout" ]; then
@@ -5835,7 +5835,7 @@ fn fast_command_with_late_stdin_loss_reports_its_exit_code_through_the_superviso
 /// never reads them as a result and stays UNKNOWN with the step label.
 #[test]
 fn a_descendant_holding_the_pipes_keeps_the_frame_unknown() {
-    let (client, log) = client_for_with_log("exit1_hold_pipes");
+    let client = client_for("exit1_hold_pipes");
     let supervisor = ExecSupervisor::new(client);
     let mut request = run_req("cmd-pump-hold");
     // The deadline settles the wait once the leader has exited but a
@@ -5853,12 +5853,6 @@ fn a_descendant_holding_the_pipes_keeps_the_frame_unknown() {
         Some("exec_wait_unfinished_pumps"),
         "the site's own step label survives the refused guess"
     );
-    // Reap the pipe-holding descendant the shim spawned.
-    if let Ok(pid) = fs::read_to_string(log.parent().unwrap().join("holder-pid")) {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", pid.trim()])
-            .status();
-    }
 }
 
 /// Task #19, review cycle 5: the two loss conditions TOGETHER. A descendant
@@ -5870,7 +5864,7 @@ fn a_descendant_holding_the_pipes_keeps_the_frame_unknown() {
 /// gets WITHOUT a stdin failure.
 #[test]
 fn a_descendant_holding_the_pipes_with_a_failed_stdin_write_stays_unknown() {
-    let (client, log) = client_for_with_log("exit1_hold_pipes");
+    let client = client_for("exit1_hold_pipes");
     let supervisor = ExecSupervisor::new(client);
     let mut request = run_req("cmd-pump-hold-stdin");
     // Queued stdin keeps the host writing past the leader's exit; the shim
@@ -5889,12 +5883,6 @@ fn a_descendant_holding_the_pipes_with_a_failed_stdin_write_stays_unknown() {
         Some("exec_wait_unfinished_pumps"),
         "a stdin failure must not turn a pipe-holding descendant into a result"
     );
-    // Reap the pipe-holding descendant the shim spawned.
-    if let Ok(pid) = fs::read_to_string(log.parent().unwrap().join("holder-pid")) {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", pid.trim()])
-            .status();
-    }
 }
 
 /// Task #19, review cycle 5: a stdout-bearing command whose stdin write
