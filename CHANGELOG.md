@@ -4,6 +4,22 @@ All notable changes will be documented here, following [Keep a Changelog](https:
 
 ## Unreleased
 
+## 1.8.3 - 2026-12-30
+
+### Upgrade notes
+
+- **Update every host daemon first, then the server.** A 1.8.2 server accepts 1.8.3 hosts, so the server can be upgraded later. A 1.8.3 server refuses workload registration from older daemons. Update a host with `curl ... /install.sh | sh`, then `wssp host service install` or `systemctl --user reload wssp-host`. No guard reinstall and no database migration.
+
+### Changed
+
+- Refreshed npm and Cargo dependencies within the release-age policy.
+
+### Fixed
+
+- A host stays connected when a replaced command still has unread output.
+- A command that ended while its input was still being written reports its real result instead of an unknown outcome.
+- The SDK reports a command that never started at once, with its real error, instead of waiting for the deadline and saying that it may continue.
+
 ## 1.8.2 - 2026-12-28
 
 ### Upgrade notes
