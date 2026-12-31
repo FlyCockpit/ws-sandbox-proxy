@@ -1752,17 +1752,49 @@ impl IncusClient {
             barrier.wait();
             barrier.wait();
         }
-        self.check_dns_refresh_cancelled()?;
+        // C58 NEW-2: no revocation checkpoint after this point. A
+        // revocation admitted here — while the commit lock was awaited, or
+        // at this very barrier — cannot abort the two record writes below:
+        // the live ACL was already replaced and published, the drain
+        // released its proven fences, and the commit-lock revalidation
+        // above verified the observed rules against this pass's plan, so
+        // the refresh is already live. Aborting the writes on a revocation
+        // (a stop's lifecycle priority preempting the refresh) strands the
+        // sandbox: the live rules would enforce answers no recorded plan
+        // describes, the next reconnect readback compares positionally and
+        // refuses (`IdempotencyConflict`), and the scheduler never repairs
+        // a STOPPED sandbox — the VM could never start again. These writes
+        // are fsync'd LOCAL records under the commit lock (no host command,
+        // no unbounded wait), and they commit exactly the verified live
+        // truth: `installed` was filtered above to rules the live re-read
+        // provably carried, so nothing unknown is ever ratified.
+        //
+        // After BOTH writes succeed this function must also NOT error on
+        // cancellation (rev-1-1): the caller propagates any error with `?`
+        // BEFORE retiring the refresh-owed marker, so a trailing
+        // post-write cancellation check would strand `refresh_owed=true`
+        // on records that already match the live ACL, and the next start
+        // would refuse inconclusive/owed until a scheduler retry happened
+        // to re-commit. The caller checks cancellation itself after
+        // retiring the marker and reports the preemption exactly once.
         self.persist_dns_state(&state)?;
-        self.check_dns_refresh_cancelled()?;
         // The recorded plan tracks the refreshed ACL verbatim (observed
         // install order): the reconnect readback compares positionally.
-        self.update_persisted_plan_rules(sandbox_id, hash, &installed)
+        self.update_persisted_plan_rules(sandbox_id, hash, &installed)?;
+        Ok(())
     }
 
-    // Admission closure is graceful: an already admitted refresh may finish
-    // its durable commit. Explicit revocation and the existing deadline still
-    // preempt it, including while it waits for the commit lock.
+    // Cancellation checkpoints, each strictly BEFORE live enforcement is at
+    // stake: the commit-lock acquisition loops (before any live mutation),
+    // while waiting for the commit lock, and — in the refresh caller only,
+    // AFTER the committed marker is retired — to report a preemption that
+    // landed during the record commit (C58 NEW-2, rev-1-1). There is
+    // deliberately NO checkpoint inside `commit_refresh_dns_records` after
+    // the live revalidation: a revocation there must not abort the record
+    // writes, and must not error after them either (the caller would skip
+    // the marker retirement and strand `refresh_owed`). Admission closure
+    // is graceful: an already admitted refresh may still finish. Explicit
+    // revocation and the existing deadline preempt it at every checkpoint.
     fn check_dns_refresh_cancelled(&self) -> Result<(), RuntimeError> {
         if self.io_cancelled() {
             return Err(error(
@@ -5641,6 +5673,14 @@ impl IncusClient {
         // their rules vanished / appeared between the post-replacement
         // observation and the commit's live re-read by the pass's own
         // journaled work — explained in BOTH directions.
+        // If the commit fails, its error propagates here and the marker
+        // retirement below is skipped ON PURPOSE: a genuine record-write
+        // failure (rev-1-1) left the records inconsistent with the live
+        // ACL, so `refresh_owed` must stay armed for the scheduler's
+        // retry. Only a SUCCESSFUL commit reaches the retirement — and
+        // `commit_refresh_dns_records` no longer errors on cancellation
+        // after its writes, so a stop-revoked-but-committed refresh
+        // retires here too and reports its preemption just below.
         self.commit_refresh_dns_records(
             sandbox_id,
             hash,
@@ -5649,16 +5689,50 @@ impl IncusClient {
             &drain.released,
             &drain.added,
         )?;
-        // The revocations this marker carried are COMMITTED (C36 r23 F1):
-        // the durable state, plan, and publication now ARE the post-denial
-        // truth, so the denial no longer needs the marker to survive a
-        // transient retry. Clear them ONLY here — a refresh that recorded
-        // a denial and crashed or failed before this point leaves
-        // `revoked` intact, and readiness refuses the not-yet-committed
-        // denial rather than accepting the stale, mutually consistent old
-        // records.
-        // The owed mark and its publication attempts retire in the SAME
-        // write (C58 NEW-1): the committed records are the new truth.
+        // The records are durable and describe the live truth. A revocation
+        // (a stop's lifecycle priority) that landed during that commit must
+        // not skip the marker retirement below — every `?` in this section
+        // is local fs work, and `settle_standing_fences` only reads/removes
+        // local journal entries; skipping the retire would strand the
+        // refresh_owed mark on a sandbox whose records already match the
+        // live ACL. The preemption is reported to the caller exactly once,
+        // after the records are consistent again (C58 NEW-2).
+        if let Err(preemption) = self.check_dns_refresh_cancelled() {
+            self.retire_committed_marker_after_refresh(sandbox_id, hash, drain.drained)?;
+            return Err(preemption);
+        }
+        self.retire_committed_marker_after_refresh(sandbox_id, hash, drain.drained)?;
+        // The returned delay is measured at ACTUAL completion — publication
+        // and persistence consumed wall time since the plan's TTLs were
+        // captured — and never exceeds the shortest remaining lifetime.
+        Ok(DnsRefreshOutcome {
+            published_names: plan.answers.len(),
+            denied_names: plan.denied.iter().map(|(name, _)| name.clone()).collect(),
+            refresh_after: Duration::from_secs(u64::from(completion_refresh_after(
+                &plan.state.grants,
+                self.dns_clock.unix_now()?,
+            ))),
+        })
+    }
+
+    /// Retire the refresh marker once the records are durable (POST-COMMIT
+    /// ONLY — C36 r25 F5, C58 NEW-1/NEW-2): the revocations this pass
+    /// committed, the owed mark and the publication attempts retire in one
+    /// write, because the durable state, plan and publication now ARE the
+    /// post-denial truth and the denial no longer needs the marker to
+    /// survive a transient retry. Standing fences (C36 r23 F2) persist
+    /// across the commit that authorizes their destination — only positive
+    /// withdrawal evidence for an obligation's exact preserved identity
+    /// retires them. The marker clears only when nothing stays journaled:
+    /// `drained` (the drain's own accounting, which the commit folds into
+    /// the durable plan) AND no standing fence survives. All local
+    /// durable-record IO: no daemon command runs past a revocation here.
+    fn retire_committed_marker_after_refresh(
+        &self,
+        sandbox_id: &str,
+        hash: &str,
+        drained: bool,
+    ) -> Result<(), RuntimeError> {
         if let Some(mut record) =
             self.read_dns_revocation_record(sandbox_id, hash)?
                 .filter(|record| {
@@ -5673,27 +5747,10 @@ impl IncusClient {
             record.published_attempts.clear();
             self.persist_dns_revocation_record(&record)?;
         }
-        // Standing fence obligations (C36 r23 F2) persist ACROSS the
-        // commit that authorizes their destination — the fence is merely
-        // suppressed while authorized; only positive withdrawal evidence
-        // for an obligation's exact preserved identity retires it here.
-        // The marker clears ONLY when fully spent: no pending mutations
-        // and no standing obligations.
-        let spent = drain.drained && self.settle_standing_fences(sandbox_id, hash)?;
-        if spent {
+        if drained && self.settle_standing_fences(sandbox_id, hash)? {
             self.clear_dns_revocations(sandbox_id)?;
         }
-        // The returned delay is measured at ACTUAL completion — publication
-        // and persistence consumed wall time since the plan's TTLs were
-        // captured — and never exceeds the shortest remaining lifetime.
-        Ok(DnsRefreshOutcome {
-            published_names: plan.answers.len(),
-            denied_names: plan.denied.iter().map(|(name, _)| name.clone()).collect(),
-            refresh_after: Duration::from_secs(u64::from(completion_refresh_after(
-                &plan.state.grants,
-                self.dns_clock.unix_now()?,
-            ))),
-        })
+        Ok(())
     }
 }
 

@@ -210,6 +210,9 @@ impl IncusKvmRuntime {
                         // never. Only confirmed drift authorizes cleanup.
                         return Ok(());
                     }
+                    // The record already names the failed comparison; the
+                    // label is log-only (`with_diagnostic`), so the drain's
+                    // behavior is unchanged.
                     super::acl::EnforcementVerdict::ConfirmedDrift(_) => {}
                 }
                 // Lifecycle authority is captured before the sweep, never

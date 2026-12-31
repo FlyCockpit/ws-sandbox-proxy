@@ -9283,6 +9283,107 @@ exit 1
         assert_eq!(readiness_log_detail(&failed), "");
     }
 
+    /// A drift or owed (inconclusive) reconnect refusal logs a NON-EMPTY
+    /// `detail` naming WHICH comparison failed — the runtime's constant,
+    /// address-free label — and never the runtime message (which may carry
+    /// destinations) nor any address text. This is the 1.8.2-era gap where
+    /// the host log showed `detail=` empty for exactly these refusals.
+    #[test]
+    fn a_reconnect_drift_or_owed_refusal_logs_its_comparison_label_and_no_addresses() {
+        // The sentinel embeds an address-shaped token: if the message ever
+        // leaked into the log, the address assertion below would catch it.
+        const SENTINEL: &str = "synthetic-refusal-u2606 203.0.113.7";
+        for (code, label) in [
+            (
+                SandboxErrorCode::IdempotencyConflict,
+                "acl_rules_differ_from_recorded_plan",
+            ),
+            (
+                SandboxErrorCode::IdempotencyConflict,
+                "network_config_differs_from_plan",
+            ),
+            (SandboxErrorCode::Internal, "dns_refresh_owed"),
+        ] {
+            let finished = finish_bound(
+                "op-reconnect",
+                "sbx",
+                1,
+                1,
+                Err(DispatchFailure::Effect(EffectError::from(
+                    RuntimeError::new(code, SENTINEL).with_diagnostic(label),
+                ))),
+            );
+            assert_eq!(finished.state, OperationState::UnknownOutcome);
+            assert_eq!(finished.diagnostic_step, Some(label));
+            assert_eq!(readiness_log_detail(&finished), label);
+            for kind in ["sandbox.reconnect", "command.run"] {
+                for format in [
+                    crate::logging::LogFormat::Text,
+                    crate::logging::LogFormat::Json,
+                ] {
+                    let ((), captured) = crate::logging::with_subscriber(
+                        format,
+                        tracing_subscriber::EnvFilter::new("trace"),
+                        || {
+                            log_operation_finished(
+                                kind,
+                                &finished,
+                                false,
+                                Duration::from_millis(450),
+                            )
+                        },
+                    );
+                    let text = String::from_utf8_lossy(&captured).to_string();
+                    let detail = match format {
+                        crate::logging::LogFormat::Text => format!("detail={label}"),
+                        crate::logging::LogFormat::Json => format!("\"detail\":\"{label}\""),
+                    };
+                    assert!(text.contains(&detail), "{text}");
+                    // No message text, no destination/address text.
+                    assert!(!text.contains(SENTINEL), "{text}");
+                    assert!(!text.contains("203.0.113.7"), "{text}");
+                    assert!(!text.contains("detail= "), "{text}");
+                    assert!(!text.contains("\"detail\":\"\""), "{text}");
+                }
+            }
+            // The label stays log-only: the journal receipt carries neither
+            // it nor the runtime message.
+            let journal_dir = tempfile::tempdir().unwrap();
+            let binding = TransportBindingV11 {
+                server: "wss://example".into(),
+                host_owner_id: "owner".into(),
+                host_id: "host".into(),
+            };
+            let journal =
+                crate::sandbox_relay::test_support::open_journal(journal_dir.path(), &binding)
+                    .unwrap();
+            let d = dispatch("op-reconnect", "sandbox.reconnect", 1);
+            journal
+                .record_fixture_intent(&intent_from_dispatch(&journal, &binding, &d))
+                .unwrap();
+            let persisted = persist_finished(&journal, finished.clone());
+            assert_eq!(persisted.diagnostic_step, Some(label));
+            let receipt = serde_json::to_string(&journal.lookup("op-reconnect").unwrap()).unwrap();
+            assert!(!receipt.contains(label), "{receipt}");
+            assert!(!receipt.contains(SENTINEL), "{receipt}");
+        }
+        // An unlabelled refusal still renders the constant fallback, so
+        // `detail` is never empty — it just says nothing about the cause.
+        let unlabelled = finish_bound(
+            "op-reconnect-unlabelled",
+            "sbx",
+            1,
+            1,
+            Err(DispatchFailure::Effect(EffectError::from(
+                RuntimeError::new(SandboxErrorCode::IdempotencyConflict, SENTINEL),
+            ))),
+        );
+        assert_eq!(
+            readiness_log_detail(&unlabelled),
+            super::UNKNOWN_STEP_FALLBACK
+        );
+    }
+
     /// A template capture is refused before any
     /// effect while login files are in motion on this host; other kinds
     /// and a daemon without the credential service never are.

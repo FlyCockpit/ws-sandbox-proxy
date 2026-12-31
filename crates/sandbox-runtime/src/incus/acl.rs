@@ -37,9 +37,17 @@ struct EnforcementReadback {
 #[derive(Debug)]
 pub(crate) enum EnforcementVerdict {
     Verified,
-    ConfirmedDrift(String),
+    /// The failed comparison's CONSTANT, address-free label (`with_diagnostic`
+    /// at the comparison site, never string-matched from the message). The
+    /// wrapper re-arms it so the supervisor log's `detail` names WHICH
+    /// comparison failed — no addresses, no destinations.
+    ConfirmedDrift(&'static str),
     Inconclusive(RuntimeError),
 }
+
+/// The fallback label for a drift-coded comparison error that carries none:
+/// still constant, still address-free.
+const UNLABELLED_DRIFT: &str = "acl_comparison_drift";
 
 /// Captured locally BEFORE ownership/daemon reads. Private fields bind the
 /// detector to its original sandbox and lifecycle provider, not a later arm.
@@ -476,6 +484,9 @@ pub(crate) fn foreign_object(kind: &str, name: &str) -> RuntimeError {
             "incus {kind} `{name}` is not owned by this sandbox; refusing to address another sandbox's rules"
         ),
     )
+    // Constant label (no object name): the log names the CLASS of failed
+    // comparison — a foreign or unowned enforcement object.
+    .with_diagnostic("foreign_enforcement_object")
 }
 
 /// Read budget for an enforcement observation whose caller permit elapsed
@@ -1067,7 +1078,8 @@ impl IncusClient {
                 return Err(RuntimeError::new(
                     SandboxErrorCode::IdempotencyConflict,
                     "incus network ACL rules differ from the recorded egress policy",
-                ));
+                )
+                .with_diagnostic("acl_rules_differ_from_recorded_plan"));
             }
             // Restamp the incarnation so a stale cleanup record from an
             // earlier failed attempt can never delete this ACL.
@@ -1226,6 +1238,7 @@ impl IncusClient {
                 SandboxErrorCode::IdempotencyConflict,
                 "incus sandbox network effective config differs from the compiled plan",
             )
+            .with_diagnostic("network_config_differs_from_plan")
         };
         for (key, value) in plan.network_config() {
             // `raw.dnsmasq` is refresh-managed (C36): after the initial
@@ -1351,6 +1364,7 @@ impl IncusClient {
                                 plan.sandbox_id
                             ),
                         )
+                        .with_diagnostic("dns_owed_evidence_unreadable")
                     })?,
             ),
             None => self.dns_owed_evidence(&plan.sandbox_id).map_err(|err| {
@@ -1358,6 +1372,7 @@ impl IncusClient {
                     SandboxErrorCode::Internal,
                     format!("cannot stat the DNS revocation marker; failing closed: {err}"),
                 )
+                .with_diagnostic("dns_owed_evidence_unreadable")
             })?,
         };
         let acl = match readback {
@@ -1366,16 +1381,19 @@ impl IncusClient {
                 .read_sandbox_acl(&plan.acl_name)?
                 .ok_or_else(unsupported_egress)?,
         };
-        let drift = || {
+        let drift = |label: &'static str| {
             RuntimeError::new(
                 // C37 R4: comparison failures are drift-coded (see
                 // verify_network_config).
                 SandboxErrorCode::IdempotencyConflict,
                 "incus sandbox ACL effective rules differ from the compiled plan",
             )
+            // A constant, address-free label naming WHICH comparison failed
+            // (the operator log's `detail`); code and message are unchanged.
+            .with_diagnostic(label)
         };
         if acl.sandbox_tag.as_deref() != Some(plan.sandbox_id.as_str()) {
-            return Err(drift());
+            return Err(drift("acl_sandbox_tag_mismatch"));
         }
         // C58 G1-R3-2: journaled uncertain ALLOW requests owe a refresh only
         // while one of them is LIVE (it landed late, or was applied after
@@ -1421,7 +1439,13 @@ impl IncusClient {
                 _ => OwedExplanation::Unexplained,
             };
             if explanation != OwedExplanation::Explained {
-                return Err(drift());
+                return Err(drift(
+                    if explanation == OwedExplanation::DeniedDestinationOpen {
+                        "owed_denied_destination_open"
+                    } else {
+                        "acl_unexplained_divergence"
+                    },
+                ));
             }
         }
         let config = match readback {
@@ -1439,12 +1463,14 @@ impl IncusClient {
             // refresh is what clears it. A failed recovery stays plain
             // inconclusive.
             Some(owed) if recovery_failed.is_none() => Ok(Some(
-                RuntimeError::new(SandboxErrorCode::Internal, owed.reason).refresh_owed(),
+                RuntimeError::new(SandboxErrorCode::Internal, owed.reason)
+                    .with_diagnostic("dns_refresh_owed")
+                    .refresh_owed(),
             )),
-            Some(owed) => Ok(Some(RuntimeError::new(
-                SandboxErrorCode::Internal,
-                owed.reason,
-            ))),
+            Some(owed) => Ok(Some(
+                RuntimeError::new(SandboxErrorCode::Internal, owed.reason)
+                    .with_diagnostic("dns_settlement_inconclusive"),
+            )),
             None => Ok(None),
         }
     }
@@ -3309,7 +3335,11 @@ impl IncusClient {
                 // Timeout, Cancelled, UnknownOutcome, Internal — provides
                 // no drift evidence and is inconclusive.
                 (Err(err), true) if err.code == SandboxErrorCode::IdempotencyConflict => {
-                    return EnforcementVerdict::ConfirmedDrift(err.message);
+                    // The verdict carries the comparison's label, never a
+                    // message-derived string.
+                    return EnforcementVerdict::ConfirmedDrift(
+                        err.diagnostic().unwrap_or(UNLABELLED_DRIFT),
+                    );
                 }
                 (Err(err), true) => return EnforcementVerdict::Inconclusive(err),
                 (outcome, false) => {
@@ -3354,7 +3384,8 @@ impl IncusClient {
             EnforcementVerdict::ConfirmedDrift(reason) => Err(RuntimeError::new(
                 SandboxErrorCode::IdempotencyConflict,
                 reason,
-            )),
+            )
+            .with_diagnostic(reason)),
             EnforcementVerdict::Inconclusive(err) => Err(err.enforcement_inconclusive()),
         }
     }
@@ -3407,7 +3438,10 @@ impl IncusClient {
             .verify_sandbox_network_recovered(&plan, recovery_failed, false, Some(&readback))
             .map_err(|err| {
                 if err.code == SandboxErrorCode::IdempotencyConflict {
-                    unenforced()
+                    // The unenforced refusal keeps the failed comparison's
+                    // label so the log still names WHAT differed.
+                    let label = err.diagnostic().unwrap_or(UNLABELLED_DRIFT);
+                    unenforced().with_diagnostic(label)
                 } else {
                     err
                 }
@@ -3600,7 +3634,8 @@ impl IncusClient {
             EnforcementVerdict::ConfirmedDrift(reason) => Err(RuntimeError::new(
                 SandboxErrorCode::IdempotencyConflict,
                 reason,
-            )),
+            )
+            .with_diagnostic(reason)),
         }
     }
 
@@ -4680,6 +4715,50 @@ impl IncusClient {
             }
         }
         root.ok_or_else(unsafe_profile)
+    }
+}
+
+#[cfg(test)]
+mod drift_label_tests {
+    use super::*;
+
+    /// A comparison refusal keeps its code and message EXACTLY and carries a
+    /// constant, address-free label; the drift verdict and the wrapper that
+    /// rebuilds the refusal preserve it, so the supervisor log can name the
+    /// failed comparison without ever rendering a message or an address.
+    #[test]
+    fn a_comparison_refusal_carries_its_label_through_the_drift_verdict() {
+        const MESSAGE: &str = "incus sandbox ACL effective rules differ from the compiled plan";
+        for label in [
+            "acl_rules_differ_from_recorded_plan",
+            "acl_sandbox_tag_mismatch",
+            "acl_unexplained_divergence",
+            "owed_denied_destination_open",
+            "network_config_differs_from_plan",
+            "foreign_enforcement_object",
+            UNLABELLED_DRIFT,
+        ] {
+            let refusal = RuntimeError::new(SandboxErrorCode::IdempotencyConflict, MESSAGE)
+                .with_diagnostic(label);
+            assert_eq!(refusal.code, SandboxErrorCode::IdempotencyConflict);
+            assert_eq!(refusal.message, MESSAGE);
+            assert_eq!(refusal.diagnostic(), Some(label));
+            let enforced = match EnforcementVerdict::ConfirmedDrift(refusal.diagnostic().unwrap()) {
+                EnforcementVerdict::ConfirmedDrift(reason) => {
+                    RuntimeError::new(SandboxErrorCode::IdempotencyConflict, reason)
+                        .with_diagnostic(reason)
+                }
+                EnforcementVerdict::Verified | EnforcementVerdict::Inconclusive(_) => {
+                    unreachable!("the constructed verdict is drift")
+                }
+            };
+            assert_eq!(enforced.code, SandboxErrorCode::IdempotencyConflict);
+            assert_eq!(enforced.message, label);
+            assert_eq!(enforced.diagnostic(), Some(label));
+            // Address-free by construction: a constant ASCII snake_case tag.
+            assert!(label.is_ascii());
+            assert!(label.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        }
     }
 }
 
