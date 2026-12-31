@@ -1643,6 +1643,7 @@ pub(crate) fn devices_match_plan(
             SandboxErrorCode::IdempotencyConflict,
             "instance devices differ from the audited sandbox launch devices",
         )
+        .with_diagnostic("instance_devices_differ_from_plan")
     };
     let object = devices.as_object().ok_or_else(mismatch)?;
     if object.len() != 2 {

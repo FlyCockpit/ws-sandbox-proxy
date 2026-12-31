@@ -118,6 +118,13 @@ impl IncusClient {
         LifecyclePriorityGuard(priority)
     }
 
+    #[cfg(test)]
+    pub(crate) fn debug_lifecycle_wants_lock(&self, sandbox_id: &str) -> bool {
+        let priority = self.dns_lifecycle_priority(sandbox_id);
+        let state = priority.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.wants_lock > 0
+    }
+
     fn background_dns_scope(&self, sandbox_id: &str) -> Option<(Self, RefreshPriorityGuard)> {
         let priority = self.dns_lifecycle_priority(sandbox_id);
         let permit = std::sync::Arc::new(crate::RuntimePermit::linked(self.cancelled.clone()));
@@ -231,7 +238,7 @@ impl DnsRefreshScheduler {
             .insert(sandbox_id.to_owned(), now);
     }
 
-    fn unmark(&self, sandbox_id: &str) {
+    pub(super) fn unmark(&self, sandbox_id: &str) {
         self.attempts
             .lock()
             .unwrap_or_else(|err| err.into_inner())

@@ -151,19 +151,26 @@ first). A create retry over an existing VM with an owed refresh
 is refused as inconclusive instead of rolling back the live network.
 
 Liveness: every blocking state has one owner and an exit.
-The rule: only the refresh pass commits owed DNS work. It runs whenever a commit
-is owed, for a running **or stopped** owned VM; a missing or foreign VM is left
-to teardown. The refresh mutates only the host-side bridge and ACL. An uncertain
-allow request is a non-blocking obligation unless its rule is live.
+The rule: owed DNS work is committed by the refresh pass, or by the cold start
+of a stopped VM. The pass runs whenever a commit is owed, for a running **or
+stopped** owned VM; a missing or foreign VM is left to teardown. The daemon does
+not schedule a pass for a sandbox whose lease ended with its stop, so a cold
+start whose readback is inconclusive finishes the owed work itself
+(`finish_owed_dns_refresh_locked`): the same enforce-and-commit path, without
+any lookup, from the recorded static rules and the committed grants that are
+neither expired nor revoked. The same readback then decides. Confirmed drift is
+refused before that step and never repaired. The refresh mutates only the
+host-side bridge and ACL. An uncertain allow request is a non-blocking
+obligation unless its rule is live.
 
 | State                                                                | Blocks readiness?                              | Owner and exit                                                                                                                                         | Bound                                                                       |
 | -------------------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
-| `refresh_owed`, journaled publication digests, uncommitted `revoked` | yes (inconclusive)                             | the refresh pass commits them (running or stopped VM); teardown retires them                                                                           | next successful refresh, retried every 15 s; or lease end, which tears down |
+| `refresh_owed`, journaled publication digests, uncommitted `revoked` | yes (inconclusive)                             | the refresh pass (running or stopped VM) or the next cold start commits them; teardown retires them                                                    | next successful refresh, retried every 15 s; or lease end, which tears down |
 | denied destination still open                                        | no: drift                                      | reconciler convicts, then the loss drain tears down                                                                                                    | one observation                                                             |
 | `pending` uncertain allow, rule absent                               | no                                             | stays journaled and preventively fenced; retired by lease withdrawal evidence or ACL rebirth                                                           | non-blocking                                                                |
-| `pending` uncertain allow, rule live (landed late)                   | yes (inconclusive, `RefreshOwed`)              | the reconciler records the cause; the refresh pass withdraws the rule and retires the entry                                                            | next refresh after landing                                                  |
+| `pending` uncertain allow, rule live (landed late)                   | yes (inconclusive, `RefreshOwed`)              | the reconciler records the cause; the refresh pass or a cold start withdraws the rule and retires the entry                                            | next refresh after landing                                                  |
 | `pending` uncertain allow at CREATE (apply readback)                 | yes: the create fails closed                   | rollback; the retry's reborn ACL converts the entry into a standing fence                                                                              | one create retry                                                            |
-| `pending` fence release                                              | yes (inconclusive)                             | the refresh pass retries the release boundary                                                                                                          | next successful release; over-denial only                                   |
+| `pending` fence release                                              | yes (inconclusive)                             | the refresh pass or a cold start retries the release boundary                                                                                          | next successful release; over-denial only                                   |
 | standing fence obligation                                            | no                                             | positive withdrawal evidence; survives teardown by design                                                                                              | non-blocking                                                                |
 | reconciler refusal                                                   | dispatch only                                  | the next verified observation (2 s); a `RefreshOwed` cause is cleared by the owed refresh, which may run despite it; other causes clear with the cause | cause duration                                                              |
 | DNS expiry recovery failure                                          | yes (inconclusive) unless drift is unexplained | the watcher and every observation retry; a denied destination left open convicts                                                                       | daemon recovery                                                             |

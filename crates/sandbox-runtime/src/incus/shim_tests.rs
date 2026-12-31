@@ -739,7 +739,7 @@ case "$cmd" in
       : > "$statedir/post-issue-effect"
       exit 0
     fi
-    if [ -f "$statedir/allocation-list" ]; then rm -f "$statedir/stopped-instance"; fi
+    if [ -f "$statedir/allocation-list" ] || [ -f "$statedir/restartable" ]; then rm -f "$statedir/stopped-instance"; fi
     : > "$started"
     exit 0
     ;;

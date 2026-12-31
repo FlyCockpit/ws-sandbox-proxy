@@ -1761,9 +1761,8 @@ impl IncusClient {
         // the refresh is already live. Aborting the writes on a revocation
         // (a stop's lifecycle priority preempting the refresh) strands the
         // sandbox: the live rules would enforce answers no recorded plan
-        // describes, the next reconnect readback compares positionally and
-        // refuses (`IdempotencyConflict`), and the scheduler never repairs
-        // a STOPPED sandbox — the VM could never start again. These writes
+        // describes, and the next start would have to rebuild them
+        // (`finish_owed_dns_refresh_locked`). These writes
         // are fsync'd LOCAL records under the commit lock (no host command,
         // no unbounded wait), and they commit exactly the verified live
         // truth: `installed` was filtered above to rules the live re-read
@@ -5225,6 +5224,47 @@ impl IncusClient {
             }
         }
         result
+    }
+
+    /// Finish a refresh that never committed, for a cold start: a stop or a
+    /// daemon death may have cut it anywhere after its first live mutation,
+    /// and the scheduler does not visit a stopped sandbox. The same
+    /// enforce-and-commit path rebuilds the live rules, the publication and
+    /// the records from TRUSTED records alone: the recorded plan's static
+    /// rules plus the committed grants that are neither expired nor revoked.
+    /// Nothing is resolved here, so every other grant is withdrawn until the
+    /// next scheduled refresh. `Ok(false)`: the marker records no unfinished
+    /// refresh or mutation of the recorded policy; nothing was touched.
+    ///
+    /// The caller holds the sandbox lock, and re-verifies afterwards.
+    pub(crate) fn finish_owed_dns_refresh_locked(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<bool, RuntimeError> {
+        let Some((policy, hash)) = self.recorded_refresh_policy(sandbox_id) else {
+            return Ok(false);
+        };
+        // Bound to this sandbox, project and policy hash by the read. An
+        // unreadable marker proves nothing: the caller's refusal stands.
+        let Ok(Some(record)) = self.read_dns_revocation_record(sandbox_id, &hash) else {
+            return Ok(false);
+        };
+        if !record.refresh_owed && record.pending.is_empty() {
+            return Ok(false);
+        }
+        // A transient outcome is what retains a still-valid committed grant.
+        self.refresh_dns_policy_locked(
+            sandbox_id,
+            &policy,
+            &hash,
+            super::dns_refresh::REFRESH_RESOLVE_BUDGET,
+            &|_domain, _limits| {
+                Err(ResolveDeny::transient(internal_error(
+                    "not resolved while finishing an interrupted refresh",
+                )))
+            },
+        )?;
+        Ok(true)
     }
 
     /// THE shared enforce-and-commit tail (C36 r21 F4): the wire refresh

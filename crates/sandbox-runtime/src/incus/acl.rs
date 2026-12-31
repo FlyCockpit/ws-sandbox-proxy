@@ -3599,7 +3599,7 @@ impl IncusClient {
                     message.push_str(&format!("; lifecycle prepare failed: {err}"));
                     must_halt = true;
                 }
-                if let Err(err) = self.persist_enforcement_loss(sandbox_id, &reason) {
+                if let Err(err) = self.persist_enforcement_loss(sandbox_id, reason) {
                     message.push_str(&format!(
                         "; the enforcement-loss record could not be persisted: {err}"
                     ));
