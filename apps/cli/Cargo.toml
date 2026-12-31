@@ -79,7 +79,7 @@ toml = "1"
 # Exact pin: the additive root store implements ureq's unversioned transport API.
 # `rustls-no-provider` keeps ureq off rustls's `ring` feature; TLS uses the process-wide
 # `aws-lc-rs` provider installed by `crate::tls`.
-ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
+ureq = { version = "=3.6.1", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
 # Structured logging. `--log-format`, `RUST_LOG`/`WSSP_LOG` filtering.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
@@ -104,7 +104,7 @@ httparse = "=1.10.1"
 russh = { version = "=0.65.4", default-features = false, features = ["ring"], optional = true }
 # The current-thread runtime under russh, alive only inside `wssp ssh
 # --stdio`; the WebSocket stays on tungstenite threads (bounded bridges).
-tokio = { version = "=1.55.0", default-features = false, features = ["rt", "io-std", "io-util", "sync", "time", "macros"], optional = true }
+tokio = { version = "=1.55.1", default-features = false, features = ["rt", "io-std", "io-util", "sync", "time", "macros"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # SIGTERM/SIGINT binding for `wssp host run` without
