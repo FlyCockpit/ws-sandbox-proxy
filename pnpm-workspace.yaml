@@ -115,7 +115,7 @@ catalog:
   zod: ^4.6.7
   "@types/node": ^26.6.12
   "@types/ws": ^8.18.2
-  hono: ^4.13.17
+  hono: ^5.0.5
   "@orpc/server": ^1.17.3
   "@orpc/openapi": ^1.17.3
   "@orpc/zod": ^1.17.3
