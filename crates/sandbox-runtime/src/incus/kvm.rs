@@ -210,6 +210,9 @@ impl IncusKvmRuntime {
                         // never. Only confirmed drift authorizes cleanup.
                         return Ok(());
                     }
+                    // The record already names the failed comparison; the
+                    // label is log-only (`with_diagnostic`), so the drain's
+                    // behavior is unchanged.
                     super::acl::EnforcementVerdict::ConfirmedDrift(_) => {}
                 }
                 // Lifecycle authority is captured before the sweep, never
@@ -2554,9 +2557,37 @@ impl IncusKvmRuntime {
                     //   ORIGINAL binding so the restart drain keeps the
                     //   sandbox deliberately fenced. Nothing is rebuilt
                     //   around the VM.
-                    if let Err(err) = client
-                        .verify_bound_enforcement_locked(&request.sandbox_id, bound.is_running())
+                    //
+                    // A cold readback that is INCONCLUSIVE may be caused by
+                    // a DNS refresh cut before its commit (by the stop, or
+                    // a daemon death): finish it from the trusted records
+                    // and judge the result by the same readback. A real
+                    // difference is already convicted by the first one and
+                    // never repaired.
+                    let mut verified = client
+                        .verify_bound_enforcement_locked(&request.sandbox_id, bound.is_running());
+                    if bound.is_stopped()
+                        && verified
+                            .as_ref()
+                            .is_err_and(RuntimeError::is_enforcement_inconclusive)
                     {
+                        match client.finish_owed_dns_refresh_locked(&request.sandbox_id) {
+                            Ok(true) => {
+                                // Withdrawn grants are resolved again by the
+                                // next pass, without the retry spacing.
+                                self.dns_refresh.unmark(&request.sandbox_id);
+                                verified = client
+                                    .verify_bound_enforcement_locked(&request.sandbox_id, false);
+                            }
+                            Ok(false) => {}
+                            Err(_) => {
+                                verified = verified.map_err(|err| {
+                                    err.with_diagnostic("dns_refresh_repair_failed")
+                                });
+                            }
+                        }
+                    }
+                    if let Err(err) = verified {
                         if err.code == SandboxErrorCode::GuestUnavailable {
                             return Err(err.into());
                         }

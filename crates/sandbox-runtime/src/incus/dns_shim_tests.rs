@@ -16805,8 +16805,14 @@ fn an_admitted_refresh_commits_after_admission_closes() {
 
 /// Both cancellation modes land at the existing post-read barrier, while
 /// the refresh owns the real commit lock and before either durable write.
+/// C58 NEW-2: the refresh is LIVE at this barrier — the ACL replacement,
+/// publication, drain and commit-lock revalidation all finished — so the
+/// revocation may no longer abort the two record writes (that stranded
+/// divergence is exactly the bug NEW-2 fixes). The contract here is now:
+/// the records commit the verified live truth, the caller still learns its
+/// refresh was preempted, and the marker retires with the commit.
 fn assert_refresh_cancelled_before_persistence(expire: bool) {
-    let (mut client, log) = applied_client("running", "sbx-1");
+    let (mut client, log) = clean_applied_client("running", "sbx-1");
     let clock = DnsTestClock::install(&mut client);
     let (policy, hash) = domain_policy(&["grants.example.com"], &[]);
     bind_recorded_policy(&log, "sbx-1", &hash);
@@ -16819,13 +16825,10 @@ fn assert_refresh_cancelled_before_persistence(expire: bool) {
         )])],
     );
     refresh(&client, "sbx-1", &policy, &hash, &transport).expect("seed committed records");
-    let state_path = client.dns_state_dir().join("sbx-1.json");
     let plan_path = log
         .parent()
         .expect("fixture dir")
         .join("host-state/network-plans/sbx-1.json");
-    let state_before = fs::read(&state_path).expect("seed DNS state");
-    let plan_before = fs::read(&plan_path).expect("seed network plan");
 
     let permit = std::sync::Arc::new(clock.permit(Duration::from_secs(120)));
     client.cancelled = Some(permit.clone());
@@ -16860,30 +16863,273 @@ fn assert_refresh_cancelled_before_persistence(expire: bool) {
         !expire,
         "deadline is separate from revoke"
     );
-    assert_eq!(
-        fs::read(&state_path).expect("DNS state retained"),
-        state_before,
-        "post-lock cancellation must stop DNS state persistence"
-    );
-    assert_eq!(
-        fs::read(&plan_path).expect("network plan retained"),
-        plan_before,
-        "post-lock cancellation must stop plan persistence"
-    );
+    // The caller still learns its refresh was preempted (C58 NEW-2).
     assert_eq!(
         outcome.expect_err("cancelled commit must fail").code,
         SandboxErrorCode::UnknownOutcome
     );
+    // But the records commit the LIVE truth: the ACL already carries the
+    // new answers, so the durable state must name them (a divergence here
+    // is the stranded-start bug) and the persisted plan must match it.
+    let state = client
+        .load_dns_state("sbx-1", &hash)
+        .expect("DNS state committed despite the revocation");
+    assert!(
+        state
+            .grants
+            .iter()
+            .any(|grant| grant.addresses.iter().any(|addr| addr == "128.66.0.8")),
+        "the live grant addresses are the committed ones"
+    );
+    let rules = client
+        .persisted_plan_rules("sbx-1", &hash)
+        .expect("persisted plan rules");
+    assert!(
+        rules
+            .iter()
+            .any(|rule| rule.destination.as_deref() == Some("128.66.0.8/32")),
+        "the persisted plan tracks the refreshed ACL"
+    );
+    drop(plan_path);
 }
 
 #[test]
-fn a_refresh_revoked_after_commit_lock_does_not_persist() {
+fn a_refresh_revoked_after_commit_lock_still_commits_its_live_records() {
     assert_refresh_cancelled_before_persistence(false);
 }
 
 #[test]
-fn a_refresh_expired_after_commit_lock_does_not_persist() {
+fn a_refresh_expired_after_commit_lock_still_commits_its_live_records() {
     assert_refresh_cancelled_before_persistence(true);
+}
+
+/// C58 NEW-2: a stop's lifecycle priority revokes the refresh permit AFTER
+/// the refresh has replaced the live ACL (the rules already enforce the new
+/// answers) and passed the commit-lock live revalidation, but BEFORE the two
+/// short durable record writes. Aborting there strands the sandbox: the
+/// recorded plan still describes the OLD rules while the live ACL enforces
+/// the NEW ones, so the reconnect readback's positional comparison fails
+/// and every later start refuses while the scheduler's own retry for a
+/// STOPPED sandbox is gated off (`refreshable`). The records must finish
+/// committing exactly what is already live; nothing broader is accepted —
+/// a genuinely differing live rule still refuses the start.
+///
+/// Uses the CLEAN fixture (no seeded lease-release journal): the journal
+/// would force every pass through the incremental (non-atomic) rule
+/// replacement, whose journal bookkeeping is the watcher's own evidence
+/// flow, unrelated to the record-commit window under test.
+#[test]
+fn a_stop_revoked_refresh_still_commits_its_live_records_and_the_sandbox_restarts() {
+    let (mut client, log) = clean_applied_client("running", "sbx-1");
+    let (policy, hash) = domain_policy(&["grants.example.com"], &[]);
+    bind_recorded_policy(&log, "sbx-1", &hash);
+    let transport = FakeDnsTransport::new();
+    transport.script(
+        "grants.example.com",
+        [FakeDnsOutcome::Answer(vec![FakeDnsRecord::A(
+            Ipv4Addr::new(128, 66, 0, 7),
+            300,
+        )])],
+    );
+    refresh(&client, "sbx-1", &policy, &hash, &transport).expect("seed committed records");
+
+    let permit = std::sync::Arc::new(crate::RuntimePermit::with_timeout(Duration::from_secs(120)));
+    client.cancelled = Some(permit.clone());
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    client.dns_commit_barrier = Some(barrier.clone());
+    transport.script(
+        "grants.example.com",
+        [FakeDnsOutcome::Answer(vec![FakeDnsRecord::A(
+            Ipv4Addr::new(128, 66, 0, 8),
+            300,
+        )])],
+    );
+    let outcome = std::thread::scope(|scope| {
+        let running = scope.spawn(|| refresh(&client, "sbx-1", &policy, &hash, &transport));
+        // Parked at the commit barrier: the live ACL replacement, the
+        // publication, the drain and the commit-lock live revalidation all
+        // finished; neither durable record write has run.
+        barrier.wait();
+        // What a stop's lifecycle priority does (dns_refresh.rs
+        // request_lifecycle_priority): revoke the in-flight refresh's
+        // permit while it is parked inside the commit boundary.
+        permit.revoke();
+        barrier.wait();
+        running.join().expect("refresh thread")
+    });
+    assert!(
+        permit.is_cancelled(),
+        "cancellation was injected by the stop"
+    );
+    assert_eq!(
+        outcome
+            .expect_err("revocation is reported as an error to the caller")
+            .code,
+        SandboxErrorCode::UnknownOutcome,
+        "the caller still learns its refresh was preempted"
+    );
+    // The live ACL DID change (the replacement ran before the barrier): the
+    // records must now describe exactly that live truth.
+    let state = client
+        .load_dns_state("sbx-1", &hash)
+        .expect("DNS state committed despite the revocation");
+    assert!(
+        state
+            .grants
+            .iter()
+            .any(|grant| grant.addresses.iter().any(|addr| addr == "128.66.0.8")),
+        "the LIVE grant addresses are the committed ones"
+    );
+    // The refresh's own commit retired the owed mark (rev-1-1): the
+    // production path retires it inside the refresh — there is NO manual
+    // retire here, because a stranded `refresh_owed` would refuse the
+    // start as inconclusive/owed even though live ACL, state and plan now
+    // agree. Stop the lease watcher (it holds the generation-1 obligation
+    // the seed refresh armed) so no concurrent settle can race these
+    // assertions.
+    client.debug_reset_dns_lease_owner("sbx-1");
+    assert!(
+        !client.dns_commit_owed("sbx-1"),
+        "the refresh itself retired the owed mark despite the revocation"
+    );
+    // The recorded plan must equal the LIVE rules positionally (the seed
+    // plan's recorded rules are the OLD ones until the plan write lands).
+    let mut restarted = IncusClient::new(client.binary.clone(), "default".to_string());
+    restarted.state_dir = Some(log.parent().expect("statedir").join("host-state"));
+    restarted
+        .verify_provisioned_enforcement("sbx-1")
+        .expect("the sandbox starts again: records match the live rules");
+}
+
+/// A stop-revoked refresh commits only what its own live revalidation
+/// verified: a LIVE rule that differs from the recorded plan (here a
+/// foreign extra allow nobody journaled) is never ratified by the
+/// post-commit record write, and the start still refuses.
+#[test]
+fn a_stop_revoked_refresh_never_accepts_live_rules_outside_its_verified_plan() {
+    let (mut client, log) = applied_client("running", "sbx-1");
+    let (_network, acl) = sandbox_network_names("sbx-1");
+    let (policy, hash) = domain_policy(&["grants.example.com"], &[]);
+    bind_recorded_policy(&log, "sbx-1", &hash);
+    let transport = FakeDnsTransport::new();
+    transport.script(
+        "grants.example.com",
+        [FakeDnsOutcome::Answer(vec![FakeDnsRecord::A(
+            Ipv4Addr::new(128, 66, 0, 7),
+            300,
+        )])],
+    );
+    refresh(&client, "sbx-1", &policy, &hash, &transport).expect("seed committed records");
+
+    let permit = std::sync::Arc::new(crate::RuntimePermit::with_timeout(Duration::from_secs(120)));
+    client.cancelled = Some(permit.clone());
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    client.dns_commit_barrier = Some(barrier.clone());
+    transport.script(
+        "grants.example.com",
+        [FakeDnsOutcome::Answer(vec![FakeDnsRecord::A(
+            Ipv4Addr::new(128, 66, 0, 8),
+            300,
+        )])],
+    );
+    let statedir = log.parent().expect("statedir").to_path_buf();
+    let outcome = std::thread::scope(|scope| {
+        let running = scope.spawn(|| refresh(&client, "sbx-1", &policy, &hash, &transport));
+        barrier.wait();
+        // Broaden the LIVE ACL behind the parked refresh's back: the
+        // commit's live revalidation has already run, so this rule must
+        // never enter the records.
+        let egress_path = statedir.join("acls").join(format!("{acl}.egress"));
+        fs::write(
+            &egress_path,
+            format!(
+                "{}\naction=allow description=intruder destination=128.99.0.1/32",
+                fs::read_to_string(&egress_path).expect("seed egress")
+            ),
+        )
+        .expect("tamper the live ACL");
+        permit.revoke();
+        barrier.wait();
+        running.join().expect("refresh thread")
+    });
+    assert!(permit.is_cancelled());
+    outcome.expect_err("revocation is reported as an error to the caller");
+    // The intrusion is not ratified: the recorded plan (and the persisted
+    // DNS state) still describe only the verified rules, so the start
+    // refuses — unknown live rules are never accepted as correct.
+    let plan_rules = client
+        .persisted_plan_rules("sbx-1", &hash)
+        .expect("recorded plan rules for the hash");
+    assert!(
+        !plan_rules
+            .iter()
+            .any(|rule| rule.destination.as_deref() == Some("128.99.0.1/32")),
+        "the foreign live rule never enters the recorded plan: {plan_rules:?}"
+    );
+    client.debug_reset_dns_lease_owner("sbx-1");
+    let mut restarted = IncusClient::new(client.binary.clone(), "default".to_string());
+    restarted.state_dir = Some(statedir.join("host-state"));
+    let err = restarted
+        .verify_provisioned_enforcement("sbx-1")
+        .expect_err("a live rule outside the verified plan still refuses the start");
+    assert_eq!(err.code, SandboxErrorCode::IdempotencyConflict, "{err:?}");
+}
+
+/// A revoked refresh that already committed the live truth still reports
+/// its preemption to the caller, and a genuine record-write failure keeps
+/// ITS error (the actionable root cause) instead of a cancellation.
+#[test]
+fn a_revoked_refresh_reports_its_record_failure_not_the_cancellation() {
+    let (mut client, log) = applied_client("running", "sbx-1");
+    let (policy, hash) = domain_policy(&["grants.example.com"], &[]);
+    bind_recorded_policy(&log, "sbx-1", &hash);
+    let transport = FakeDnsTransport::new();
+    transport.script(
+        "grants.example.com",
+        [FakeDnsOutcome::Answer(vec![FakeDnsRecord::A(
+            Ipv4Addr::new(128, 66, 0, 7),
+            300,
+        )])],
+    );
+    refresh(&client, "sbx-1", &policy, &hash, &transport).expect("seed committed records");
+
+    let permit = std::sync::Arc::new(crate::RuntimePermit::with_timeout(Duration::from_secs(120)));
+    client.cancelled = Some(permit.clone());
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    client.dns_commit_barrier = Some(barrier.clone());
+    // Fail ONLY the DNS-state record's directory sync: the refresh's own
+    // durable write is the failing step, after the live ACL changed.
+    let dns_state_dir = log
+        .parent()
+        .expect("statedir")
+        .join("host-state/dns-policy");
+    client.fail_dir_sync_for = Some(dns_state_dir);
+    transport.script(
+        "grants.example.com",
+        [FakeDnsOutcome::Answer(vec![FakeDnsRecord::A(
+            Ipv4Addr::new(128, 66, 0, 8),
+            300,
+        )])],
+    );
+    let outcome = std::thread::scope(|scope| {
+        let running = scope.spawn(|| refresh(&client, "sbx-1", &policy, &hash, &transport));
+        barrier.wait();
+        permit.revoke();
+        barrier.wait();
+        running.join().expect("refresh thread")
+    });
+    client.fail_dir_sync_for = None;
+    client.debug_reset_dns_lease_owner("sbx-1");
+    let err = outcome.expect_err("the record failure refuses the commit");
+    assert_eq!(
+        err.code,
+        SandboxErrorCode::Internal,
+        "the record write failure keeps its own root-cause error, not the cancellation: {err:?}"
+    );
+    assert!(
+        err.message.contains("dns-policy") || err.message.contains("persist host state record"),
+        "the failure names the record that could not be persisted: {err:?}"
+    );
 }
 
 /// The legacy-history fixtures above deliberately exercise the identity-specific

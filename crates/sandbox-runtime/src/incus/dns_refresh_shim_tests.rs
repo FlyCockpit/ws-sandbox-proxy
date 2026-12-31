@@ -2103,6 +2103,226 @@ fn a_stopped_vm_with_an_owed_refresh_is_committed_and_can_start_again() {
     }
 }
 
+/// The cold start of sbx-1, as the relay requests it.
+fn cold_start(fx: &Fixture) -> crate::EffectOutcome<crate::ReconnectSandboxResponse> {
+    fs::write(fx.statedir().join("restartable"), "").unwrap();
+    let policy = EgressPolicy {
+        mode: sandbox_protocol::EgressMode::Allowlist,
+        domains: vec![DOMAIN.to_string()],
+        cidrs: vec![],
+    };
+    fx.runtime.reconnect_bound(&crate::ReconnectSandboxRequest {
+        vm_size: sandbox_protocol::VmSize::defaults().unwrap(),
+        lease: sandbox_protocol::HostLease::for_test(),
+        template_fingerprint: create_req().template_digest,
+        architecture: Some("x86_64".into()),
+        guest: Default::default(),
+        sandbox_id: "sbx-1".to_string(),
+        instance_name: "wssp-sbx-sbx-1".to_string(),
+        operation_id: "op-re".to_string(),
+        idempotency_key: "re-1".to_string(),
+        egress_policy_hash: Some(policy_hash_hex(&policy)),
+        egress_policy: Some(policy),
+        egress_admission: crate::egress::EgressAdmission::PERMITTED,
+        guest_sudo: false,
+        nested_virt: false,
+    })
+}
+
+fn start_count(fx: &Fixture) -> usize {
+    fs::read_to_string(&fx.log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with("start "))
+        .count()
+}
+
+fn assert_refresh_settled(fx: &Fixture, context: &str) {
+    let marker = marker(fx);
+    assert!(
+        marker.is_null() || marker["refresh_owed"] == serde_json::json!(false),
+        "{context}: {marker}"
+    );
+    fx.runtime
+        .client()
+        .verify_provisioned_enforcement("sbx-1")
+        .unwrap_or_else(|err| panic!("{context}: {err:?}"));
+}
+
+/// The production incident, in the window the record write cannot cover: a
+/// real stop preempts the refresh AFTER the live ACL and the publication
+/// changed and BEFORE it owns the commit lock. No refresh pass runs before
+/// the start.
+#[test]
+fn a_stop_before_the_refresh_commit_does_not_block_the_next_start() {
+    let mut fx = Fixture::new(&[A]);
+    fx.create(&[DOMAIN], &[]);
+    let due = fx.state_expiry().unwrap() - 100;
+    *fx.answer.lock().unwrap() = Ok(vec![B]);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    fx.runtime.client_mut().dns_commit_pre_lock_barrier = Some(barrier.clone());
+    std::thread::scope(|scope| {
+        let refresh = scope.spawn(|| fx.pass(due));
+        barrier.wait();
+        assert!(fx.allows("128.66.0.8"), "the live rules already changed");
+        // The refresh owns the sandbox lock, so the stop first revokes it
+        // and then waits; hold the refresh until that revocation landed.
+        let stop = scope.spawn(|| stop_sbx1(&fx));
+        while !fx.runtime.client().debug_lifecycle_wants_lock("sbx-1") {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        barrier.wait();
+        let pass = refresh.join().unwrap();
+        assert_eq!(pass.failed.len(), 1, "{pass:?}");
+        stop.join().unwrap();
+    });
+    fx.runtime.client_mut().dns_commit_pre_lock_barrier = None;
+    assert_eq!(marker(&fx)["refresh_owed"], serde_json::json!(true));
+    let lookups = fx.lookups.load(Ordering::SeqCst);
+    let starts = start_count(&fx);
+    cold_start(&fx).expect("the start finishes the refresh and boots");
+    assert_eq!(start_count(&fx), starts + 1);
+    assert_eq!(
+        fx.lookups.load(Ordering::SeqCst),
+        lookups,
+        "trusted records only"
+    );
+    // The committed grant is still valid and restored; the uncommitted
+    // answer is not a record and is withdrawn.
+    assert!(
+        fx.allows("128.66.0.7") && !fx.allows("128.66.0.8"),
+        "{}",
+        fx.egress()
+    );
+    assert_refresh_settled(&fx, "after the start");
+}
+
+/// The daemon dies at EVERY live mutation of the refresh, the sandbox is
+/// stopped, and a fresh daemon starts it, with no refresh pass in between.
+/// The start's own repair is then cut once too, and must be retryable.
+/// `shard` of `shards` walks its share of the cut points, so the test runner
+/// can schedule the long per-rule walk concurrently.
+fn start_after_a_cut_at_every_mutation(recovering: bool, shard: usize, shards: usize) {
+    let mut cuts = 0;
+    for k in (shard..80).step_by(shards) {
+        let context = format!("recovering={recovering} k={k}");
+        let mut fx = if recovering {
+            Fixture::recovering(&[A])
+        } else {
+            Fixture::new(&[A])
+        };
+        fx.create(&[DOMAIN], &[]);
+        *fx.answer.lock().unwrap() = Ok(vec![B]);
+        let dir = fx.statedir();
+        fs::write(dir.join("crash-snapshot"), "").unwrap();
+        fs::write(dir.join("fail-mutations-after"), k.to_string()).unwrap();
+        let due = fx.state_expiry().unwrap() - 100;
+        let _ = fx.pass(due);
+        let crash = PathBuf::from(format!("{}.crash", dir.display()));
+        if !crash.exists() {
+            break;
+        }
+        cuts += 1;
+        fx.runtime.client().debug_reset_dns_lease_owner("sbx-1");
+        let dead = PathBuf::from(format!("{}.dead", dir.display()));
+        fs::rename(&dir, &dead).unwrap();
+        fs::rename(&crash, &dir).unwrap();
+        let _ = fs::remove_file(dir.join("fail-mutations-after"));
+        let _ = fs::remove_file(dir.join("crash-snapshot"));
+        restart_runtime(&mut fx);
+        stop_sbx1(&fx);
+        let starts = start_count(&fx);
+        // Every mutation of the first start fails: it must refuse.
+        fs::write(dir.join("fail-mutations-after"), "0").unwrap();
+        let refused = cold_start(&fx);
+        fs::remove_file(dir.join("fail-mutations-after")).unwrap();
+        assert!(refused.is_err(), "{context}: an unfinished repair refuses");
+        assert_eq!(start_count(&fx), starts, "{context}: never booted");
+        cold_start(&fx).unwrap_or_else(|err| panic!("{context}: {err:?}"));
+        assert_eq!(start_count(&fx), starts + 1, "{context}");
+        assert!(
+            !effectively_allows(&fx, "128.66.0.8"),
+            "{context}: {}",
+            fx.egress()
+        );
+        assert_refresh_settled(&fx, &context);
+        let _ = fs::remove_dir_all(&dead);
+    }
+    assert!(cuts > 0, "recovering={recovering}: the refresh was cut");
+}
+
+#[test]
+fn a_whole_policy_refresh_cut_at_any_mutation_never_blocks_the_next_start() {
+    start_after_a_cut_at_every_mutation(false, 0, 1);
+}
+
+#[test]
+fn a_per_rule_refresh_cut_at_an_even_mutation_never_blocks_the_next_start() {
+    start_after_a_cut_at_every_mutation(true, 0, 2);
+}
+
+#[test]
+fn a_per_rule_refresh_cut_at_an_odd_mutation_never_blocks_the_next_start() {
+    start_after_a_cut_at_every_mutation(true, 1, 2);
+}
+
+/// The sandbox stays stopped until every grant, old and new, has expired:
+/// the expiry settlement cannot explain the uncommitted rules, so only the
+/// start can repair them. No expired destination comes back.
+#[test]
+fn a_start_after_every_grant_expired_repairs_an_unfinished_refresh() {
+    let mut fx = Fixture::new(&[A]);
+    let clock = DnsTestClock::install(fx.runtime.client_mut());
+    fx.create(&[DOMAIN], &[]);
+    *fx.answer.lock().unwrap() = Ok(vec![B]);
+    fs::write(fx.statedir().join("fail-raw-dnsmasq"), "").unwrap();
+    clock.advance(200);
+    let pass = fx.pass(clock.now());
+    assert_eq!(pass.failed.len(), 1, "{pass:?}");
+    fs::remove_file(fx.statedir().join("fail-raw-dnsmasq")).unwrap();
+    stop_sbx1(&fx);
+    clock.advance(3_600);
+    cold_start(&fx).expect("the start repairs the expired refresh");
+    assert!(
+        !fx.allows("128.66.0.7") && !fx.allows("128.66.0.8"),
+        "{}",
+        fx.egress()
+    );
+    assert_refresh_settled(&fx, "expired");
+    // The withdrawn grant is resolved again by the very next pass.
+    let pass = fx.pass(clock.now());
+    assert_eq!(pass.refreshed, vec!["sbx-1".to_string()], "{pass:?}");
+    assert!(fx.allows("128.66.0.8"), "{}", fx.egress());
+}
+
+/// An unfinished refresh excuses nothing else: a live rule it did not
+/// journal refuses the start, untouched, and is never repaired away.
+#[test]
+fn an_unfinished_refresh_never_lets_a_start_accept_or_repair_real_drift() {
+    for rule in [
+        "action=allow description=intruder destination=128.99.0.1/32",
+        STATELESS_ALLOW_ALL,
+        "action=allow destination=128.99.0.1/32 description=wssp-dns-g99-deadbeef",
+    ] {
+        let fx = Fixture::new(&[A]);
+        owed_refresh(&fx, vec![B]);
+        fs::remove_file(fx.statedir().join("fail-raw-dnsmasq")).unwrap();
+        stop_sbx1(&fx);
+        append_egress(&fx, rule);
+        let (before, starts) = (fx.egress(), start_count(&fx));
+        let err = cold_start(&fx).expect_err("real drift refuses the start");
+        assert_eq!(
+            err.code,
+            sandbox_protocol::SandboxErrorCode::IdempotencyConflict,
+            "{rule}: {err:?}"
+        );
+        assert_eq!(err.diagnostic(), Some("acl_unexplained_divergence"));
+        assert_eq!(fx.egress(), before, "{rule}: the evidence stays");
+        assert_eq!(start_count(&fx), starts, "{rule}: never booted");
+        assert_eq!(marker(&fx)["refresh_owed"], serde_json::json!(true));
+    }
+}
+
 /// G1-R3-2: an allow add that ends with an UNCERTAIN transport error (the
 /// request may or may not land) at rotation k=8 / add k=8 / add k=13 must
 /// not keep the sandbox inconclusive forever: once a later refresh commits,
@@ -2198,11 +2418,11 @@ fn a_crash_interrupted_allow_never_strands_the_sandbox() {
 /// appears live after the sandbox verified (a late daemon-side apply). It is
 /// host-issued, so not drift — even once its expiry-ledger entry has settled
 /// ("settled": the journal is then the only record of it). The sandbox is
-/// owed (`RefreshOwed`), the next refresh withdraws it and retires the
-/// journal entry, and it verifies.
+/// owed (`RefreshOwed`), the next refresh (or, "stopped", the next start)
+/// withdraws it and retires the journal entry, and it verifies.
 #[test]
 fn a_late_landing_uncertain_allow_is_withdrawn_by_the_next_refresh() {
-    for ledger in ["armed", "settled"] {
+    for ledger in ["armed", "settled", "stopped"] {
         let fx = Fixture::recovering(&[A]);
         fx.create(&[DOMAIN], &[]);
         *fx.answer.lock().unwrap() = Ok(vec![B]);
@@ -2252,12 +2472,18 @@ fn a_late_landing_uncertain_allow_is_withdrawn_by_the_next_refresh() {
             (0, 1),
             "{ledger}: a landed host-issued request is owed work, not drift: {health:?}"
         );
-        let pass = fx.pass(expiry - 100 + 2 * super::dns_refresh::REFRESH_RETRY_SECS);
-        assert_eq!(
-            pass.refreshed,
-            vec!["sbx-1".to_string()],
-            "{ledger}: {pass:?}"
-        );
+        if ledger == "stopped" {
+            // No pass visits a stopped sandbox: its next start does the same.
+            stop_sbx1(&fx);
+            cold_start(&fx).expect("the start withdraws the landed request");
+        } else {
+            let pass = fx.pass(expiry - 100 + 2 * super::dns_refresh::REFRESH_RETRY_SECS);
+            assert_eq!(
+                pass.refreshed,
+                vec!["sbx-1".to_string()],
+                "{ledger}: {pass:?}"
+            );
+        }
         assert!(
             !fx.egress().contains(&format!("description={description}")),
             "{ledger}: the landed request is withdrawn: {}",
