@@ -127,7 +127,7 @@ catalog:
   sileo: ^0.1.6
   "@prisma/client": ^7.10.1
   # Keep the Prisma CLI and client on the same stable release.
-  prisma: ^7.10.1
+  prisma: ^8.0.1
   "@orpc/client": ^1.17.3
   "@orpc/tanstack-query": ^1.17.3
   "@types/react": ^19.3.0
