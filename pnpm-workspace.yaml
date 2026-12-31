@@ -30,6 +30,7 @@ minimumReleaseAgeIgnoreMissingTime: false
 # versions pass the 7-day minimumReleaseAge gate; selectors are scoped tight so
 # unrelated majors are untouched.
 overrides:
+  ws@>=8 <8.23.4: ">=8.23.4 <9" # high-severity DoS advisories of 2026-12-30
   hono@<4.12.25: ">=4.12.25" # CVE-2026-54290 (CORS credential origin reflection)
   picomatch@>=4 <4.0.4: ">=4.0.4" # CVE-2026-33671 (ReDoS via extglob)
   defu@<6.1.5: ">=6.1.5" # CVE-2026-35209 (prototype pollution)
@@ -41,7 +42,7 @@ overrides:
   # GHSA-52cp-r559-cp3m (prototype pollution) and GHSA-5p4m-2wfm-xmqj
   # (quadratic CPU) in the schema loader. Scoped to the v4 line; v3 and v5 consumers are untouched. Reached via
   # @tanstack/start-plugin-core>xmlbuilder2.
-  js-yaml@>=4 <4.3.2: ">=4.3.2 <5"
+  js-yaml@>=4 <4.3.3: ">=4.3.3 <5" # GHSA-2xrw-5p2q-h55j
   # GHSA-qhr7-859c-m2p7 and GHSA-6j4f-fj2g-mc7p require >=5.0.11.
   # Workbox, ts-morph and ESLint reach this through minimatch. Remove when
   # those chains require the patched floor. Retain the existing >=3 scope:
