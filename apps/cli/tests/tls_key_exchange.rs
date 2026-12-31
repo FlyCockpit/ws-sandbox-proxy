@@ -27,7 +27,7 @@ const EXPECTED_GROUP_CODEPOINTS: [u16; 4] = [
     CODEPOINT_SECP256R1,
 ];
 const X25519MLKEM768_CLIENT_SHARE_LEN: usize = 1216;
-const X25519_CLIENT_SHARE_LEN: usize = 32;
+const SECP384R1_CLIENT_SHARE_LEN: usize = 97;
 
 const TLS_RECORD_ALERT: u8 = 21;
 const TLS_RECORD_HANDSHAKE: u8 = 22;
@@ -277,21 +277,20 @@ fn assert_pq_first_client_hello(wire: &[u8]) {
         hello.supported_groups, EXPECTED_GROUP_CODEPOINTS,
         "ClientHello must offer X25519MLKEM768 (0x11ec) first, then classical groups"
     );
-    assert!(
-        hello.key_shares.len() >= 2,
-        "ClientHello must send hybrid + classical first-flight key shares, got {:?}",
-        hello.key_shares
-    );
     assert_eq!(
         hello.key_shares[0],
         (CODEPOINT_X25519MLKEM768, X25519MLKEM768_CLIENT_SHARE_LEN),
         "first key share must be X25519MLKEM768 (0x11ec, 1216 bytes)"
     );
-    assert_eq!(
-        hello.key_shares[1],
-        (CODEPOINT_X25519, X25519_CLIENT_SHARE_LEN),
-        "second key share must be X25519 (0x001d, 32 bytes)"
-    );
+    // On a first connection rustls also sends a share for the first classical group it
+    // offers; on a later one only for the group the server chose before.
+    if let Some(second) = hello.key_shares.get(1) {
+        assert_eq!(
+            *second,
+            (CODEPOINT_SECP384R1, SECP384R1_CLIENT_SHARE_LEN),
+            "second key share must be the first classical group, secp384r1 (0x0018, 97 bytes)"
+        );
+    }
 }
 
 /// Pass-through wrapper around `TcpStream` that records every raw byte read

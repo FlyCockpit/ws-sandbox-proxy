@@ -530,6 +530,7 @@ describe("WebhookDetailPage", () => {
       server.rotateGate = next.promise;
       await rotate();
       const held = await screen.findByRole("alertdialog", { name: enWebhooks.rotate.title });
+      await settle();
       const focused = document.activeElement;
       server.errors.rotateSecret = outcome === "2FA refusal" ? twoFactorRequired : undefined;
       await act(async () => old.release());
