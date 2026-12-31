@@ -2594,6 +2594,7 @@ mod tests {
         }
         assert_eq!(groups, vec![0x11ec, 0x0018, 0x001d, 0x0017]);
         assert_eq!(shares[0], (0x11ec, 1216));
-        assert_eq!(shares[1], (0x001d, 32));
+        // rustls also sends a share for the first classical group it offers: secp384r1.
+        assert_eq!(shares[1], (0x0018, 97));
     }
 }
