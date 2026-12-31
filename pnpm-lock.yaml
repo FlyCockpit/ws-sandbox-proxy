@@ -354,18 +354,19 @@ catalogs:
       specifier: ^6.0.0
       version: 6.0.1
     ws:
-      specifier: ^8.23.2
-      version: 8.23.2
+      specifier: ^8.23.4
+      version: 8.23.4
     zod:
       specifier: ^4.6.7
       version: 4.6.7
 
 overrides:
+  ws@>=8 <8.23.4: '>=8.23.4 <9'
   hono@<4.12.25: '>=4.12.25'
   picomatch@>=4 <4.0.4: '>=4.0.4'
   defu@<6.1.5: '>=6.1.5'
   fast-uri@>=3 <3.1.6: '>=3.1.6 <4'
-  js-yaml@>=4 <4.3.2: '>=4.3.2 <5'
+  js-yaml@>=4 <4.3.3: '>=4.3.3 <5'
   brace-expansion@>=3 <5.0.11: '>=5.0.11 <6'
   filelist>minimatch: '>=11.0.10 <12'
   workbox-build>glob: '>=14.0.8 <15'
@@ -470,13 +471,13 @@ importers:
         version: 2.5.0
       '@orpc/openapi':
         specifier: 'catalog:'
-        version: 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
+        version: 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)
       '@orpc/server':
         specifier: 'catalog:'
-        version: 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
+        version: 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)
       '@orpc/zod':
         specifier: 'catalog:'
-        version: 1.17.3(@opentelemetry/api@1.9.1)(@orpc/contract@1.17.3(@opentelemetry/api@1.9.1))(@orpc/server@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2))(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)(zod@4.6.7)
+        version: 1.17.3(@opentelemetry/api@1.9.1)(@orpc/contract@1.17.3(@opentelemetry/api@1.9.1))(@orpc/server@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4))(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)(zod@4.6.7)
       '@wssp/api':
         specifier: workspace:*
         version: link:../../packages/api
@@ -509,7 +510,7 @@ importers:
         version: link:../worker
       ws:
         specifier: 'catalog:'
-        version: 8.23.2
+        version: 8.23.4
       zod:
         specifier: 'catalog:'
         version: 4.6.7
@@ -552,7 +553,7 @@ importers:
         version: 1.17.3(@opentelemetry/api@1.9.1)
       '@orpc/server':
         specifier: 'catalog:'
-        version: 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
+        version: 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)
       '@orpc/tanstack-query':
         specifier: 'catalog:'
         version: 1.17.3(@opentelemetry/api@1.9.1)(@orpc/client@1.17.3(@opentelemetry/api@1.9.1))(@tanstack/query-core@5.108.7)
@@ -773,13 +774,13 @@ importers:
         version: 1.17.3(@opentelemetry/api@1.9.1)
       '@orpc/openapi':
         specifier: 'catalog:'
-        version: 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
+        version: 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)
       '@orpc/server':
         specifier: 'catalog:'
-        version: 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
+        version: 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)
       '@orpc/zod':
         specifier: 'catalog:'
-        version: 1.17.3(@opentelemetry/api@1.9.1)(@orpc/contract@1.17.3(@opentelemetry/api@1.9.1))(@orpc/server@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2))(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)(zod@4.6.7)
+        version: 1.17.3(@opentelemetry/api@1.9.1)(@orpc/contract@1.17.3(@opentelemetry/api@1.9.1))(@orpc/server@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4))(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)(zod@4.6.7)
       '@wssp/auth':
         specifier: workspace:*
         version: link:../auth
@@ -960,7 +961,7 @@ importers:
         version: link:../env
       openai:
         specifier: 'catalog:'
-        version: 7.72.0(@aws-sdk/credential-provider-node@3.973.2)(@smithy/signature-v4@5.7.6)(undici@8.14.1)(ws@8.23.2)(zod@4.6.7)
+        version: 7.72.0(@aws-sdk/credential-provider-node@3.973.2)(@smithy/signature-v4@5.7.6)(undici@8.14.1)(ws@8.23.4)(zod@4.6.7)
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -2813,7 +2814,7 @@ packages:
     resolution: {integrity: sha512-mIVI7kJ82Qv49m/Zf4sctaRn+mZaEVJf/IWbsGAszK3Oqek0jg+AKDV1g1uBVx2mFDJ2cmKcP1du1FRAqMmuQg==}
     peerDependencies:
       crossws: '>=0.3.4'
-      ws: '>=8.18.1'
+      ws: '>=8.23.4 <9'
     peerDependenciesMeta:
       crossws:
         optional: true
@@ -6215,8 +6216,8 @@ packages:
   js-tokens@4.0.0:
     resolution: {integrity: sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ==}
 
-  js-yaml@4.3.2:
-    resolution: {integrity: sha512-SFNOvSJ+Dgf/9An904Yx+CgSlIPCkIpao4qo51lpee25TIRejdH3rhR4EZMGoNx3/TP3O+wzWuiTFl4sqbltzA==}
+  js-yaml@4.3.3:
+    resolution: {integrity: sha512-Ba8qCsNXxvfnGJyExbqwstn5IFwq8XC2HkzWmJasttDy0B+wDPhZ6CfwcSpSUcgjChic8VBPQG0yumFhofT0rQ==}
     hasBin: true
 
   jsdom@31.1.0:
@@ -6636,7 +6637,7 @@ packages:
       '@smithy/signature-v4': '>=5.4.0 <6'
       google-auth-library: '>=9.15.1 <12'
       undici: '>=5 <9'
-      ws: ^8.21.0
+      ws: '>=8.23.4 <9'
       zod: ^3.25 || ^4.0
     peerDependenciesMeta:
       '@aws-sdk/credential-provider-node':
@@ -7876,8 +7877,8 @@ packages:
   workbox-window@7.4.1:
     resolution: {integrity: sha512-notZDH2u8VXaqyuD7xaqIfEFi6SRM4SUSd7ewe9PDsVqADuepxX2ZMY3uvuZGxzY5ZOsGC/vD3A/3smFtJt4/A==}
 
-  ws@8.23.2:
-    resolution: {integrity: sha512-k8Zc7HsqpROHbKpQHKLrwhmxCjtQjinQaM0+9KTmMvwl+kKvLKS3DZWvJYcBVcc1bRX0lo9T0zgVwmmclQ9V7g==}
+  ws@8.23.4:
+    resolution: {integrity: sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==}
     engines: {node: '>=10.0.0'}
     peerDependencies:
       bufferutil: ^4.0.1
@@ -9632,12 +9633,12 @@ snapshots:
 
   '@orpc/interop@1.17.3': {}
 
-  '@orpc/json-schema@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)':
+  '@orpc/json-schema@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)':
     dependencies:
       '@orpc/contract': 1.17.3(@opentelemetry/api@1.9.1)
       '@orpc/interop': 1.17.3
-      '@orpc/openapi': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
-      '@orpc/server': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
+      '@orpc/openapi': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)
+      '@orpc/server': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)
       '@orpc/shared': 1.17.3(@opentelemetry/api@1.9.1)
       json-schema-typed: 8.0.2
     transitivePeerDependencies:
@@ -9655,13 +9656,13 @@ snapshots:
     transitivePeerDependencies:
       - '@opentelemetry/api'
 
-  '@orpc/openapi@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)':
+  '@orpc/openapi@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)':
     dependencies:
       '@orpc/client': 1.17.3(@opentelemetry/api@1.9.1)
       '@orpc/contract': 1.17.3(@opentelemetry/api@1.9.1)
       '@orpc/interop': 1.17.3
       '@orpc/openapi-client': 1.17.3(@opentelemetry/api@1.9.1)
-      '@orpc/server': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
+      '@orpc/server': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)
       '@orpc/shared': 1.17.3(@opentelemetry/api@1.9.1)
       '@orpc/standard-server': 1.17.3(@opentelemetry/api@1.9.1)
       json-schema-typed: 8.0.2
@@ -9672,7 +9673,7 @@ snapshots:
       - fastify
       - ws
 
-  '@orpc/server@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)':
+  '@orpc/server@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)':
     dependencies:
       '@orpc/client': 1.17.3(@opentelemetry/api@1.9.1)
       '@orpc/contract': 1.17.3(@opentelemetry/api@1.9.1)
@@ -9687,7 +9688,7 @@ snapshots:
       cookie: 1.1.1
     optionalDependencies:
       crossws: 0.4.17(srvx@1.0.8)
-      ws: 8.23.2
+      ws: 8.23.4
     transitivePeerDependencies:
       - '@opentelemetry/api'
       - fastify
@@ -9752,12 +9753,12 @@ snapshots:
     transitivePeerDependencies:
       - '@opentelemetry/api'
 
-  '@orpc/zod@1.17.3(@opentelemetry/api@1.9.1)(@orpc/contract@1.17.3(@opentelemetry/api@1.9.1))(@orpc/server@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2))(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)(zod@4.6.7)':
+  '@orpc/zod@1.17.3(@opentelemetry/api@1.9.1)(@orpc/contract@1.17.3(@opentelemetry/api@1.9.1))(@orpc/server@1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4))(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)(zod@4.6.7)':
     dependencies:
       '@orpc/contract': 1.17.3(@opentelemetry/api@1.9.1)
-      '@orpc/json-schema': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
-      '@orpc/openapi': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
-      '@orpc/server': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.2)
+      '@orpc/json-schema': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)
+      '@orpc/openapi': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)
+      '@orpc/server': 1.17.3(@opentelemetry/api@1.9.1)(crossws@0.4.17(srvx@1.0.8))(ws@8.23.4)
       '@orpc/shared': 1.17.3(@opentelemetry/api@1.9.1)
       escape-string-regexp: 5.0.0
       wildcard-match: 5.1.6
@@ -12685,7 +12686,7 @@ snapshots:
 
   js-tokens@4.0.0: {}
 
-  js-yaml@4.3.2:
+  js-yaml@4.3.3:
     dependencies:
       argparse: 2.0.1
 
@@ -13031,12 +13032,12 @@ snapshots:
 
   ohash@2.0.12: {}
 
-  openai@7.72.0(@aws-sdk/credential-provider-node@3.973.2)(@smithy/signature-v4@5.7.6)(undici@8.14.1)(ws@8.23.2)(zod@4.6.7):
+  openai@7.72.0(@aws-sdk/credential-provider-node@3.973.2)(@smithy/signature-v4@5.7.6)(undici@8.14.1)(ws@8.23.4)(zod@4.6.7):
     optionalDependencies:
       '@aws-sdk/credential-provider-node': 3.973.2
       '@smithy/signature-v4': 5.7.6
       undici: 8.14.1
-      ws: 8.23.2
+      ws: 8.23.4
       zod: 4.6.7
 
   openapi-types@12.1.3: {}
@@ -14453,7 +14454,7 @@ snapshots:
       '@types/trusted-types': 2.0.7
       workbox-core: 7.4.1
 
-  ws@8.23.2: {}
+  ws@8.23.4: {}
 
   xml-name-validator@5.0.0: {}
 
@@ -14462,7 +14463,7 @@ snapshots:
       '@oozcitak/dom': 2.0.2
       '@oozcitak/infra': 2.0.2
       '@oozcitak/util': 10.0.0
-      js-yaml: 4.3.2
+      js-yaml: 4.3.3
 
   xmlchars@2.2.0: {}
 
